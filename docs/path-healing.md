@@ -73,7 +73,7 @@ The ranges are checked only when the feature is enabled.
 | `path_healing_cooldown_sec` | `300` | Least time between two advisories for one flow. A flow label that was degraded is not offered as an alternate for as long; 60 to 86400 |
 | `path_healing_candidate_labels` | `4` | Extra flow labels the agent probes toward the remote RNIC of a degraded flow to find alternates; 0 to 16. `0` disables candidate probing; otherwise at least `path_healing_min_healthy_alternates` |
 | `path_healing_candidate_probe_rate_per_second` | `100` | Aggregate rate of the candidate probes per local RNIC; 1 to 10000 |
-| `path_healing_max_paths` | `4096` | Bound on the tracked paths (local RNIC, remote RNIC, flow label), about 1 KiB each; 16 to 1000000 |
+| `path_healing_max_paths` | `4096` | Bound on the tracked paths (local RNIC, remote RNIC, flow label), about 1.3 KiB each; 16 to 65536 |
 
 Three values follow from the keys and from the prober:
 

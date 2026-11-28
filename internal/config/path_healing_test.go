@@ -134,6 +134,9 @@ func TestPathHealing_Validate(t *testing.T) {
 		{"candidates without a rate", func(c *AgentConfig) { c.PathHealingCandidateProbeRatePerSecond = 0 }, "path_healing_candidate_probe_rate_per_second"},
 		{"rate that cannot pay for one destination", func(c *AgentConfig) { c.PathHealingCandidateProbeRatePerSecond = 3 }, "fewer than path_healing_candidate_labels"},
 		{"max paths too small", func(c *AgentConfig) { c.PathHealingMaxPaths = 15 }, "path_healing_max_paths"},
+		{"smallest max paths", func(c *AgentConfig) { c.PathHealingMaxPaths = 16 }, ""},
+		{"largest max paths", func(c *AgentConfig) { c.PathHealingMaxPaths = 65536 }, ""},
+		{"max paths above the measured bound", func(c *AgentConfig) { c.PathHealingMaxPaths = 65537 }, "path_healing_max_paths"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

@@ -298,3 +298,41 @@ func TestPathHealing_EveryKeyIsLoaded(t *testing.T) {
 		check(t, cfg, err)
 	})
 }
+
+// A socket mode that cannot be read never opens the socket wider: the
+// fallback is owner-only. Validate refuses such a mode before the agent
+// starts; this is the second line.
+func TestPathHealing_SocketFileModeFallback(t *testing.T) {
+	for _, mode := range []string{"", "abc", "999", "7777", "-1"} {
+		cfg := &AgentConfig{PathHealingSocketMode: mode}
+		if got := cfg.PathHealingSocketFileMode(); got != 0o600 {
+			t.Errorf("mode %q: file mode %04o, want the fallback 0600", mode, got)
+		}
+	}
+	for mode, want := range map[string]os.FileMode{"0660": 0o660, "640": 0o640, "0600": 0o600, "777": 0o777} {
+		cfg := &AgentConfig{PathHealingSocketMode: mode}
+		if got := cfg.PathHealingSocketFileMode(); got != want {
+			t.Errorf("mode %q: file mode %04o, want %04o", mode, got, want)
+		}
+	}
+}
+
+// The candidate rate has a range of its own, apart from the rule that it
+// must pay for the candidates of one remote RNIC.
+func TestPathHealing_CandidateRateRange(t *testing.T) {
+	for _, tc := range []struct {
+		rate    int
+		wantErr string
+	}{
+		{1, "fewer than path_healing_candidate_labels"}, // in range, but pays for one label only
+		{4, ""},
+		{MaxPathHealingCandidateRate, ""},
+		{MaxPathHealingCandidateRate + 1, "must be between 1 and 10000"},
+		{0, "must be between 1 and 10000"},
+		{-5, "must be between 1 and 10000"},
+	} {
+		cfg := enabledPathHealing(t)
+		cfg.PathHealingCandidateProbeRatePerSecond = tc.rate
+		checkErr(t, cfg.Validate(), tc.wantErr)
+	}
+}

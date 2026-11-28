@@ -131,7 +131,9 @@ func TestHealingPass_SpreadsTheProbesOfAPass(t *testing.T) {
 		pps        float64
 	}{
 		{"4 candidates", 4, 100},
-		{"100 candidates", 100, 200},
+		{"25 candidates", 25, 100},
+		{"100 candidates, as many as the rate pays for", 100, 100},
+		{"100 candidates, rate to spare", 100, 200},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			const interval = time.Second
@@ -143,6 +145,11 @@ func TestHealingPass_SpreadsTheProbesOfAPass(t *testing.T) {
 			sends := simSchedule(t, p, dur, nil)
 
 			var all []time.Time
+			total := 0
+			for _, tg := range cand {
+				total += len(sends[tg.GetTargetGid()])
+			}
+			t.Logf("%.3f probes per interval and candidate", float64(total)/float64(tc.candidates)/dur.Seconds())
 			for _, tg := range cand {
 				got := sends[tg.GetTargetGid()]
 				all = append(all, got...)
@@ -166,13 +173,14 @@ func TestHealingPass_SpreadsTheProbesOfAPass(t *testing.T) {
 				}
 			}
 			sort.Slice(all, func(i, j int) bool { return all[i].Before(all[j]) })
-			gap := interval / time.Duration(tc.candidates)
+			// Half the mean gap, or the rate cap when that is the wider one.
+			least := max(interval/time.Duration(tc.candidates)/2, time.Duration(float64(time.Second)/tc.pps))
 			closest := time.Hour
 			for i := 1; i < len(all); i++ {
 				closest = min(closest, all[i].Sub(all[i-1]))
 			}
-			if closest < gap/2 {
-				t.Errorf("two candidate probes were sent %v apart, want at least half the mean gap of %v", closest, gap)
+			if closest < least-time.Microsecond {
+				t.Errorf("two candidate probes were sent %v apart, want at least %v", closest, least)
 			}
 		})
 	}

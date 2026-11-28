@@ -64,8 +64,9 @@ func TestConsumerThatFollowsIsNotSteeredAgainWithinTheCooldown(t *testing.T) {
 				current = next
 				moves = append(moves, at)
 			}
-			s.run(30 * time.Minute)
+			s.run(time.Hour)
 
+			t.Logf("the connection was steered %d times in an hour, at %v", len(moves), moves)
 			if !tc.selfInflicted {
 				if len(moves) != 1 {
 					t.Errorf("the connection was steered %d times (at %v), want once: its new path is healthy", len(moves), moves)
@@ -73,7 +74,7 @@ func TestConsumerThatFollowsIsNotSteeredAgainWithinTheCooldown(t *testing.T) {
 				return
 			}
 			if len(moves) < 3 {
-				t.Fatalf("the connection was steered %d times in 30 minutes (at %v): the scenario does not exercise the cool-down", len(moves), moves)
+				t.Fatalf("the connection was steered %d times in an hour (at %v): the scenario does not exercise the cool-down", len(moves), moves)
 			}
 			for i := 1; i < len(moves); i++ {
 				if gap := moves[i] - moves[i-1]; gap < cfg.Cooldown {
@@ -126,6 +127,7 @@ func TestFlowsAdvisedTogetherGetDifferentFirstAlternates(t *testing.T) {
 	for _, n := range first {
 		most = max(most, n)
 	}
+	t.Logf("first alternates of the %d steers: %v (label -> flows)", nFlows, first)
 	if len(first) < 2 || most > nFlows/2 {
 		t.Errorf("first alternates of the %d steers: %v (label -> flows); want them spread over the alternates", nFlows, first)
 	}
@@ -139,7 +141,7 @@ func TestFlowsAdvisedTogetherGetDifferentFirstAlternates(t *testing.T) {
 func TestTwoMemberFabricWithOneDeadMember(t *testing.T) {
 	t.Parallel() // simulated time only
 	runs := 60
-	if testing.Short() {
+	if brief() {
 		runs = 12
 	}
 	const m, bad = 2, 1
@@ -231,7 +233,7 @@ func TestTimeToFirstAdvisory(t *testing.T) {
 		{100, 2, 4 * time.Minute, 7 * time.Minute, false},
 		{190, 2, 7 * time.Minute, 20 * time.Minute, false},
 	} {
-		if testing.Short() && !tc.short {
+		if brief() && !tc.short {
 			continue
 		}
 		var worst, sum, best time.Duration
@@ -410,9 +412,11 @@ func TestPeerAgentRestartGivesNoAdvisory(t *testing.T) {
 	t.Parallel() // simulated time only
 	refreshes := []int{31, 73}
 	phases := []int{0, 4, 8}
-	if testing.Short() {
+	if brief() {
 		refreshes, phases = []int{31, 73}, []int{0, 6}
 	}
+	total := 0
+	defer func() { t.Logf("%d runs", total) }()
 	for _, pl := range lists {
 		for _, cooldown := range []time.Duration{300 * time.Second, 60 * time.Second} {
 			for _, honour := range []bool{true, false} {
@@ -430,6 +434,7 @@ func TestPeerAgentRestartGivesNoAdvisory(t *testing.T) {
 							}
 							s, asked := sc.run(int64(100 + refresh*10 + phase))
 							runs++
+							total++
 							if len(s.advisories) != 0 {
 								t.Errorf("%s, cool-down %v, resolve served %v, peer away %v, pinglist refreshed after %ds, phase %ds: advisories %v at %v",
 									pl.name, cooldown, honour, downFor, refresh, phase, reasons(s.advisories), s.advisoryAt)
@@ -528,7 +533,7 @@ func (b *lossPattern) lost(rng interface{ ExpFloat64() float64 }, uniform func()
 func TestLossSharedByAllPathsGivesNoSteer(t *testing.T) {
 	t.Parallel() // simulated time only
 	runs := 3
-	if testing.Short() {
+	if brief() {
 		runs = 1
 	}
 	if *sharedLossRuns > 0 {
@@ -574,5 +579,141 @@ func TestLossSharedByAllPathsGivesNoSteer(t *testing.T) {
 				t.Errorf("%s, %d flows on the RNIC: %d steers although every path has the same loss", pattern.name, flows, steered)
 			}
 		}
+	}
+}
+
+// A member that loses part of the packets, a failing optic for example. The
+// fault follows the ECMP hash, so a steer away from it is right, but a
+// label on such a member is not degraded in every window: it is often
+// mixed, and a mixed label holds a steer back (rule 2). The steer then
+// comes with a later set of windows, sometimes after a "none" that says
+// "not_path_specific". What must hold: the steer comes, and it never names
+// a label on the lossy member. The numbers this test logs are the ones in
+// docs/design/ecmp-path-healing.md ("Limits").
+func TestPartialLossOnAMember(t *testing.T) {
+	t.Parallel() // simulated time only
+	runs := 24
+	if brief() {
+		runs = 6
+	}
+	const bad = 1
+	const faultAt = 2 * time.Minute
+	for _, m := range []int{2, 8} {
+		for _, loss := range []float64{1.0, 0.3} {
+			first := map[string]int{}
+			var sum, worst time.Duration
+			steered := 0
+			for i := 0; i < runs; i++ {
+				s := newSim(int64(i+1)*31+int64(m), defaultEngineConfig())
+				dst := gid(20)
+				s.flows = append(s.flows, &simFlow{dst: dst, label: labelOnMember(m, bad, 0)})
+				for k := 1; k < 10; k++ {
+					s.flows = append(s.flows, &simFlow{dst: gid(byte(30 + k)), label: uint32(0x5000 + k)})
+				}
+				s.fabric = func(p simProbe) simFate {
+					if p.dst == dst && p.at >= faultAt && member(p.label, m) == bad && s.rng.Float64() < loss {
+						return simFate{lost: true}
+					}
+					return simFate{rttNs: 20_000}
+				}
+				s.run(faultAt + 12*time.Minute)
+
+				if len(s.advisories) > 0 {
+					first[s.advisories[0].Advice+"/"+s.advisories[0].Reason]++
+				}
+				steerAt := time.Duration(-1)
+				for k, a := range s.advisories {
+					if a.Advice != pathheal.AdviceSteer {
+						continue
+					}
+					if steerAt < 0 {
+						steerAt = s.advisoryAt[k] - faultAt
+					}
+					for _, alt := range a.Alternates {
+						if member(alt.FlowLabel, m) == bad {
+							t.Errorf("%d members, loss %.0f%%, run %d: a steer names label %#x on the lossy member", m, 100*loss, i, alt.FlowLabel)
+						}
+					}
+				}
+				if steerAt < 0 {
+					t.Errorf("%d members, loss %.0f%%, run %d: no steer within 12 minutes of the fault: %v", m, 100*loss, i, reasons(s.advisories))
+					continue
+				}
+				steered++
+				sum += steerAt
+				worst = max(worst, steerAt)
+				if loss == 1.0 {
+					if r := s.advisories[0].Reason; r == pathheal.ReasonNotPathSpecific || r == pathheal.ReasonNoHealthyAlternate {
+						t.Errorf("%d members, run %d: the first advisory for a dead member says %s", m, i, r)
+					}
+				}
+			}
+			if steered > 0 {
+				t.Logf("%d members, the flow's member loses %3.0f%%, %d runs: first advisory %v; steer after %v on average, %v at worst",
+					m, 100*loss, runs, first, (sum / time.Duration(steered)).Round(time.Second), worst.Round(time.Second))
+			}
+		}
+	}
+}
+
+// A label is healthy when none of its probes in the evaluated windows was
+// lost, which is about 28 probes for a candidate. A path that loses 8 % of
+// its packets passes that one time in ten. Other labels on the same member
+// usually show the loss and hold the steer back, but not always, so a steer
+// can name a mildly lossy path. This test measures how often, in a fabric
+// where the flow's member loses 12 % (around the threshold, so the flow is
+// advised again and again), another member loses 8 % and six are clean, and
+// keeps the share from growing. The counts in the advisory stay true: see
+// TestAdvisoriesMatchGroundTruth.
+func TestAlternateOnAMildlyLossyMember(t *testing.T) {
+	t.Parallel() // simulated time only
+	runs := 20
+	if brief() {
+		runs = 4
+	}
+	const m, bad, lossy = 8, 3, 5
+	steers, onLossy := 0, 0
+	for seed := int64(1); seed <= int64(runs); seed++ {
+		s := newSim(seed, defaultEngineConfig())
+		dst := gid(20)
+		s.flows = append(s.flows, &simFlow{dst: dst, label: labelOnMember(m, bad, 0)})
+		for k := 1; k < 10; k++ {
+			s.flows = append(s.flows, &simFlow{dst: gid(byte(30 + k)), label: uint32(0x5000 + k)})
+		}
+		s.fabric = func(p simProbe) simFate {
+			if p.dst == dst {
+				switch member(p.label, m) {
+				case bad:
+					if s.rng.Float64() < 0.12 {
+						return simFate{lost: true}
+					}
+				case lossy:
+					if s.rng.Float64() < 0.08 {
+						return simFate{lost: true}
+					}
+				}
+			}
+			return simFate{rttNs: 20_000}
+		}
+		s.run(time.Hour)
+		for _, a := range s.advisories {
+			if a.Advice != pathheal.AdviceSteer {
+				continue
+			}
+			steers++
+			for _, alt := range a.Alternates {
+				if mm := member(alt.FlowLabel, m); mm == lossy || mm == bad {
+					onLossy++
+					break
+				}
+			}
+		}
+	}
+	t.Logf("%d flow-hours: %d steers, %d of them name an alternate on a lossy member", runs, steers, onLossy)
+	if steers == 0 {
+		t.Fatal("no steer: the scenario measures nothing")
+	}
+	if onLossy*100 > steers*15 {
+		t.Errorf("%d of %d steers name an alternate on a lossy member, more than 15%%", onLossy, steers)
 	}
 }

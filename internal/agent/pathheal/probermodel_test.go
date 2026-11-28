@@ -21,6 +21,7 @@ package pathheal_test
 import (
 	"math/rand"
 	"sort"
+	"testing"
 	"time"
 
 	"github.com/yuuki/rpingmesh/internal/agent/pathheal"
@@ -353,4 +354,14 @@ func labelOnMember(m, k, skip int) uint32 {
 			skip--
 		}
 	}
+}
+
+// brief reports whether the statistical tests on this simulator run a
+// reduced number of scenarios: with -short, and under the race detector.
+// The simulations are single-goroutine code, in which the detector has
+// nothing to find, and they take several times as long under it. The full
+// numbers, which the design document quotes, come from a plain
+// `go test ./internal/agent/pathheal/`.
+func brief() bool {
+	return testing.Short() || raceDetector
 }

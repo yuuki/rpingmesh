@@ -298,7 +298,7 @@ func runGroundTruthScenario(seed int64, o *propertyOutcome) {
 func TestAdvisoriesMatchGroundTruth(t *testing.T) {
 	t.Parallel() // simulated time only
 	runs := 60
-	if testing.Short() {
+	if brief() {
 		runs = 12
 	}
 	var o propertyOutcome

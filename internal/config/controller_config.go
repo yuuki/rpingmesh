@@ -59,8 +59,10 @@ const (
 	// DefaultAnalyzerSLONetworkRTTP99Ns is the default per-path p99 network-RTT
 	// threshold (ns) above which the analyzer flags an RTT SLO violation.
 	DefaultAnalyzerSLONetworkRTTP99Ns = 500_000
-	// DefaultAnalyzerWindowRetention is the default number of distinct windows
-	// the analyzer retains in its in-memory ring.
+	// DefaultAnalyzerWindowRetention is the default of
+	// analyzer_window_retention. The key has no effect: it sized the
+	// analyzer's in-memory window ring, which nothing read and which was
+	// removed. The key is kept for compatibility.
 	DefaultAnalyzerWindowRetention = 20
 	// DefaultAnalyzerMetricsCardinalityLimit is the default cap on attribute
 	// sets per analyzer instrument. rpingmesh.analyzer.slo_violations_total
@@ -183,7 +185,7 @@ var controllerKeys = []keySpec{
 	{key: "analyzer_slo_network_rtt_p99_ns", def: uint64(DefaultAnalyzerSLONetworkRTTP99Ns), help: "Per-path p99 network-RTT threshold (ns) above which a window is an SLO violation (0 disables)"},
 	{key: "analyzer_service_slo_loss_ratio", def: DefaultAnalyzerSLOLossRatio, help: "Service-network (service tracing) per-path loss ratio (0..1) above which a window is an SLO violation"},
 	{key: "analyzer_service_slo_network_rtt_p99_ns", def: uint64(DefaultAnalyzerSLONetworkRTTP99Ns), help: "Service-network (service tracing) per-path p99 network-RTT threshold (ns) above which a window is an SLO violation (0 disables)"},
-	{key: "analyzer_window_retention", def: DefaultAnalyzerWindowRetention, help: "Number of recent windows the analyzer retains in memory"},
+	{key: "analyzer_window_retention", def: DefaultAnalyzerWindowRetention, help: "No effect; kept for compatibility (it sized a removed in-memory window ring)"},
 	{key: "analyzer_metrics_cardinality_limit", def: DefaultAnalyzerMetricsCardinalityLimit, help: "Maximum attribute sets per analyzer metric instrument (0 = OTel SDK default 2000, otherwise >= 2000)"},
 	{key: "otel_collector_addr", def: DefaultControllerOtelCollectorAddr, help: "OTLP gRPC collector endpoint for analyzer metrics"},
 	{key: "otel_collector_tls_enabled", def: false, help: "Export analyzer metrics over TLS, verifying the collector's certificate and host name"},

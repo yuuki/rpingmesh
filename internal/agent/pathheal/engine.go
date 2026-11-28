@@ -162,7 +162,15 @@ type pathState struct {
 	label uint32
 	win   []winStats // ring indexed by window index modulo its length
 
-	lastSeen     int64 // newest window with a result
+	// trackFrom is the first window whose results are counted: the first
+	// window that began after the engine started to track the path. Results
+	// of earlier windows may have arrived, and been ignored, before the path
+	// existed, so those windows have no statistics and no verdict.
+	trackFrom int64
+	// lastSeen is the newest window with a result of a traced flow or of a
+	// candidate probe. Cluster-monitoring probes do not move it: they go on
+	// whether or not the engine wants the path.
+	lastSeen     int64
 	lastDegraded int64 // newest window judged degraded; -1 for none
 
 	// Streaks of consecutive evaluated windows ending at the newest one.
@@ -222,9 +230,13 @@ type pairState struct {
 	candidates  []uint32
 	idleWindows int
 	admittedAt  int64
-	// suspect is set while a flow of the pair is in a degraded streak;
-	// cluster-monitoring probes to the destination count only then.
-	suspect bool
+	// suspect is set while a flow of the pair awaits a decision. Only then
+	// does a cluster-monitoring probe toward the destination start a path;
+	// lastSuspect is the newest evaluated window in which it was set (-1
+	// for never), and paths that only cluster-monitoring probes feed are
+	// dropped some windows after it.
+	suspect     bool
+	lastSuspect int64
 }
 
 func (p *pairState) isCandidate(label uint32) bool {
@@ -262,8 +274,14 @@ type Engine struct {
 	cfg Config
 	// epoch is the start of window 0 and nextEval the next window to
 	// evaluate. settleWindows is Settle in windows, rounded up.
-	epoch         time.Time
-	nextEval      int64
+	epoch    time.Time
+	nextEval int64
+	// now is the time of the latest Advance (the epoch before the first).
+	// Everything that lets a result start a path changes only in Advance
+	// (a destination becomes suspect, a candidate label is admitted, a
+	// path's slot is freed), so every result that arrives after now for a
+	// window that begins after now finds its path.
+	now           time.Time
 	settleWindows int64
 	ringLen       int64
 	cooldownWins  int64
@@ -284,6 +302,7 @@ func New(cfg Config, now time.Time) (*Engine, error) {
 	return &Engine{
 		cfg:           cfg,
 		epoch:         now,
+		now:           now,
 		settleWindows: settle,
 		// A window is written until Settle after it ended and read for
 		// DegradedWindows evaluations after that.
@@ -340,43 +359,47 @@ func (e *Engine) Observe(r *probe.ProbeResult) {
 	}
 	pair := rn.pairs[r.TargetGID]
 	service := r.IsServiceTracing() && !r.HealingCandidate
-	switch {
-	case r.HealingCandidate:
-		if pair == nil || !pair.isCandidate(label) {
-			return // a candidate that was withdrawn meanwhile
-		}
-	case service:
-		if pair == nil {
-			if e.nPaths >= e.cfg.MaxPaths {
-				e.stats.device(rn.device).ResultsUntracked++
+	var path *pathState
+	if pair != nil {
+		path = pair.paths[label]
+	}
+	if path == nil {
+		// Only here does the kind of a result matter: it decides whether
+		// the result may start a path. Once a path exists, every result
+		// with its label counts, whenever it arrives. Deciding at arrival
+		// whether a result counts would keep the successes, which arrive at
+		// once, and drop the timeouts, which arrive half a minute later.
+		switch {
+		case r.HealingCandidate:
+			// A candidate's path is created when the label is admitted (see
+			// admitCandidates). Without it the label was withdrawn and its
+			// path dropped.
+			return
+		case service:
+			if pair == nil {
+				if e.nPaths >= e.cfg.MaxPaths {
+					e.stats.device(rn.device).ResultsUntracked++
+					return
+				}
+				pair = e.newPair(rn, r.TargetGID)
+			}
+		default:
+			// A cluster-monitoring probe is evidence only toward a
+			// destination with a degraded flow; tracking every pinglist
+			// label would spend the path budget on labels no decision reads.
+			if pair == nil || !pair.suspect {
 				return
 			}
-			pair = &pairState{dst: r.TargetGID, paths: make(map[uint32]*pathState), admittedAt: -1}
-			rn.pairs[r.TargetGID] = pair
 		}
-	default:
-		// A cluster-monitoring probe is evidence only toward a destination
-		// that has a degraded flow; tracking every pinglist label would
-		// spend the path budget on labels no decision reads.
-		if pair == nil || !pair.suspect {
-			return
-		}
-	}
-
-	path := pair.paths[label]
-	if path == nil {
-		if e.nPaths >= e.cfg.MaxPaths {
+		if path = e.newPath(pair, label, idx); path == nil {
 			e.stats.device(rn.device).ResultsUntracked++
 			return
 		}
-		path = &pathState{label: label, win: make([]winStats, e.ringLen), lastDegraded: -1, roundAt: -1, lastSeen: idx}
-		for i := range path.win {
-			path.win[i].idx = -1
-		}
-		pair.paths[label] = path
-		e.nPaths++
 	}
-	if idx > path.lastSeen {
+	if idx < path.trackFrom {
+		return // sent before the engine tracked the path: see trackFrom
+	}
+	if (service || r.HealingCandidate) && idx > path.lastSeen {
 		path.lastSeen = idx
 	}
 
@@ -394,6 +417,33 @@ func (e *Engine) Observe(r *probe.ProbeResult) {
 		w.candidate = true
 	}
 	e.account(w, r)
+}
+
+func (e *Engine) newPair(rn *rnicState, dst [16]byte) *pairState {
+	pair := &pairState{dst: dst, paths: make(map[uint32]*pathState), admittedAt: -1, lastSuspect: -1}
+	rn.pairs[dst] = pair
+	return pair
+}
+
+// newPath starts tracking a flow label toward pair's destination, or returns
+// nil when the path bound is reached. seen is the window of the result or
+// decision that started it. The path's statistics begin with the first
+// window that starts after the engine's clock: of earlier windows, results
+// may have arrived before the path existed.
+func (e *Engine) newPath(pair *pairState, label uint32, seen int64) *pathState {
+	if e.nPaths >= e.cfg.MaxPaths {
+		return nil
+	}
+	path := &pathState{
+		label: label, win: make([]winStats, e.ringLen),
+		trackFrom: e.windowOf(e.now) + 1, lastSeen: seen, lastDegraded: -1, roundAt: -1,
+	}
+	for i := range path.win {
+		path.win[i].idx = -1
+	}
+	pair.paths[label] = path
+	e.nPaths++
+	return path
 }
 
 // account classifies one result into w. Only a timeout is a lost probe: a
@@ -513,6 +563,7 @@ func (rn *rnicState) complete(idx, horizon int64) bool {
 // the advisories and candidate changes that follow.
 func (e *Engine) Advance(now time.Time) Output {
 	var out Output
+	e.now = now
 	for !now.Before(e.windowEnd(e.nextEval).Add(e.cfg.Settle)) {
 		// After a stall longer than the rings hold, the skipped windows
 		// have no data left; evaluating them would only reset streaks, which
@@ -680,7 +731,7 @@ func (e *Engine) evaluatePair(rn *rnicState, pair *pairState, idx int64, now tim
 			*budget--
 		}
 	}
-	return e.maintainCandidates(rn, pair, need)
+	return e.maintainCandidates(rn, pair, idx, need)
 }
 
 // decide returns the advisory for flow p, degraded in each of the last
@@ -853,9 +904,10 @@ func (e *Engine) alternate(q *pathState, idx int64) Alternate {
 // flow has needed them for candidateReleaseWindows windows, and reports
 // whether the destination has a degraded flow awaiting a decision but no
 // candidate labels yet.
-func (e *Engine) maintainCandidates(rn *rnicState, pair *pairState, need bool) bool {
+func (e *Engine) maintainCandidates(rn *rnicState, pair *pairState, idx int64, need bool) bool {
 	pair.suspect = need
 	if need {
+		pair.lastSuspect = idx
 		pair.idleWindows = 0
 		return len(pair.candidates) == 0 && e.cfg.CandidateLabels > 0
 	}
@@ -878,15 +930,24 @@ func (e *Engine) maintainCandidates(rn *rnicState, pair *pairState, need bool) b
 func (e *Engine) admitCandidates(rn *rnicState, waiting []*pairState, idx, running int64) {
 	sort.SliceStable(waiting, func(i, j int) bool { return waiting[i].admittedAt < waiting[j].admittedAt })
 	for _, pair := range waiting {
-		if rn.candidatePaths+e.cfg.CandidateLabels > e.cfg.MaxCandidatePaths {
+		// A candidate that cannot be recorded is not probed: both the probe
+		// budget and the path bound must have room for the whole set.
+		if rn.candidatePaths+e.cfg.CandidateLabels > e.cfg.MaxCandidatePaths ||
+			e.nPaths+e.cfg.CandidateLabels > e.cfg.MaxPaths {
 			return
 		}
-		pair.candidates = e.pickCandidates(rn, pair, idx)
-		if len(pair.candidates) == 0 {
+		labels := e.pickCandidates(rn, pair, idx)
+		if len(labels) == 0 {
 			continue
 		}
+		// The paths exist before the first probe is sent, so every result
+		// of a candidate probe finds its path, the late timeouts included.
+		for _, label := range labels {
+			e.newPath(pair, label, running)
+		}
+		pair.candidates = labels
 		pair.admittedAt = running
-		rn.candidatePaths += len(pair.candidates)
+		rn.candidatePaths += len(labels)
 		rn.candidatesDirty = true
 	}
 }
@@ -942,14 +1003,23 @@ func (rn *rnicState) candidateList() []Candidate {
 	return out
 }
 
-// expire drops the paths of rn that had no result for as long as the rings
-// hold, and the destinations left without a path. A path that was degraded
-// is kept through the cool-down, so that it is not offered as an alternate
-// when it is probed again.
+// expire drops the paths of rn that are no longer needed, and the
+// destinations left without a path. A path is kept while a traced flow or a
+// candidate probe used it within the windows the rings hold, while it is a
+// candidate, and, so that cluster-monitoring probes stay evidence for the
+// whole decision, for as long after the destination was last suspect. A
+// path that was degraded is kept through the cool-down, so that it is not
+// offered as an alternate when it is probed again.
+//
+// Dropping a path drops all of its state. A result that arrives afterwards
+// finds no path; if the label is tracked again, its statistics start with a
+// later window (see newPath), so no window ever mixes results from before
+// and after a gap.
 func (e *Engine) expire(rn *rnicState, idx int64) {
 	for dst, pair := range rn.pairs {
+		suspectLately := pair.lastSuspect >= 0 && idx-pair.lastSuspect < e.ringLen
 		for label, p := range pair.paths {
-			if idx-p.lastSeen < e.ringLen || pair.isCandidate(label) {
+			if idx-p.lastSeen < e.ringLen || suspectLately || pair.isCandidate(label) {
 				continue
 			}
 			if p.lastDegraded >= 0 && idx-p.lastDegraded <= e.cooldownWins {

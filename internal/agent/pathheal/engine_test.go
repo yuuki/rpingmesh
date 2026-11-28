@@ -905,3 +905,49 @@ func TestAdvanceSlowerThanWindow(t *testing.T) {
 		t.Log("no advisory: every window was evaluated too late to have data")
 	}
 }
+
+// A path's statistics begin with the first window that starts after the
+// engine began to track it. Of earlier windows, results may have arrived,
+// and been ignored, before the path existed; counting the rest of them (the
+// timeouts, which arrive last) would judge those windows from a biased
+// sample.
+func TestPathStartsWithTheWindowAfterTracking(t *testing.T) {
+	cfg := testConfig()
+	start := time.Now()
+	e, err := New(cfg, start)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result := func(seq uint64, window int64, lostProbe bool) *probe.ProbeResult {
+		r := &probe.ProbeResult{
+			SequenceNum: seq, SourceGID: srcA, TargetGID: dst1, FlowLabel: 0x1234,
+			PinglistType: probe.PinglistServiceTracing,
+			SentAt:       start.Add(time.Duration(window)*cfg.Window + time.Second),
+		}
+		if lostProbe {
+			r.FailureReason = probe.FailureTimeout
+		} else {
+			r.Success = true
+			r.T1, r.T2, r.T3, r.T4, r.T5, r.T6 = 1000, 2000, 10_000, 10_500, 10_500, 11_500
+		}
+		return r
+	}
+	// The engine's clock is in window 5 when the first result arrives: a
+	// timeout of a probe sent in window 5. It starts the path.
+	e.Advance(start.Add(5*cfg.Window + 2*time.Second))
+	e.Observe(result(1, 5, true))
+	path := e.rnics[srcA].pairs[dst1].paths[0x1234]
+	if path == nil || path.trackFrom != 6 {
+		t.Fatalf("path = %+v, want one that is tracked from window 6", path)
+	}
+	// Results of window 5 are not counted, results of window 6 are.
+	e.Observe(result(2, 5, true))
+	if w := path.slot(5); w != nil {
+		t.Errorf("window 5, in which the path was created, has statistics: %+v", w)
+	}
+	e.Observe(result(3, 6, false))
+	e.Observe(result(4, 6, true))
+	if w := path.slot(6); w == nil || w.sent != 2 || w.lost != 1 {
+		t.Errorf("window 6 = %+v, want 2 sent and 1 lost", w)
+	}
+}

@@ -112,6 +112,12 @@ type Agent struct {
 	// tracer could not start (see createServiceTracing).
 	serviceMonitor *ServiceMonitor
 
+	// healing is the opt-in ECMP path healing advice (the engine and its
+	// event socket); nil when path_healing_enabled is false or its socket
+	// could not be created (see createPathHealing). The results fan-in
+	// reads it, so it is set before the fan-in starts and never changed.
+	healing *pathHealing
+
 	// metricsResultsActive records whether a metrics consumer will drain
 	// a.results. When false the fan-in never sends on it: a full channel
 	// nobody drains would block the fan-in and starve the analysis tee.
@@ -268,6 +274,7 @@ func (a *Agent) Initialize(ctx context.Context) error {
 	// knows whether a metrics consumer will drain a.results.
 	a.createMetricsCollector(ctx)
 	a.metricsResultsActive = a.metrics != nil
+	a.createPathHealing()
 	a.createResultsFanIn()
 	a.createAnalysisReporter()
 	a.createWatchdog()
@@ -1037,6 +1044,9 @@ func (a *Agent) Start(ctx context.Context) error {
 			return fmt.Errorf("failed to start service monitor: %w", err)
 		}
 	}
+	if a.healing != nil {
+		a.healing.service.Start(ctx)
+	}
 
 	a.startHeartbeat(ctx)
 
@@ -1083,6 +1093,12 @@ func (a *Agent) Stop(ctx context.Context) {
 	// them.
 	if a.watchdog != nil {
 		a.watchdog.Stop()
+	}
+	// Path healing before the probers too: its engine hands them candidate
+	// targets. Closing its socket here tells consumers at once that advice
+	// has ended.
+	if a.healing != nil {
+		a.healing.stop()
 	}
 
 	// Destroy closes each prober's Results() channel, letting the fan-in
@@ -1277,7 +1293,8 @@ func (a *Agent) createMetricsCollector(ctx context.Context) {
 		telemetry.WithProberDelayTargetTor(a.cfg.MetricsProberDelayTargetTor),
 		telemetry.WithResponderDelayTargetTor(a.cfg.MetricsResponderDelayTargetTor),
 		telemetry.WithServiceTracing(a.cfg.ServiceTracingEnabled),
-		telemetry.WithServiceLabels(serviceMetricLabels(a.cfg)))
+		telemetry.WithServiceLabels(serviceMetricLabels(a.cfg)),
+		telemetry.WithPathHealing(a.cfg.PathHealingEnabled))
 	if err != nil {
 		a.logger.Warn().Err(err).
 			Msg("Failed to create metrics collector, continuing without metrics")
@@ -1389,7 +1406,8 @@ func targetRnicLabels(cfg *config.AgentConfig) telemetry.TargetRnicLabels {
 // analysis reporting is enabled.
 //
 // The tee onto the analysis branch is non-blocking (dropped when full) so a
-// slow aggregator can never stall the metrics path. The metrics send is
+// slow aggregator can never stall the metrics path, and so is the tee to the
+// path healing engine when that is enabled. The metrics send is
 // skipped entirely when no consumer will drain a.results, and otherwise
 // selects on resultsDone so stopResultsFanIn can always unblock it.
 func (a *Agent) createResultsFanIn() {
@@ -1407,6 +1425,17 @@ func (a *Agent) createResultsFanIn() {
 		go func(p *Prober) {
 			defer a.resultsWg.Done()
 			for result := range p.Results() {
+				// Path healing sees every result (it checks the probe
+				// sequence for holes), through a queue that drops when
+				// full. A candidate probe it asked for measures neither
+				// the cluster nor the service network, so it goes nowhere
+				// else: not to the analysis reports, not to the metrics.
+				if a.healing != nil {
+					a.healing.service.Offer(result)
+				}
+				if result.HealingCandidate {
+					continue
+				}
 				// Service tracing results are summarized apart from the
 				// cluster paths (the aggregator keys on the pinglist type)
 				// and evaluated against the service-network SLO thresholds

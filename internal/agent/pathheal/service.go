@@ -39,8 +39,7 @@ type Service struct {
 	in         chan *probe.ProbeResult
 	sink       Sink
 	candidates CandidateSink
-	// interval is how often the engine is advanced (advanceInterval; tests
-	// shorten it).
+	// interval is how often the engine is advanced (see SetAdvanceInterval).
 	interval time.Duration
 	logger   zerolog.Logger
 
@@ -68,6 +67,17 @@ func NewService(engine *Engine, sink Sink, candidates CandidateSink) *Service {
 		stats:      newStats(),
 		stopCh:     make(chan struct{}),
 	}
+}
+
+// SetAdvanceInterval changes how often the engine checks for settled
+// windows (one second by default). The interval must not exceed the
+// engine's window: the engine keeps the data of a window only until shortly
+// after the window should have been evaluated, and a window evaluated late
+// gets no verdict. The agent keeps the default, which is below the shortest
+// window its configuration accepts; tests with short windows shorten it.
+// Call it before Start.
+func (s *Service) SetAdvanceInterval(d time.Duration) {
+	s.interval = d
 }
 
 // Offer hands one probe result to the engine without blocking; it reports

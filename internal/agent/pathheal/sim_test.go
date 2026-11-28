@@ -112,6 +112,9 @@ type sim struct {
 	// engine asks for (true unless a test turns the prober "deaf").
 	probeCandidates bool
 	candidateRate   int
+	// promptLoss reports a lost probe at once instead of 30 to 41 s later,
+	// for tests whose engine has a settle time shorter than that.
+	promptLoss bool
 
 	seq        map[[16]byte]uint32
 	queue      []pending
@@ -288,7 +291,9 @@ func (s *sim) send(p simPath, at time.Duration) {
 		tr.lost++
 		r.FailureReason = probe.FailureTimeout
 		// The prober reports a lost probe 30 to 41 s after sending it.
-		delay = 30*time.Second + time.Duration(s.rng.Int63n(int64(11*time.Second)))
+		if !s.promptLoss {
+			delay = 30*time.Second + time.Duration(s.rng.Int63n(int64(11*time.Second)))
+		}
 	case fateSendError:
 		tr.sendErr++
 		r.FailureReason = probe.FailureSendError

@@ -838,3 +838,26 @@ func TestConfigValidate(t *testing.T) {
 		})
 	}
 }
+
+// An engine advanced less often than once per window evaluates windows
+// after their data has left the rings. Such a window gets no verdict, so
+// whatever is still advised must hold against what really happened.
+func TestAdvanceSlowerThanWindow(t *testing.T) {
+	cfg := testConfig()
+	cfg.Window, cfg.Settle = 200*time.Millisecond, 300*time.Millisecond // the simulation advances once per second
+	cfg.DegradedWindows, cfg.MinProbes = 2, 3
+	s := newSim(t, cfg)
+	s.promptLoss = true
+	s.candidateRate = 20
+	s.paths = append(s.paths, simPath{src: srcA, dst: dst1, label: labelOn(4, 1, 0), kind: kindService, perWindow: 20})
+	s.fabric = blackhole(4, 1, 0)
+	for i := 0; i < 40; i++ {
+		s.step()
+	}
+	for _, a := range s.steers() {
+		s.checkSteer(a)
+	}
+	if len(s.advisories) == 0 {
+		t.Log("no advisory: every window was evaluated too late to have data")
+	}
+}

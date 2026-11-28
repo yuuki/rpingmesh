@@ -84,7 +84,7 @@ func TestService_EndToEnd(t *testing.T) {
 	prober := &fakeProber{fate: func(label uint32) bool { return label == flow }}
 	svc := NewService(engine, pub, prober.setCandidates)
 	prober.svc = svc
-	svc.interval = 5 * time.Millisecond
+	svc.SetAdvanceInterval(5 * time.Millisecond)
 
 	consumer := dial(t, path)
 	consumer.hello()
@@ -155,7 +155,7 @@ func TestService_StartStop(t *testing.T) {
 		t.Fatal(err)
 	}
 	svc := NewService(engine, nil, nil)
-	svc.interval = time.Millisecond
+	svc.SetAdvanceInterval(time.Millisecond)
 	ctx, cancel := context.WithCancel(context.Background())
 	svc.Start(ctx)
 	svc.Start(ctx) // idempotent

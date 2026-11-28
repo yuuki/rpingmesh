@@ -153,8 +153,8 @@ type winStats struct {
 	// service is set when a service-tracing probe was sent in the window:
 	// the label was then the label of a traced flow.
 	service bool
-	// pinglist is set when a cluster-monitoring probe was sent in it.
-	pinglist bool
+	// candidate is set when a probe of the candidate pass was sent in it.
+	candidate bool
 }
 
 // pathState is one (local RNIC, destination RNIC, flow label).
@@ -171,9 +171,9 @@ type pathState struct {
 	definiteStreak int // windows whose verdict was not unknown
 
 	// State of the traced flow using this label, if any. roundAt is the
-	// window from which the flow, degraded and outside its cool-down, has
-	// been awaiting a decision (-1 when it is not), and decidedAt the time
-	// of its last advisory.
+	// window that was running (not the one being evaluated) when the flow,
+	// degraded and outside its cool-down, began to await a decision (-1
+	// when it does not), and decidedAt the time of its last advisory.
 	roundAt   int64
 	decidedAt time.Time
 	services  []string
@@ -217,7 +217,8 @@ type pairState struct {
 
 	// candidates are the labels the prober is asked to probe; idleWindows
 	// counts the evaluated windows since a flow last needed them, and
-	// admittedAt is the window they were last requested in (-1 for never).
+	// admittedAt is the window that was running when they were last
+	// requested (-1 for never).
 	candidates  []uint32
 	idleWindows int
 	admittedAt  int64
@@ -389,8 +390,8 @@ func (e *Engine) Observe(r *probe.ProbeResult) {
 		pair.qpn = r.TargetQPN
 		pair.ip, pair.hostname, pair.tor = r.TargetIP, r.TargetHostname, r.TargetTorID
 		pair.rdmaDevice, pair.netdev = r.TargetRdmaDevice, r.TargetNetdev
-	} else if !r.HealingCandidate {
-		w.pinglist = true
+	} else if r.HealingCandidate {
+		w.candidate = true
 	}
 	e.account(w, r)
 }
@@ -562,7 +563,7 @@ func (e *Engine) evaluate(idx int64, now time.Time, out *Output) {
 				waiting = append(waiting, pair)
 			}
 		}
-		e.admitCandidates(rn, waiting, idx)
+		e.admitCandidates(rn, waiting, idx, e.windowOf(now))
 		e.expire(rn, idx)
 	}
 }
@@ -667,7 +668,7 @@ func (e *Engine) evaluatePair(rn *rnicState, pair *pairState, idx int64, now tim
 			continue // one advisory per flow and cool-down
 		}
 		if p.roundAt < 0 {
-			p.roundAt = idx
+			p.roundAt = e.windowOf(now)
 		}
 		need = true
 		if !e.degraded(p) || *budget == 0 {
@@ -714,7 +715,7 @@ func (e *Engine) decide(rn *rnicState, pair *pairState, p *pathState, idx int64,
 			if UDPSourcePort(q.label) == sport || (q.lastDegraded >= 0 && idx-q.lastDegraded <= e.cooldownWins) {
 				continue
 			}
-			alternates = append(alternates, e.alternate(pair, q, idx))
+			alternates = append(alternates, e.alternate(q, idx))
 		}
 	}
 
@@ -759,15 +760,16 @@ func (e *Engine) decide(rn *rnicState, pair *pairState, p *pathState, idx int64,
 // awaitsEvidence reports whether the decision about flow p must still wait
 // for evidence on its alternates.
 //
-// The evidence that starts only once a flow is degraded (candidate labels,
-// cluster-monitoring probes toward the destination) is requested when a
-// window is evaluated, which is settleWindows after that window. It then
-// needs DegradedWindows full windows, and one more is allowed for the
-// window in which probing starts. The wait counts from the later of the
-// window the flow began to await a decision and the window the destination
-// got its candidate labels. A destination that has not had its turn at
-// candidate probing waits for it: the turns rotate (see admitCandidates),
-// so the wait is bounded by the number of destinations ahead of it.
+// Some evidence starts only once a flow is found degraded: the candidate
+// labels are requested then, and cluster-monitoring probes toward the
+// destination count from then on. A window is evaluated Settle after it
+// ended, so "then" is several windows later than the window being
+// evaluated. Evidence that starts during window w is complete for the
+// DegradedWindows windows after w; one more is allowed. w is the later of
+// the window in which the flow began to await a decision and the window in
+// which the destination got its candidate labels. A destination that has
+// not had its turn at candidate probing waits for it: the turns rotate (see
+// admitCandidates), so the wait is bounded by the destinations ahead of it.
 func (e *Engine) awaitsEvidence(pair *pairState, p *pathState, idx int64) bool {
 	from := p.roundAt
 	if e.cfg.CandidateLabels > 0 {
@@ -776,7 +778,7 @@ func (e *Engine) awaitsEvidence(pair *pairState, p *pathState, idx int64) bool {
 		}
 		from = max(from, pair.admittedAt)
 	}
-	return idx < from+int64(e.cfg.DegradedWindows)+e.settleWindows+1
+	return idx < from+int64(e.cfg.DegradedWindows)+1
 }
 
 // sum adds up p's statistics over the DegradedWindows windows ending at idx.
@@ -792,7 +794,7 @@ func (e *Engine) sum(p *pathState, idx int64) (total winStats, loss, rtt bool) {
 		total.rttSum += w.rttSum
 		total.rttMax = max(total.rttMax, w.rttMax)
 		total.service = total.service || w.service
-		total.pinglist = total.pinglist || w.pinglist
+		total.candidate = total.candidate || w.candidate
 		loss = loss || e.lossDegraded(w)
 		rtt = rtt || e.rttDegraded(w)
 	}
@@ -821,13 +823,16 @@ func (e *Engine) flow(p *pathState, idx int64) Flow {
 	}
 }
 
-func (e *Engine) alternate(pair *pairState, q *pathState, idx int64) Alternate {
+// alternate describes healthy path q. Its origin says what the label was
+// probed for in the evaluated windows: a traced flow uses it, else the
+// engine asked for it, else only cluster-monitoring probes used it.
+func (e *Engine) alternate(q *pathState, idx int64) Alternate {
 	total, _, _ := e.sum(q, idx)
 	origin := OriginPinglist
 	switch {
 	case total.service:
 		origin = OriginServiceFlow
-	case pair.isCandidate(q.label):
+	case total.candidate:
 		origin = OriginCandidate
 	}
 	return Alternate{
@@ -862,7 +867,7 @@ func (e *Engine) maintainCandidates(rn *rnicState, pair *pairState, need bool) b
 // come first, then the ones that had them longest ago, so a budget smaller
 // than the demand rotates over the destinations instead of serving the same
 // ones.
-func (e *Engine) admitCandidates(rn *rnicState, waiting []*pairState, idx int64) {
+func (e *Engine) admitCandidates(rn *rnicState, waiting []*pairState, idx, running int64) {
 	sort.SliceStable(waiting, func(i, j int) bool { return waiting[i].admittedAt < waiting[j].admittedAt })
 	for _, pair := range waiting {
 		if rn.candidatePaths+e.cfg.CandidateLabels > e.cfg.MaxCandidatePaths {
@@ -872,7 +877,7 @@ func (e *Engine) admitCandidates(rn *rnicState, waiting []*pairState, idx int64)
 		if len(pair.candidates) == 0 {
 			continue
 		}
-		pair.admittedAt = idx
+		pair.admittedAt = running
 		rn.candidatePaths += len(pair.candidates)
 		rn.candidatesDirty = true
 	}

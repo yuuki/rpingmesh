@@ -193,7 +193,7 @@ build-dc-trace:
 PURE_GO_TEST_PKGS := ./internal/probe/... ./internal/config/... ./internal/telemetry/... \
 	./internal/lldp/... ./internal/logging/... ./internal/buildinfo/... \
 	./internal/controller/... ./internal/agent/controller_client/... \
-	./internal/agent/servicetrace/... ./cmd/controller/...
+	./internal/agent/servicetrace/... ./internal/agent/pathheal/... ./cmd/controller/...
 
 test: test-go
 

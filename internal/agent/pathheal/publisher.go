@@ -265,13 +265,13 @@ func (p *Publisher) write(c *consumer) {
 		case <-c.done:
 			return
 		case line := <-c.queue:
+			// The notice goes out before the next message. An advisory is
+			// dropped for a consumer only while its queue is full, so a
+			// message always follows a drop and no notice is left unsent.
 			if !p.notifyDropped(c) || c.send(line) != nil {
 				return
 			}
 			p.delivered.Add(1)
-			if len(c.queue) == 0 && !p.notifyDropped(c) {
-				return
-			}
 		}
 	}
 }

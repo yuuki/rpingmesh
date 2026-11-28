@@ -1288,6 +1288,29 @@ func (e *Engine) admitCandidates(rn *rnicState, waiting []*pairState, idx, runni
 // differs between turns and a set that fell on bad paths is not chosen
 // again.
 func (e *Engine) pickCandidates(rn *rnicState, pair *pairState, idx int64) []uint32 {
+	h := fnv.New64a()
+	h.Write(rn.gid[:])
+	h.Write(pair.dst[:])
+	var b [8]byte
+	binary.BigEndian.PutUint64(b[:], uint64(idx))
+	h.Write(b[:])
+	state := h.Sum64()
+	return e.chooseCandidates(pair, func() uint32 {
+		// splitmix64: a full-period generator, so the labels spread over
+		// the 20-bit space.
+		state += 0x9E3779B97F4A7C15
+		z := state
+		z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9
+		z = (z ^ (z >> 27)) * 0x94D049BB133111EB
+		return uint32(z ^ (z >> 31))
+	})
+}
+
+// chooseCandidates builds a candidate set for the destination: the kept
+// labels first, then values of next that pass as a new candidate. It tries
+// a bounded number of values, so it returns fewer labels than asked for,
+// possibly none, when next yields too few that pass.
+func (e *Engine) chooseCandidates(pair *pairState, next func() uint32) []uint32 {
 	out := make([]uint32, 0, e.cfg.CandidateLabels)
 	for _, label := range pair.keep {
 		if pair.paths[label] != nil && len(out) < e.cfg.CandidateLabels {
@@ -1298,22 +1321,8 @@ func (e *Engine) pickCandidates(rn *rnicState, pair *pairState, idx int64) []uin
 	for label := range pair.paths {
 		used[UDPSourcePort(label)] = true
 	}
-	h := fnv.New64a()
-	h.Write(rn.gid[:])
-	h.Write(pair.dst[:])
-	var b [8]byte
-	binary.BigEndian.PutUint64(b[:], uint64(idx))
-	h.Write(b[:])
-	state := h.Sum64()
-
 	for tries := 0; len(out) < e.cfg.CandidateLabels && tries < 64*e.cfg.CandidateLabels; tries++ {
-		// splitmix64: a full-period generator, so the labels spread over
-		// the 20-bit space.
-		state += 0x9E3779B97F4A7C15
-		z := state
-		z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9
-		z = (z ^ (z >> 27)) * 0x94D049BB133111EB
-		label := uint32(z^(z>>31)) & flowLabelMask
+		label := next() & flowLabelMask
 		if label == 0 || used[UDPSourcePort(label)] {
 			continue
 		}

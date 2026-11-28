@@ -912,7 +912,12 @@ func (p *Prober) nextSend(passes []sendPass, seen *seenGens, now time.Time) (*se
 			}
 			continue
 		}
-		w := max(p.sendDelay(ps.ptype, now), ps.due.Sub(now))
+		w := p.sendDelay(ps.ptype, now)
+		if ps.gap > 0 {
+			// Only a pass that spreads its probes has a due time; the
+			// other passes pay one comparison for it.
+			w = max(w, ps.due.Sub(now))
+		}
 		if best == nil || w < bestWait {
 			best, bestWait = ps, w
 		}

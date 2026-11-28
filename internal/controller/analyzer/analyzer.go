@@ -66,8 +66,8 @@ type Config struct {
 	WindowRetention int
 }
 
-// Analyzer ingests reported summaries and detects SLO violations. It is safe for concurrent use (Ingest may be called from many
-// gRPC handler goroutines).
+// Analyzer ingests reported summaries and detects SLO violations. It is safe
+// for concurrent use (Ingest may be called from many gRPC handler goroutines).
 type Analyzer struct {
 	cfg     Config
 	metrics *Metrics

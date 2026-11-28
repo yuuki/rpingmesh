@@ -61,18 +61,36 @@ analyzer_metrics_cardinality_limit: 20000
 # of a percent on every path through its stage). Findings go to logs (with
 # the GID and agent of a suspected RNIC or host) and to the
 # rpingmesh.analyzer.localization_* metrics (ToR, spine group and rail names
-# only). It needs analyzer_enabled, ToR IDs on the agents (tor_id,
-# device_tor_ids or LLDP discovery) and agent clocks synchronized to within a
-# window. See docs/design/analyzer-phase2-localization.md.
+# only).
+#
+# It needs analyzer_enabled (the controller does not start with localization
+# on and the analyzer off), ToR IDs on the agents (tor_id, device_tor_ids or
+# LLDP discovery) and agent clocks within a few seconds of each other.
+#
+# Evidence is taken only from the agent that registered a path's source RNIC
+# with this controller process. Behind a proxy that sends an agent's
+# registrations and reports to different controllers, every summary is
+# refused and nothing is reported; see
+# rpingmesh.analyzer.localization_refused_summaries_total. This is not
+# authentication: whoever can reach this port can register an agent and
+# report for it (use tls_mode: mtls).
+#
+# A host that is down, or whose agent is stopped, for longer than the
+# evidence span is reported as a host or RNIC that does not answer. Agent
+# restarts are not reported. After a controller restart the evidence builds
+# up again from the agents' next registrations: allow five minutes.
+# See docs/design/analyzer-phase2-localization.md.
 analyzer_localization_enabled: false
 # Topology file stating the rail and the spine group of each ToR (see
 # configs/topology.yaml). Empty: faults above the ToRs are reported as not
 # localizable. Read once at startup; an invalid file stops the controller.
 analyzer_localization_topology_file: ""
 # Evidence span: recent closed windows pooled per evaluation (1..64). More
-# windows find weaker faults and report later; a fault is reported once two
-# windows confirm it. 4 windows are 2 minutes at the agents' default
-# analysis_window_sec of 30.
+# windows find weaker faults and report later. A fault is reported once a
+# third window confirms it, because two adjacent windows can hold one burst:
+# about three minutes after it begins, at the agents' default
+# analysis_window_sec of 30. With 1 or 2 windows a burst is not told from a
+# fault. 4 windows are 2 minutes.
 analyzer_localization_windows: 4
 # Loss ratio of a healthy path, in (0, 1). A component is suspected only for
 # loss beyond it. Set it to about twice the loss the fabric shows when it is
@@ -82,10 +100,14 @@ analyzer_localization_baseline_loss_ratio: 0.001
 # Posterior probability, in [0.5, 1), a suspect needs to be reported as
 # localized. Below it the finding lists the candidates as ambiguous.
 analyzer_localization_min_confidence: 0.95
-# Cap on the paths kept per window, which bounds the memory: about 55 bytes
-# per path and retained window, and at most analyzer_localization_windows + 6
-# windows are retained (110 MB at these defaults, when every window is at the
-# cap). Paths beyond the cap are left out and counted in
+# Cap on the paths kept per window, which bounds the memory. A window is also
+# bounded by bytes: 100 bytes per path of this cap plus 1 MiB, whatever the
+# reports hold (22 MiB of heap at this default). A real fabric uses about 57
+# bytes per path. At most analyzer_localization_windows + 6 windows are
+# retained: at most 220 MiB at these defaults, and about 110 MiB for a real
+# fabric that fills every window to the cap.
+# One agent holds at most a quarter of a window, and at most 8192 paths.
+# Paths beyond a bound are left out and counted in
 # rpingmesh.analyzer.localization_dropped_paths_total.
 analyzer_localization_max_paths_per_window: 200000
 

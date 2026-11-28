@@ -19,7 +19,12 @@ records what changed and why.
   adds a fraction of a percent to each path through it. That is far below
   the 2% per-path loss SLO of Phase 1, so no single path ever reports it.
 - **Never accuse the wrong component.** Silence and "cannot tell" are
-  acceptable answers; a confident wrong answer is not.
+  acceptable answers; a confident wrong answer is not. In particular, a
+  `localized` finding must not be possible when an ordinary event of
+  operations explains the evidence: an agent restart or upgrade, a ToR that
+  runs on fewer uplinks, a deployment of one ToR, clocks that differ by a
+  few seconds, one burst, one report from a client that is not the agent it
+  claims to be.
 - Change nothing for deployments that do not enable it: no new metric, no
   new work in `Ingest`, the same Phase 1 results.
 
@@ -66,6 +71,24 @@ inputs.
   length on their wall clocks, so the summaries of one real window carry the
   same `window_start_unix_ns`. An agent reports a window up to one window
   length after it ends.
+- **A lost probe is reported late.** A probe that gets no ACK counts as
+  lost when the agent's sweep (every 10 s) finds it older than the ACK
+  timeout (30 s), and it is counted in the window of that moment, not of
+  the moment it was sent. Loss therefore shows 30 to 40 s late, and a burst
+  of a few seconds can land on either side of a window boundary.
+- **An agent restart looks like loss to every prober.** A restarted agent's
+  responder has a new queue pair number. The agents that probe it keep
+  sending to the old one until they refresh their pinglist: after three
+  timeouts in a row to that target, at most once per 30 s. Until then every
+  probe to that host is lost, on all paths to it. The summary carries the
+  queue pair number the prober used (`target_qpn`), but one summary mixes
+  the probes of a window whatever number they were sent to. The controller
+  does see the restart: the agent registers its RNICs with new queue pair
+  numbers.
+- **Registration and reports are unauthenticated** unless the deployment
+  uses mTLS. `agent_id`, the RNICs and their ToR IDs are what the caller
+  states. The registry refuses to hand an RNIC that one agent holds to
+  another.
 
 ## What can be told apart
 
@@ -75,7 +98,7 @@ inputs above:
 | Fault | Paths it degrades | Reported as | Needs |
 |-------|-------------------|-------------|-------|
 | One RNIC, its cable or switch port | every path that starts or ends at the RNIC | `rnic` | ToR IDs |
-| A host (all of its RNICs) | every path of any of its RNICs | `host` | at least two of its RNICs observed, and reports from its agent in the last 15 minutes |
+| A host (all of its RNICs), or a host or agent that does not answer | every path of any of its RNICs | `host` | at least two of its RNICs observed, and reports from its agent in the last 15 minutes |
 | A ToR switch | every path that starts or ends under it, also those that stay under it | `tor` | ToR IDs |
 | One or all uplinks of a ToR | every path between it and another ToR, not those that stay under it | `tor_uplink` | ToR IDs |
 | One or all spines of a spine group | every path between two ToRs that touches the group | `spine_group` | topology file with `spine_group` |
@@ -92,6 +115,20 @@ What cannot be told apart, by construction:
   report (ToR and uplinks), a spine group with two ToRs (both uplink sets and
   the group). They are reported together as `ambiguous`, each with its share
   of the confidence.
+- **A component from "everything".** One ToR that is the whole deployment,
+  one spine group that is the whole fabric above the ToRs: loss on all of
+  its paths is as well a baseline set too low. It is reported as
+  `not_localizable`.
+- **A host that is down from an agent that is stopped.** Neither answers,
+  neither reports. It is reported as `host` (or `rnic`), marked `silent`.
+- **A ToR's uplinks from a spine seen through fewer uplinks.** A ToR with
+  fewer uplinks than its siblings loses more than they do when a spine
+  drops packets. The uplink count is not known, so a ToR's uplinks are not
+  named on their own while the spine group is degraded too.
+- **A network fault from a responder that does not answer, when the host
+  sends nothing.** With the host's own probes the direction tells them
+  apart ([Loss in one direction](#loss-in-one-direction)); without them
+  nothing does.
 - **A fault above the ToRs from its ToRs, without topology facts.** The
   degraded ToRs are reported as members of the `fabric`, as
   `not_localizable`.
@@ -103,25 +140,36 @@ What cannot be told apart, by construction:
 ### Overview
 
 ```
+RegisterAgent ─► which RNICs have a new responder queue pair, and since when
+                                │
 ReportProbeAnalysis ─► Analyzer.Ingest ─► Phase 1 (unchanged)
                                 │
-                                └► evidence store: per window and path
-                                   (probes, lost, RTT window over threshold)
+                                └► is the source RNIC registered to the reporter?
+                                   evidence store: per window and path
+                                   (probes, lost, RTT probes, p99 over threshold)
                                                 │  every 5 s, if the span changed
                                                 ▼
               closed windows (the last analyzer_localization_windows)
                                                 │  copy under the lock
                                                 ▼
-        pool per path ─► join topology facts ─► tomography (loss, then RTT)
+        pool per path, without the probes to responders that just changed
+                                                │
+                                                ▼
+        join topology facts ─► leave out the paths to RNICs that do not answer
+                                                │
+                                                ▼
+                                   tomography (loss, then RTT)
                                                 │
                                                 ▼
                  findings ─► logs on change, gauges while they last
 ```
 
 Files, all in `internal/controller/analyzer/`: `topology.go` (the topology
-file), `evidence.go` (the store), `tomography.go` (the inference, a pure
-function), `findings.go` (what is reported, and the folding of siblings),
-`localizer.go` (windows, lifecycle, logs), `metrics.go` (the instruments).
+file), `evidence.go` (the store), `direction.go` (RNICs that do not
+answer), `tomography.go` (the inference, a pure function), `findings.go`
+(what is reported, and the folding of siblings), `localizer.go` (windows,
+lifecycle, logs), `metrics.go` (the instruments). The record of
+registrations is in `internal/controller/service.go`.
 
 ### Topology facts
 
@@ -165,21 +213,45 @@ Decisions:
   keys for duplicates, which took 56 s for 100 000 ToRs.
 - **Read once at startup**, like the TLS files and the bearer token.
   Re-cabling needs a controller restart.
+- **An invalid file stops the controller at startup.** The alternative is
+  to start without localization, or with no facts, and log an error. It was
+  rejected for these reasons:
+  - The file is read at startup only, so the failure happens when the
+    operator deploys the change and can see it, not later.
+  - Every other invalid setting stops the controller as well
+    (`ControllerConfig.Validate`), including
+    `analyzer_localization_enabled` without `analyzer_enabled`. A
+    controller that starts despite a setting it could not honour teaches
+    operators to read the log after every restart.
+  - Running without the facts is not harmless: the operator asked for
+    spine groups and rails, and would get findings that stop at the ToRs
+    and read `not_localizable` above them, with nothing in the findings to
+    say why.
+
+  The cost is real: until the file is fixed, the controller does not
+  register agents or hand out pinglists either. Agents keep probing their
+  last pinglist, and new agents wait. A deployment that cannot accept that
+  should check the file before the restart. The parser has no I/O, so a
+  check is a call to `analyzer.LoadTopologyFile`; a command-line switch for
+  it is not built (see [Not implemented](#not-implemented)).
 
 ### Evidence
 
 `Ingest` hands each summary of the cluster network to the evidence store
 after Phase 1 has processed it. The store keeps, per window and path, four
-values: probes, lost probes, whether the window had a valid RTT, and whether
-its p99 exceeded `analyzer_slo_network_rtt_p99_ns`.
+values: probes, lost probes, the probes that returned an RTT, and whether
+the window's p99 exceeded `analyzer_slo_network_rtt_p99_ns`.
 
 - **Its own store, not the Phase 1 ring.** The ring retains whole
   `PathSummary` messages under a cap of 8192 per window, sized for SLO
-  detection. Localization needs every path of a window and 12 bytes of each.
+  detection. Localization needs every path of a window and 16 bytes of each.
 - **Left out:** summaries of traced service flows (they are sampled along
   application flows and the paper evaluates them per path), summaries with an
   `unspecified` ToR or without a GID (they cannot be attributed), and windows
   without probes.
+- **Refused:** summaries that no agent sends, or that the reporter may not
+  state (see [Who states evidence](#who-states-evidence)). They are counted
+  by reason on `rpingmesh.analyzer.localization_refused_summaries_total`.
 - **Interned per window.** GIDs and ToR IDs are replaced by indexes into
   per-window tables, so a window is released as a whole and no table grows
   with RNIC churn.
@@ -195,11 +267,18 @@ up to `D` after it ends, plus the RPC. Only closed windows are evaluated. A
 summary that arrives later still counts in the next evaluation while its
 window is in the span.
 
+**Aligned windows.** Agents align their windows to multiples of the window
+length, so all agents share the same windows. A summary whose window starts
+elsewhere comes from no agent and is refused. Otherwise a few summaries
+could open windows between the agents' own, take their places in the store
+and put more windows into one span than it is configured to hold.
+
 **Evidence span.** An evaluation pools the closed windows that ended within
 the last `analyzer_localization_windows` window lengths (default 4, two
-minutes). The span slides by one window. It is empty when the newest closed
-window ended more than three window lengths (and 10 s) ago, so findings do
-not outlive their evidence when agents stop reporting.
+minutes), and never more than that many windows. The span slides by one
+window. It is empty when the newest closed window ended more than three
+window lengths (and 10 s) ago, so findings do not outlive their evidence
+when agents stop reporting.
 
 **One window length.** Agents are meant to share one `analysis_window_sec`.
 When they do not (one misconfigured agent, or a new value being rolled out),
@@ -214,6 +293,199 @@ evaluates only then. It holds the store's lock only while it copies the
 span's windows (25 ms for 1.3 million path records); pooling and solving run
 on the copy. Findings are a function of the current span and nothing else:
 there is no finding state to go stale.
+
+A panic in an evaluation is recovered and logged as an error. The findings
+are withdrawn, and the next change of the span is evaluated as usual. Fault
+localization is an optional reading of the evidence; a defect in it must not
+stop the controller, which also registers agents and hands out pinglists.
+
+### Who states evidence
+
+A path summary says "RNIC *a* sent *n* probes to RNIC *b* and lost *k*". The
+controller takes it as evidence only from the agent that holds *a*:
+
+- **The reporter must hold the source RNIC's registration.** The controller
+  records which agent registered each RNIC with it
+  (`ControllerService.HoldsRNIC`, kept for five minutes after the last
+  registration; agents register again every 60 s). A summary whose source
+  RNIC is not registered to the report's `agent_id` is refused
+  (`reason="foreign"`). It still reaches the per-path SLO detection, which
+  is unchanged.
+- **One agent per source RNIC.** The evidence store keeps an RNIC with the
+  agent that reports it, and refuses another reporter for that RNIC until
+  the agent has been silent for 15 minutes. This holds when the analyzer is
+  used without the controller's record (as a library, in tests).
+- **Plausible counts.** A summary with more probes than its window has
+  milliseconds is refused (`reason="implausible"`): no agent sends more
+  than one probe per millisecond to a target, and the count is the weight of
+  the path in the inference.
+- **A share per agent.** One agent holds at most a quarter of a window's
+  path cap, and at most 8192 paths, so one reporter cannot fill a window
+  before the others report.
+- **`agent_id`** is bounded like a registration's (255 bytes, no NUL byte);
+  `ReportProbeAnalysis` rejects a report with a longer one.
+
+**This is not authentication.** `agent_id` is what the caller states, and
+`RegisterAgent` is as open as `ReportProbeAnalysis`: a client that can reach
+the controller's port can register an agent with RNICs under any ToR ID and
+then report for it. Such a client can make the localizer name a healthy
+component, or hide a fault by reporting clean paths through it. The checks
+above stop the cheaper mistakes and abuses: a report that names another
+agent's RNICs, counts that outweigh the fleet, a reporter that fills the
+windows. Whoever can register is trusted like an agent. Restrict the port
+to the agents (`tls_mode: mtls`, network policy).
+
+**The record is per controller process.** It is this process's memory of
+the registrations it served, not a registry query, so a report costs no
+database round trip. Two consequences:
+
+- After a controller restart, an agent's summaries are not evidence until
+  its next registration (at most 60 s later).
+- With several controllers, an agent's registrations and reports must reach
+  the same one. Agents keep one connection, so they do, unless a proxy
+  balances per call. Behind such a proxy every summary is refused, and the
+  localizer reports nothing.
+
+In both cases nothing wrong is reported: no evidence means no findings. The
+state is visible. The refused summaries are counted on
+`rpingmesh.analyzer.localization_refused_summaries_total{reason="foreign"}`,
+and the controller logs a warning, at most once a minute, that says how many
+summaries were refused and whether any were accepted.
+
+### Responders that do not answer
+
+A probe that fails says "the network lost it" only if the target was there
+to answer. Two rules keep the probes to a responder that is not there out
+of the evidence. The first uses what the controller is told, the second
+what the probes themselves show.
+
+**An agent restart looks like loss to every prober.** The restarted
+responder has a new queue pair number, and every agent that probes the RNIC
+keeps sending to the old one until it refreshes its pinglist (after three
+timeouts in a row to that target, at most once per 30 s, and only once the
+restarted agent has registered again). The lost probes are reported 30 to
+40 s after they were sent (the agents' ACK timeout and sweep), for 30 s to
+more than a minute, **on every path to that host**. A rack whose agents are
+restarted one after the other loses the probes on all paths into the rack
+and under its ToR, which is what a failing ToR looks like.
+
+#### Responders that changed
+
+The controller is told about a restart: the agent registers its RNICs with
+new queue pair numbers. `RegisterAgent` compares each RNIC's queue pair
+with the one this controller process last saw registered for it, and tells
+the analyzer which RNICs changed, when, and when the agent last registered
+the old queue pair (`Analyzer.ResponderChanged`). The probes **to** those
+RNICs are then left out of every window between that last registration and
+150 s after the new one. They are neither trials nor events, for loss and
+for RTT.
+
+- **From the last registration with the old queue pair:** the agent stopped
+  at some time after it (heartbeats are 60 s apart), and the probes sent to
+  it since then may have met nobody.
+- **150 s after the new one:** the probers refresh within about 70 s (three
+  timeouts at 30 to 40 s, at most one refresh per 30 s), the last probe
+  sent to the old queue pair is reported 40 s later, and the rest is room
+  for clocks that differ.
+- **Per window, not per span.** The windows before and after count as
+  usual, so a real fault at the RNIC or its ToR stays visible, and is
+  reported again once three clean windows show it.
+- **An RNIC without a record counts as changed** since five minutes ago.
+  After a controller restart nothing tells whether an agent restarted while
+  the controller was down. The cost: evidence for the paths to an RNIC
+  starts 150 s after its agent's first registration with this process.
+- **This is exact, also during a real fault.** When a rack's agents restart
+  while one uplink of its ToR drops packets, the rack's own probes carry the
+  real loss, so the direction of the loss (below) tells nothing. Without
+  this rule the loss the restart adds under the ToR turned the uplink fault
+  into a fault of the ToR as a whole. While the windows are left out, what
+  remains are the rack's own probes to other ToRs, on which the ToR and its
+  uplinks look the same: the finding is `ambiguous` between the two for a
+  few evaluations, then names the fault again.
+
+What it does not cover: a responder that stops answering without a restart,
+and agents that register with another controller process (their restarts
+are not seen here). For these there is the second rule.
+
+#### Loss in one direction
+
+A probe from *x* to *y* is a round trip: the probe crosses the network from
+*x* to *y*, its ACKs cross it back. A probe from *y* to *x* crosses the same
+components. A fault in the network (a link, a switch, an RNIC's port or
+cable) therefore loses probes in both directions: those sent to an RNIC and
+those the RNIC sends.
+
+Loss in one direction has another cause: **the RNIC's responder does not
+answer.** After a restart, the probes to the host are lost while the
+restarted agent's own probes are delivered. A rack whose agents are
+restarted loses the probes on all paths into the rack and under its ToR,
+like a failing ToR, except for the direction.
+
+Before the loss solver runs, `markUnanswering` (`direction.go`) therefore
+finds the RNICs that lose the probes sent to them while their own probes
+are delivered, and the solver leaves the paths **to** them out: they are
+neither trials nor events. The paths from them stay. An RNIC is marked when,
+in one class of paths (below):
+
+1. the probes to it are lost, with at least 7 nats of evidence above the
+   baseline;
+2. the loss shows on at least three quarters of the paths to it (of those
+   probed often enough to expect three lost probes);
+3. its own probes, to RNICs that others reach normally, are clear of that
+   loss; and
+4. the RNICs whose probes to it are lost are clear of that loss on their
+   other probes, to RNICs that others reach normally.
+
+Why each condition:
+
+- **2: a responder that does not answer answers nobody.** A fault that
+  some paths cross and others do not loses the probes of some probers and
+  spares the rest. With one flow label per path, a faulty spine does that,
+  and by chance an RNIC's own few paths can all be spared.
+- **3 rules out a fault at or near the RNIC**, which its own probes would
+  cross.
+- **4 rules out a fault at or near the probers.** Their loss to this RNIC
+  is then not about this RNIC.
+- **"RNICs that others reach normally."** A probe to an RNIC that does not
+  answer says nothing about the prober. So a prober's probes to a target
+  count only when the probes of the *other* RNICs to that target are not
+  lost. When a rack restarts at once, its RNICs then neither vouch for nor
+  against each other, and their probes to the other racks decide. The
+  prober's own path is left out of that test on purpose: with it, the test
+  would keep exactly the paths that are not lost.
+- **"Clear"** means: at most a quarter of the loss, on enough probes that
+  the full loss would have left 7 nats more than is there. With too few
+  probes there is no verdict, and the RNIC is not marked.
+
+**Classes of paths.** The comparison is made between probes that cross the
+same tiers: paths under one ToR; paths between two ToRs that share the tier
+above them, or whose tiers the facts do not state; paths between two spine
+groups, which also cross the rail above the groups. A fault can touch one
+class and spare another: a ToR's uplinks carry no path under the ToR, a
+core switch none within a spine group. Probes of one class cannot vouch for
+paths of another.
+
+An RNIC is marked when the conditions hold in at least one class. Its
+responder then does not answer, whatever the probes are sent through, so
+all paths to it are left out, also those of a class in which the network
+loses probes as well (an agent restart during an uplink fault): that loss
+still shows on the RNIC's own probes and on its neighbours.
+
+**An RNIC that sends no probes is not marked.** When a host is down, or its
+agent is stopped, nothing tells its silence from a fault: the probes to it
+fail and it reports nothing. The solver then names the host (or the RNIC),
+see [Limitations](#limitations). Nor is any RNIC marked when every agent
+restarts at once: no target is left that others reach normally.
+
+**What the rule costs.** It can leave out real evidence, never add any.
+With one flow label per path, a faulty spine made 0 to 4 of 96 RNICs look
+as if they did not answer (20 simulated fabrics); the spine group was still
+found in all of them. Without topology facts, all paths between ToRs are
+one class, so loss between distant parts of the fabric that spares nearby
+paths can be taken for responders that do not answer, and then goes
+unreported.
+
+The number of marked RNICs is logged when it changes.
 
 ### Components
 
@@ -235,6 +507,25 @@ share and the facts do not divide. `background` takes an excess on every
 path: the baseline is too low for this fabric, or all of it is degraded. The
 other components are then judged against the observed background, so a
 baseline set too low yields one finding, not one per ToR.
+
+**A component with the paths of a catch-all is the catch-all.** In a
+deployment of one ToR every path is that ToR's; in a fabric of one spine
+group every path between ToRs is that group's. Loss on all of them is as
+well a baseline set too low as a fault of the ToR or the group, and naming
+either would be a guess. Such a component does not enter the explanation:
+the catch-all takes its place, and the finding is `not_localizable`. A
+fault below that level (one RNIC of the single ToR, one ToR of the single
+group) is localized as usual.
+
+**What `host` and `rnic` mean.** A `host` or `rnic` finding says that the
+paths of that host or RNIC lose probes (or are slow) and nothing broader
+does. When the host's agent reports, the loss is in both directions and
+the cause is at the host: its RNIC, cable or switch port. When the agent
+does not report (`silent` in the finding's log line), all that the data
+supports is **"the host or its agent does not answer"**: the host is down
+or rebooting, or the agent is stopped or was stopped on purpose. The
+localizer cannot tell these apart, and the finding does not claim a
+hardware fault.
 
 ### Model
 
@@ -259,15 +550,25 @@ k ~ Poisson( n × (baseline + Σ excess of the faulty components on the path) )
   drops *f* of its packets among *m* equal-cost members adds about *2f/m* to
   each path through the stage (the probe and its ACK each cross it once),
   because a path's flow labels spread over the members.
+- **Assumption: every ToR of a scope spreads its paths over the same
+  number of uplinks.** The dilution above is the same for all ToRs of a
+  spine group only then. A ToR with fewer uplinks (by design, or because a
+  link is down) sends a larger share of its paths through each spine it has
+  left: with *m* uplinks per sibling and *n* at the ToR, a spine that drops
+  *f* adds *2f/m* to the paths between siblings and *f/n + f/m* to the
+  ToR's. The facts do not state uplink counts, and could not state a link
+  that went down. [Siblings](#siblings) describes what follows from it.
 - **Exoneration is built in.** A component's gain is
   `Σ k·ln(1 + θ/rate) − N·θ` over its paths with events and its *N* trials
   in total. Every probe that crossed the component and was not lost counts
   against it.
 
 **Baseline.** `analyzer_localization_baseline_loss_ratio` (default 0.001) is
-the loss of a healthy path. The RTT baseline is fixed at 1% of windows over
-the threshold: a window over the threshold is already an SLO violation, so a
-fabric above that needs a different threshold.
+the loss of a healthy path. The RTT baseline is fixed: one window over the
+threshold per 3000 probes that returned an RTT, which is 1% of the windows
+of a path probed 30 times per window (see [RTT signal](#rtt-signal)). A
+window over the threshold is already an SLO violation, so a fabric above
+that needs a different threshold.
 
 ### What a flow label can tell
 
@@ -334,6 +635,24 @@ where the `1` stands for "no fault in this place". The confidence of a
 suspect is the probability that it, and not another component or none, is
 the cause of these events, given the model and equal priors.
 
+**Several components in its place are an alternative too.** Two weak
+faults that share a tier (an uplink of one ToR of a spine group and a core
+switch above the group) are explained fairly well by that tier alone. The
+split step compares a composite component with the best set of several more
+specific ones; when the set is not worth the prior of its extra components,
+the component stays, but the set's odds against it are part of its
+confidence. A spine group that explains two such faults 10 nats worse than
+the two do together is reported with a confidence of 0.98, not of 1. The
+set is not listed as a candidate; when it takes so much of the probability
+that the candidates do not reach the minimum confidence, there is no
+finding.
+
+The catch-alls are alternatives like any other component. Fitted in the
+place of a faulty ToR they gain little, because their other paths are clean
+and speak against them. They gain as much as the ToR when every path is
+degraded alike and the ToR merely holds most of the paths, as a rack does
+that is much larger than the others: the finding then lists both.
+
 **Finding.** The alternatives are taken in order of confidence until their
 confidences sum to `analyzer_localization_min_confidence` (default 0.95):
 the smallest set that holds the cause with that probability.
@@ -369,12 +688,48 @@ A component is named only when, in addition to the confidence:
 
 | Rule | Reason |
 |------|--------|
-| its events are on at least 3 distinct RNIC pairs | one pair can fail for reasons of its own, such as a stale QPN after an agent restart; both directions of a pair count once |
+| its events are on at least 3 distinct RNIC pairs | one pair can fail for reasons of its own (a path pinned to one flow label through a bad link that nothing else of the component uses); both directions of a pair count once |
 | a composite component's events touch at least 2 of its members (a ToR's RNICs, a spine group's ToRs), when it has 2 or more observed | a ToR is not accused on one RNIC's evidence |
-| its events are in at least 2 windows, and no window holds more than 75% of them | one burst is not a fault; a fault that has just begun is reported once a second window confirms it |
-| the configured span is what counts, not the windows present | a controller that has just started does not report on its first window |
+| what it explains is in at least 2 windows, and no two adjacent windows hold more than 75% of it | one burst is not a fault |
+| the configured span is what counts, not the windows present | a controller that has just started does not report on its first windows |
 
-The persistence rules are off when `analyzer_localization_windows` is 1.
+**Persistence.** A burst that straddles a window boundary puts its events
+into two adjacent windows. So does a burst inside one window when agents'
+clocks differ, or when their timeout sweeps fall on both sides of the
+boundary: a lost probe is reported 30 to 40 s after it was sent, in the
+window of that moment. Requiring events in two windows is therefore not
+enough. A fault is reported once a quarter of its events lie outside the two
+busiest adjacent windows. A fault that lasts reaches that in its third
+window with events, or in its fourth when the first holds less than two
+thirds of a window's events. With 30 s windows that is 120 to 150 s after
+the fault began (the first lost probes are reported after 30 to 40 s), plus
+the time to close the window (one window length and 10 s): about three
+minutes in all. The price of not reporting bursts is one window more than
+"two windows confirm it" would cost. With a span of two windows the share
+is taken per window; such a span cannot tell a burst across the boundary
+from a fault. The rules are off when `analyzer_localization_windows` is 1.
+
+The rule is applied to **what the component itself explains**, which is not
+all events on its paths once another component explains part of them. A ToR
+that drops packets for a few seconds while a fault above it lasts has
+events in every window (the fault's) and an excess of its own in one or two
+(the burst's).
+
+- The rule is applied to the events on the component's own paths, those
+  that no other component of the explanation covers, when they hold at
+  least a quarter of the probes of its paths with events. For the ToR
+  above, these are the paths under it.
+- A component with too few paths of its own (an RNIC under a degraded ToR)
+  is judged on what remains of its events after the share of the components
+  that cover its paths, window by window. That share is taken as the same
+  in every window, which holds only when those components are steady: each
+  must persist on paths of its own. When one does not, the remainder says
+  nothing about any single window, and the component is not reported in
+  this evaluation.
+
+What remains: a burst longer than about 20 s, or a shorter one with clocks
+further apart than the burst is short of 20 s, can reach a third window
+with a quarter of its events and be reported until it leaves the span.
 
 There is no minimum of probes per path. The likelihood weighs each path by
 its probes, so a path with 30 probes simply counts for less than one with
@@ -412,15 +767,48 @@ the scope, which lists the members:
   are far more likely to share an undescribed cause than to have failed
   independently;
 - members that no finding names but that show at least 7 nats of evidence
-  and a comparable excess count too. A fault that siblings share is strongest
-  in one of them by chance;
+  and an excess of at least a quarter of the named members' count too. A
+  fault that siblings share is strongest in one of them by chance;
 - any member, when the scope is itself in the explanation with a dispersion
   above 2. The scope's excess is then too uneven for the model, and what is
-  left on a member is that unevenness;
-- for ToRs without stated facts, whose scope is the `fabric`: two ToRs'
-  uplinks at once, and a single ToR's uplinks unless a fault above it would
-  have left at least 21 nats on every other such ToR. Their silence proves
-  something only then.
+  left on a member is that unevenness.
+
+**A ToR's uplinks, and a spine group, need more.** A fault in the tier
+above can look like them, because of the assumption of even spreading (see
+[Model](#model)): under a spine that drops packets, a ToR with fewer
+uplinks than its siblings shows more loss than they do, and after the
+group's average is explained, the rest looks like a fault of that ToR's own
+uplinks. A spine group with fewer links to the cores looks the same one
+tier up. So:
+
+- A finding that names a ToR's uplinks, or a spine group, is **not reported
+  on its own under a scope that is itself part of the explanation**. It is
+  folded into the scope's finding, which lists it as a member. A finding
+  that names the ToR as a whole is not folded for this reason: a fault above
+  a ToR does not touch the paths under it.
+- A ToR's uplinks under a scope that is not part of the explanation are
+  reported on their own only when a fault above would have shown on the
+  scope's other paths. The fault above is taken to leave half of the ToR's
+  excess on those paths, which holds as long as the ToR has a fifth of its
+  siblings' uplinks or more. That must amount to at least 21 nats of
+  expected evidence (three times a hint). With too few probes on the other
+  paths, a weak fault, or no other ToR under the scope, their silence
+  proves nothing and the finding is folded. When those paths were probed
+  enough and are not clean, one of three things happens: the scope is part
+  of the explanation (the rule above), or it explains the evidence about as
+  well as the ToR's uplinks and shares the confidence with them (the
+  finding is `ambiguous`), or its other ToRs count as hinted siblings.
+- Under the `fabric`, for ToRs without stated facts, the tier above is
+  unknown: only the other ToRs without facts can share it. Each of them
+  must have been probed enough to show the fault, and two such ToRs'
+  uplinks at once are folded: two uplink faults cannot be told from one
+  fault in an unknown tier above both.
+
+The cost: a real fault in a ToR's uplinks is reported as `not_localizable`
+on its scope, with the ToR as the only member, when the scope is degraded
+too or its other paths are probed too little. The finding still names the
+ToR; it does not claim that the uplinks, and not a spine seen through fewer
+uplinks, are the cause.
 
 The confidence of a folded finding is the largest confidence that one of
 the folded findings put on its candidates together: the scope holds a fault
@@ -432,12 +820,25 @@ fail independently (a maintenance), and each is worth its own finding.
 
 ### RTT signal
 
-The same solver runs on a second signal: per path, windows with a valid RTT
-as trials and windows whose p99 exceeded `analyzer_slo_network_rtt_p99_ns` as
-events. It finds a component that delays without dropping. It is off when
-that threshold is 0, like the Phase 1 RTT check. With fewer than 100 probes
-per window the agent's p99 is the window's maximum, so one delayed probe
-marks the window.
+The same solver runs on a second signal: per path, the probes that returned
+an RTT as trials, and the windows whose p99 exceeded
+`analyzer_slo_network_rtt_p99_ns` as events. It finds a component that
+delays without dropping. It is off when that threshold is 0, like the
+Phase 1 RTT check.
+
+**Trials are probes, not windows.** With fewer than 100 probes per window
+the agent's p99 is the window's maximum, so a window is over the threshold
+as soon as one probe is: the more probes a window holds, the more often
+that happens. Counted per window, a ToR-mesh path (60 probes per window at
+the default rates) would violate twice as often as an inter-ToR path (30),
+and a rack with a larger mesh than the others would look degraded. Per
+probe, the rate of a healthy path does not depend on how often it is
+probed. With 100 probes or more per window the p99 is no longer the
+maximum, and a path is over the threshold less often per probe: the signal
+then errs towards silence.
+
+The direction rule does not apply to this signal: a responder that does not
+answer produces no RTT.
 
 ### Output
 
@@ -448,14 +849,26 @@ clears; a finding is identified by its signal, state and candidates.
 `confidence`, `excess_ratio`, `evidence_nats`, `paths`, `failed_paths`,
 `trials`, `events`, `windows`, and `candidates` or `members` where they
 apply. The GID of a suspected RNIC and the agent of a suspected RNIC or host
-appear here and nowhere else.
+appear here and nowhere else. `silent=true` marks a suspected RNIC or host
+that sent no probes in the span: the finding then says that it does not
+answer, which a host that is down and an agent that is stopped both do.
 
-Three conditions that make findings coarser are logged at `warn` when they
-change: ToRs that report paths but have no facts in the topology file (the
-first 8 IDs and their number), paths left out because a window reached
-`analyzer_localization_max_paths_per_window`, and agents that report windows
-of another length than most. Every evaluation is logged at `debug` with its
-size and duration.
+Conditions that make findings coarser, or keep evidence out, are logged at
+`warn` when they change:
+
+- ToRs that report paths but have no facts in the topology file (the first
+  8 IDs and their number);
+- paths left out because a window reached
+  `analyzer_localization_max_paths_per_window` or its memory budget, or an
+  agent its share of a window;
+- agents that report windows of another length than most;
+- summaries refused as evidence, at most once a minute, with their number
+  by reason and whether any summary was accepted. When none was, the line
+  says that fault localization has no evidence and reports nothing;
+- at `info`: the number of RNICs whose inbound paths are left out because
+  they do not answer while their own probes are delivered.
+
+Every evaluation is logged at `debug` with its size and duration.
 
 **Metrics**, on the analyzer's meter, registered only when localization is
 enabled:
@@ -466,6 +879,7 @@ enabled:
 | `rpingmesh.analyzer.localization_suspect_confidence` | Gauge | the same |
 | `rpingmesh.analyzer.localization_runs_total` | Counter | none |
 | `rpingmesh.analyzer.localization_dropped_paths_total` | Counter | none |
+| `rpingmesh.analyzer.localization_refused_summaries_total` | Counter | `reason` |
 
 Cardinality of each attribute:
 
@@ -477,6 +891,7 @@ Cardinality of each attribute:
 | `tor` | the ToR of an `rnic`, `tor` or `tor_uplink` suspect | the ToRs that report |
 | `spine_group` | the group of a `spine_group` suspect, or of the suspect's ToR | the groups in the topology file |
 | `rail` | the rail of a `rail` or `spine_group` suspect, or of the suspect's ToR | the rails in the topology file |
+| `reason` | `foreign`, `implausible`, `out_of_range`, `unattributable` | 4 |
 
 `spine_group` and `rail` are functions of `tor` on the suspects that carry
 one, so they add no series. A suspected RNIC is counted under its ToR, a
@@ -501,6 +916,11 @@ Two suspects can share an attribute set (two RNICs under one ToR):
 | `analyzer_localization_min_confidence` | `0.95` | in [0.5, 1) |
 | `analyzer_localization_max_paths_per_window` | `200000` | at least 1 |
 
+`analyzer_localization_enabled` needs `analyzer_enabled`: localization reads
+the summaries the analyzer ingests. With localization on and the analyzer
+off the controller does not start, and the localization settings are
+checked whenever localization is on.
+
 **Opt-in**, for three reasons: an upgraded controller must export and log
 what it did before; the engine has only been validated in simulation; and it
 costs memory and CPU in proportion to the fleet. The other constants (the
@@ -513,12 +933,24 @@ measurements that are still missing.
 For *P* paths in the span, *F* of them with events, and *C* components
 (RNICs + hosts + 2 × ToRs + spine groups + rails + 2):
 
-- **Memory, store:** about 55 bytes per path and retained window (measured:
-  68.5 MB for four windows of 327 643 paths). A window keeps at most
-  `analyzer_localization_max_paths_per_window` paths; more are dropped and
-  counted. At most `windows + 6` windows are retained, and windows that
-  start more than one window ahead of the controller's clock or are too old
-  for a span are refused. The agent table holds at most 262 144 RNICs.
+- **Memory, store:** about 57 bytes per path and retained window for a real
+  fabric (measured: 70.9 MiB for four windows of 327 643 paths between
+  16 384 RNICs). A window is bounded twice: by
+  `analyzer_localization_max_paths_per_window` paths, and by bytes, at 100
+  bytes per path of that cap plus 1 MiB (20.1 MiB at the default). The
+  store accounts each path, RNIC, ToR and agent of a window with a fixed
+  size plus the length of its strings, and adds nothing that would exceed
+  the budget; a fabric with four or more paths per RNIC stays within it up
+  to the path cap. The bound by bytes is what holds against reports with a
+  distinct RNIC, ToR and agent per path and the longest strings the
+  controller accepts: such a window stops at 16 161 paths and 21.7 MiB of
+  heap (measured), where the path cap alone allowed 186 MiB. One agent
+  holds at most a quarter of a window's paths, and at most 8192. Paths
+  beyond a bound are dropped and counted. At most `windows + 6` windows are
+  retained (10 at the default: at most 220 MiB), and windows that start
+  more than one window ahead of the controller's clock, are too old for a
+  span or are not aligned are refused. The agent table holds at most
+  262 144 RNICs, each with an agent ID of at most 255 bytes.
 - **Memory, evaluation:** O(P) for the copy and the span, O(C + 14·F) for the
   solver (a path crosses at most 14 components).
 - **Time:** O(14·P) to sum each component's trials, then O(F) per fit of a
@@ -558,6 +990,20 @@ binomial noise. The summaries go through `Analyzer.Ingest`, windows close on
 an injected clock, and the findings are compared with the injected faults.
 All runs are seeded.
 
+The first version of the simulator reported every probe in the window in
+which it was sent, gave every ToR the same uplinks, and never restarted an
+agent. A review found a healthy component named with full confidence in
+each of the situations that this left out. The simulator now also models:
+
+- **the agents over time** (`fabrictime_test.go`): a lost probe is reported
+  when the agent's sweep finds it older than the ACK timeout; an agent that
+  restarts answers on a new queue pair, its probers lose their probes until
+  they refresh their pinglists, and it registers with the controller when
+  it is back (or does not, as when it registers elsewhere); each agent
+  stamps its windows with its own clock; bursts are given in seconds;
+- **ToRs with fewer uplinks** than their siblings;
+- **fabrics of one ToR and of one spine group.**
+
 `localization_sim_test.go` covers:
 
 - each fault class, loss and RTT, down to a 1% loss on one of four uplinks;
@@ -571,15 +1017,57 @@ All runs are seeded.
   report from its agent;
 - components that cannot be told apart, with their confidences (1/3 each,
   1/2 each);
-- one burst, one stuck path, the lifecycle of a fault over time;
+- one burst, one stuck path, the lifecycle of a fault over time (reported
+  in its third window);
 - one flow label per path.
 
-**Random sweep** (`TestLocalization_RandomFaultsAreNeverMisattributed`): 12
-variants (full facts, rails only, no file, 30% and 70% of the agents silent,
-two and three faults at once, a small fabric with 4 flow labels, one flow
-label, one spine group, three small spine groups, background loss at the
-baseline), each with random faults of a loss between 0.5% and 50%. It
-requires that:
+`localization_ops_test.go` puts the localizer through ordinary operations,
+none of which may be reported as a fault of a healthy component:
+
+- one agent restart at every phase of a window, stopped for 1, 20 and 60 s,
+  on hosts with one and two RNICs, seen and not seen by the controller:
+  no finding;
+- the agents of a rack restarting at once, 2 s and 10 s apart, seen and not
+  seen: no finding;
+- the same while an uplink of the rack's ToR, or the ToR, drops packets:
+  the fault and nothing else, `ambiguous` between the ToR and its uplinks
+  while the probes to the rack are left out;
+- every agent of the fabric restarting within a minute: nothing, or the
+  `background` as not localizable;
+- a host down for five minutes: that host (or RNIC) and nothing else, gone
+  once it is back; a rack of such hosts: its ToR is not `localized`;
+- a ToR down for three minutes with its agents reporting: that ToR;
+- a controller restart with and without a fault; a host that joins;
+- one burst of 2 to 20 s on a ToR at every phase of a window, with clocks
+  that agree and with half of the agents 15 s behind: no finding;
+- a ToR with one, two or three of four uplinks under a spine that loses 1%
+  to 100%: the spine group, never the ToR's uplinks;
+- one ToR, and one spine group, with loss on all paths: not localizable.
+
+`rules_test.go` pins the decision rules one by one, on evidence built by
+hand so that one rule decides the result. They were checked by changing
+each constant and each condition of the rules in turn (73 changes: the
+evidence rules, the prior and thresholds, the dispersion discounts, the
+sibling limits, each condition of the two rules for responders that do not
+answer, the bounds and checks of the evidence store). Every change fails at
+least one test, except two that change nothing by construction: naming a
+component that fails the breadth rules is prevented in two places, and
+removing one of them alone has no effect (removing both fails); and the cut
+of the span to its configured number of windows cannot apply once unaligned
+windows are refused (accepting them and removing the cut fails). One rule
+is pinned by a simulated scenario and not by counts built by hand: the
+dispersion discount of the split, for which three hand-built cases did not
+make it decide (`TestLocalization_UnevenSpineLossIsNotSplit`).
+
+**Random sweep** (`TestLocalization_RandomFaultsAreNeverMisattributed`): 19
+variants, each with random faults of a loss between 0.5% and 50%. Twelve
+vary the fabric and the facts (full facts, rails only, no file, 30% and 70%
+of the agents silent, two and three faults at once, a small fabric with 4
+flow labels, one flow label, one spine group, three small spine groups,
+background loss at the baseline). Seven put an operational condition on top
+of the fault: one ToR in all, one ToR with half its uplinks, the agents'
+timing, clocks up to 10 s apart, three agents restarting, a rack restarting
+host by host, one burst on a ToR. It requires that:
 
 - no finding with a confidence of 0.999 or more points at components
   without a fault;
@@ -592,48 +1080,87 @@ requires that:
   silence cannot pass for accuracy.
 
 The default run is 40 scenarios per variant (10 with the race detector).
-Four larger runs with other seeds, 400 scenarios per variant each
-(`RPINGMESH_SIM_SCENARIOS=400 RPINGMESH_SIM_SEED=<n>` with the seeds 99,
-2026, 31337 and 424242), gave, over 19 200 scenarios and 24 000 faults:
+Larger runs, 400 scenarios per variant
+(`RPINGMESH_SIM_SCENARIOS=400 RPINGMESH_SIM_SEED=<n>`), with the seeds 99,
+2026, 31337, 424242 and 600613: 38 000 scenarios. "Before" is the solver of
+the first version on the same simulator and seeds; "after" is this one.
 
-| | |
-|-|-|
-| Faults named by a `localized` finding | 21 639 (90.2%) |
-| `ambiguous` findings that hold a fault | 172 |
-| `not_localizable` findings on a scope that holds a fault | 514 |
-| Findings with a confidence of 0.999 or more that hold no fault | 0 |
-| Findings that hold no fault | 1 |
-| Misses that the findings' confidences claimed | 7.1 |
+| | Scenarios | Faults | Named by a `localized` finding | `ambiguous` | `not_localizable` | Findings that hold no fault | Misses the confidences claimed |
+|-|-|-|-|-|-|-|-|
+| The 12 fabric variants, before | 24 000 | 30 000 | 27 075 (90.2%) | 228 | 636 | 3 | 8.9 |
+| The 12 fabric variants, after | 24 000 | 30 000 | 26 323 (87.7%) | 217 | 1 148 | 2 | 7.5 |
+| The 7 operational variants, before | 14 000 | 14 000 | 11 703 (83.6%) | 44 | 48 | 7 295 | 5.0 |
+| The 7 operational variants, after | 14 000 | 14 000 | 12 036 (86.0%) | 72 | 442 | 2 | 2.0 |
 
-The one miss: with a background loss equal to the baseline, a core switch
-that lost 0.6% was reported as one of its rail's two spine groups with a
-confidence of 0.971. In a rail of two spine groups every path that crosses
-the core also touches that group, so the two differ only by the paths inside
-the group, and noise on those tipped the balance. The findings claimed seven
-times more misses than occurred, so the confidences err on the cautious side
-in this simulator.
+No finding of the solver after the rework that holds no fault had a
+confidence of 0.999 or more. The four that remain claim 0.971 to 0.984: a
+rail named for a fault below it next to a ToR with half its uplinks
+(twice), a spine group named for a core switch above it (the miss the first
+version already had), and a spine group named for two weak faults under and
+above it. The findings claimed 9.5 misses.
 
-By variant, the share of the faults that were localized ranged from 97–99%
-(full facts, and background loss at the baseline) down to 76–80% (70%
-of the agents silent), 77–83% (the small fabric, and the single spine group)
-and 63–68% (no topology file, where faults above the ToRs cannot be
-localized). The rest were too weak to tell from noise, or reported as
-ambiguous or not localizable.
+By variant, on the five seeds:
 
-The solver was developed against this simulator, and three of the four
-seeds above were also run while its last rules were written: findings
-without a fault in earlier runs of the seeds 99, 2026 and 31337 are what led
-to the hinted siblings, the scope dispersion limit and the rule for ToRs
-without facts. Only the seed 424242 was run once, after the solver was
-final (4800 scenarios, no finding without a fault, 1.9 claimed). A simulator
+| Variant | Localized before | after | Findings that hold no fault, before | after |
+|-|-|-|-|-|
+| full facts | 97.7% | 96.8% | 0 | 0 |
+| rails only | 93.2% | 92.5% | 0 | 0 |
+| no topology file | 66.5% | 64.5% | 0 | 0 |
+| 30% of the agents silent | 96.0% | 95.2% | 0 | 0 |
+| 70% of the agents silent | 78.8% | 77.8% | 0 | 0 |
+| two faults at once | 95.8% | 94.3% | 1 | 0 |
+| three faults at once | 94.2% | 91.3% | 1 | 1 |
+| 2 hosts per ToR, 2 inter-ToR targets, 4 flow labels | 80.2% | 79.1% | 0 | 0 |
+| one flow label | 95.0% | 94.8% | 0 | 0 |
+| one rail, one spine group, 8 ToRs | 79.0% | 64.2% | 0 | 0 |
+| 3 spine groups of 2 ToRs, 3 hosts | 93.8% | 90.2% | 0 | 0 |
+| background loss at the baseline | 99.3% | 98.3% | 1 | 1 |
+| one ToR, 16 hosts | 47.5% | 30.7% | 0 | 0 |
+| one ToR with half its uplinks | 96.4% | 95.3% | 32 | 2 |
+| agents' timing | 98.3% | 97.5% | 0 | 0 |
+| agents' timing, clocks up to 10 s apart | 97.8% | 97.2% | 0 | 0 |
+| agents' timing, three agents restart | 77.6% | 95.5% | 3 638 | 0 |
+| agents' timing, a rack restarts host by host | 73.5% | 92.0% | 3 058 | 0 |
+| agents' timing, one burst on a ToR | 93.9% | 93.5% | 567 | 0 |
+
+**What the rework cost.** On the twelve fabric variants the share of faults
+named by a `localized` finding fell from 90.2% to 87.7%. Most of that is
+deliberate: faults that the first version localized and that this one
+reports as `not_localizable` (1 148 against 636), with the faulty component
+as the scope or as its only member.
+
+- With one spine group (79.0% to 64.2%) and with one ToR (47.5% to 30.7%),
+  a fault of the group's spines, or of the single ToR, is now "all paths":
+  it cannot be told from a baseline set too low.
+- A weak fault in a ToR's uplinks is folded into its spine group when the
+  group's other paths were probed too little to rule out a fault above, or
+  when the group is degraded as well (three small spine groups: 93.8% to
+  90.2%, with 71 `not_localizable` findings where there were none; three
+  faults at once: 94.2% to 91.3%, with 38 where there were 3).
+- The other variants lost about one point each. The causes were not
+  separated.
+
+**How far the seeds are independent.** The solver was developed against
+this simulator. The seeds 99, 2026 and 31337 were run while the first
+version's last rules were written, and 424242 once after it. In this
+rework, 600613 was run for the first time on a nearly final solver and
+found two things: a rack restart during a fault reported as another fault,
+and a spine group named with full confidence for two weak faults. Both
+were fixed (the registration rule, the share of several components in the
+confidence), so that seed is no longer independent either. The final
+solver was then run once on a seed that had never been used, 777001: 7600
+scenarios and 8800 faults over the 19 variants, 87.2% of the faults
+localized, no finding that holds no fault, 2.0 misses claimed. A simulator
 also shares its author's assumptions: independent drops per packet, uniform
-ECMP hashing, no correlated bursts beyond those injected.
+ECMP hashing, and only the operational events listed above.
 
 `tomography_test.go` checks the fit against its closed form, the components
 of a path for every combination of facts, each evidence rule, and that the
 result does not depend on the order of arrival. `FuzzLocalize` and
 `FuzzLocalizerIngest` run the solver and the ingest path on arbitrary
-evidence and reports; `FuzzParseTopology` the parser.
+evidence and reports, for every span from 1 to 64 windows, with unaligned
+windows and responders that change at arbitrary times; `FuzzParseTopology`
+the parser.
 
 ## Limitations
 
@@ -641,31 +1168,107 @@ evidence and reports; `FuzzParseTopology` the parser.
   defaults (baseline, prior, sibling limits) are reasoned, not measured.
 - **ToR IDs are required.** RNICs without a ToR (`unspecified`) are left
   out; a fleet without ToR IDs yields no findings.
-- **One controller must see all reports.** Evidence is in memory and not
-  shared. Behind a load balancer each controller sees a part and finds less.
-  A restart loses the evidence; findings need two windows again.
-- **Clocks and windows.** Agents must agree on the window (the same
-  `analysis_window_sec`, clocks within a window of each other and of the
-  controller). Windows more than one window ahead of the controller's clock
-  are refused, and the paths of agents with another window length than most
-  are left out.
+- **One controller must see an agent's registrations and reports.**
+  Evidence is in memory and not shared, and it is taken only from agents
+  whose registration this controller process served (see
+  [Who states evidence](#who-states-evidence)). With several controllers
+  each sees a part and finds less, and each takes the agents of the others
+  for hosts that never report: it is not told when they restart, and the
+  direction of the loss tells nothing about a host that sends no probes
+  here. A restart of such an agent that keeps probers on the old queue pair
+  for three windows can then be reported as a host that does not answer.
+  Behind a proxy that balances per call, every summary is refused and
+  nothing is reported; the refusals are counted and logged. A controller
+  restart loses the evidence: summaries count again after each agent's next
+  registration (at most 60 s), the probes to an RNIC 150 s after that, and
+  findings need three windows again.
+- **No authentication.** A client that can reach the controller's port can
+  register an agent and report for it, and with that make the localizer
+  name a healthy component or hide a fault. The checks on who states
+  evidence stop mistakes and cheap abuses, not a client that registers.
+- **Clocks and windows.** Agents must agree on the window: the same
+  `analysis_window_sec`, and clocks within a few seconds of each other and
+  of the controller. A burst is not reported as long as its length plus the
+  clock difference stays under about 20 s; clocks further apart shorten the
+  bursts that are filtered. Windows more than one window ahead of the
+  controller's clock are refused, and the paths of agents with another
+  window length than most are left out.
 - **Facts are trusted.** A ToR placed in the wrong spine group yields wrong
   findings. A tier that the file leaves out is reported on the tier above
   it, or, for a weak fault, can show as a single member of that tier.
+- **Even uplinks are assumed.** The model takes the ToRs of a scope to
+  spread their paths over the same number of uplinks. Because that cannot
+  be checked, a ToR's uplinks are not reported on their own while the scope
+  above is degraded, or when the scope's other paths carry too little
+  evidence: the finding is `not_localizable` on the scope with the ToR as a
+  member, also when the fault really is in that ToR's uplinks. A ToR with
+  less than a fifth of its siblings' uplinks, under a weak fault of a spine
+  that leaves the rest of the group below the detection threshold, can
+  still be named for its uplinks. The same holds one tier up for a spine
+  group with fewer links to the cores.
+- **A host or an agent that does not answer.** A host that is down, or
+  whose agent is stopped (also on purpose), neither answers probes nor
+  reports. When that lasts longer than the evidence span, it is reported as
+  `host` (or `rnic` on a host with one RNIC) with `silent=true`, until it
+  answers again or the registry stops handing it out as a target
+  (`active_threshold_sec`, then the agents' next pinglist). The finding
+  means "does not answer", not "hardware fault". It clears as soon as the
+  agent registers again: the probes sent to it since its last registration
+  are then left out. An agent restart is not reported: the registration
+  comes before three windows of loss have closed.
+- **Planned work looks like a fault.** A ToR that is rebooted is reported
+  as `tor` while it is down. A rack whose hosts are all down (a
+  maintenance, or a rack that loses power) leaves nothing under the ToR
+  that reports, so the ToR and its uplinks explain the same evidence: one
+  `ambiguous` finding per rail that lists both, not one finding per host.
+  When every agent of the fleet restarts within a minute and this
+  controller is not told (the agents register with another controller
+  process), no RNIC is left whose probes show that the network is intact:
+  loss on all paths is reported as `background`, not localizable, for up to
+  two minutes.
+- **The smallest deployments.** With one ToR, or one spine group, loss on
+  all paths (or on all paths between ToRs) is `not_localizable`: a fault of
+  that ToR or group cannot be told from a baseline that is too low.
+- **Findings near the detection threshold come and go.** A finding is a
+  function of the current span, without hysteresis. As the span slides, a
+  fault whose evidence is close to the threshold is reported in some
+  evaluations and not in others, or changes between `localized` on a ToR's
+  uplinks and `not_localizable` on its spine group. In the simulated
+  fabric, with one of four uplinks of a ToR dropping packets, over 80
+  evaluations: at a loss of 0.4% there was no finding; at 0.6% a finding in
+  10 evaluations, with 8 changes; at 0.8% in 50, with 21 changes; at 1.2%
+  in 79, with 11 changes; at 2% and above in all 80, without a change. A
+  component other than the faulty one was not named in any of them. Alert
+  on a finding that lasts (`for:` in an alert rule), not on its first
+  appearance.
 - **Weak faults above ToRs without facts** are reported as
   `not_localizable` with the ToR as a member, also when the fault is in that
   ToR's uplinks: the other ToRs carry too little evidence to clear the tier
   above.
 - **Correlated loss is not modelled.** Loss in bursts carries less
   information per lost probe than the model assumes. The persistence rule and
-  the dispersion discount limit the effect; they do not remove it.
-- **Three or more faults that share paths** (a spine and a core switch of
-  one rail, with two spine groups) can leave a finding that is `ambiguous`
-  where a single fault would be `localized`.
+  the dispersion discount limit the effect; they do not remove it. A burst
+  of more than about 20 s can be reported until it leaves the span.
+- **An RTT tail above the baseline.** When healthy paths are over the RTT
+  threshold more often than the fixed baseline allows, the whole fabric
+  shows an excess. It is reported as `background`, or, when one rack holds
+  most of the paths and chance favours it, as `ambiguous` between that
+  rack's ToR and the background. In the simulation, with one rack of 16, 32
+  or 48 hosts among 4-host racks, 210 evaluations each: at a tail of 1.5
+  times the baseline, at most 7 evaluations had such an ambiguous finding;
+  at 1.2 times, at most 1; at the baseline and below, there was no finding
+  at all. No evaluation had a localized finding.
+- **Several faults that share paths.** Three or more (a spine and a core
+  switch of one rail, with two spine groups) can leave a finding that is
+  `ambiguous` where a single fault would be `localized`. Two weak faults
+  under one tier (an uplink of a ToR and a core switch above its spine
+  group, each below 1%) can be reported as that tier, with a confidence
+  that says how much less probable the two are, or not at all, until one
+  of them is strong enough to be told apart.
 - **Hosts are known from their own reports.** A host whose agent never
   reported is seen RNIC by RNIC.
-- **At most 16 findings per signal.** A rack losing power is 16 host
-  findings and a count of none of the rest.
+- **At most 16 findings per signal.** More components degraded at once than
+  that are reported up to the sixteenth; the rest are not counted.
 
 ## Not implemented
 
@@ -684,6 +1287,11 @@ evidence and reports; `FuzzParseTopology` the parser.
 - **Exact cross-agent RTT tails.** The RTT signal uses each path's own p99.
   Summing histogram buckets per ToR pair needs a `PathSummary` field.
 - **Persistence and history** of findings or evidence.
+- **Hysteresis** for findings near the detection threshold (see
+  [Limitations](#limitations)).
+- **Authentication of reporters**, and a registry query to verify a
+  report's source RNIC on a controller that did not serve the registration.
+- **A command-line check of the topology file** before a restart.
 - **Reloading** the topology file without a restart.
 - **The registry's planes** as a source of rails.
 - **Packaging** of the example topology file.
@@ -723,3 +1331,24 @@ and left the fabric model for later. What changed:
   guess that would decide ties.
 - **Localizing on the agent or in the collector.** Rejected in the earlier
   draft, for reasons that still hold: neither sees all agents.
+- **Comparing the queue pair number of a summary with the registered one**
+  to drop probes sent to a restarted responder (`PathSummary.target_qpn`).
+  Rejected: the agent aggregates a path's probes per window whatever queue
+  pair they were sent to, so one summary mixes probes to the old and the
+  new one. Leaving out the windows around the registration of a new queue
+  pair needs no per-probe identity.
+- **The direction of the loss alone** against agent restarts. It was the
+  first fix and is still there for what the controller is not told. Alone
+  it is not enough: when the restarted rack's own probes carry a real loss
+  (an uplink fault of its ToR), the direction tells nothing, and a
+  400-scenario sweep found the restart reported as a fault of the ToR.
+- **Verifying a report's source RNIC with a registry query.** Rejected for
+  now: one query per report, on a table the registration heartbeats already
+  write 270 times per second at 16 000 agents. The controller's own record
+  of the registrations it served costs nothing and fails closed.
+- **Hysteresis (a finding stays until its evidence falls below a lower
+  threshold).** Rejected: the findings would depend on the order of
+  evaluations and could no longer be reproduced from a span. The cost is
+  the flapping described under Limitations.
+- **Starting without localization on an invalid topology file.** Rejected,
+  see [Topology facts](#topology-facts).

@@ -22,11 +22,23 @@
 # and the file names only the rail, a fault in one pod's spines is reported
 # on the rail as a whole.
 #
+# The file states which ToRs share a tier, not how many links each has. The
+# controller takes the ToRs of a spine group to have the same number of
+# uplinks. A ToR with fewer (one is down) loses more than its siblings when
+# a spine of the group drops packets; the controller then names the spine
+# group and lists the ToR, and does not report the ToR's uplinks on their
+# own.
+#
+# In a fabric of one ToR in all, or of one spine group in all, loss on every
+# path of that ToR (or between the ToRs of that group) is reported as not
+# localizable: nothing in the data tells it from a baseline set too low.
+#
 # The file is read once at startup; the controller exits on a file it
 # cannot interpret in full (an unknown key, a ToR listed twice, a spine
-# group whose ToRs name different rails). scripts/topology/
-# build_device_tor_map.py --format topology writes the ToRs and rails of a
-# rail-optimized fabric from collected RNIC facts.
+# group whose ToRs name different rails, a name of more than 255 bytes or
+# with a control character). scripts/topology/build_device_tor_map.py
+# --format topology writes the ToRs and rails of a rail-optimized fabric
+# from collected RNIC facts, and refuses names the controller would reject.
 version: 1
 tors:
   # Rail 0: two spine groups joined by the rail's core switches.

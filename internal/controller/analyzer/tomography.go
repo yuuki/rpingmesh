@@ -105,10 +105,6 @@ const (
 	// that names the scope and lists the members.
 	maxSiblings = 2
 
-	// maxScopeDispersion is the dispersion of a scope above which its
-	// members are not reported individually (see siblingLimit).
-	maxScopeDispersion = 2.0
-
 	// maxMembersListed bounds the members a folded finding lists.
 	maxMembersListed = 16
 
@@ -141,6 +137,9 @@ type spanRNIC struct {
 	// delivered (see markUnanswering). The loss solver leaves the paths to
 	// it out.
 	unanswering bool
+	// reports: the RNIC is the source of at least one path with probes in
+	// the span.
+	reports bool
 }
 
 // spanTor is one ToR of an evidence span with its topology facts.

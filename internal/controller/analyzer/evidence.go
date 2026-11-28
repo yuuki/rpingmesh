@@ -264,6 +264,13 @@ type evidenceStats struct {
 	// dropped: paths not kept because a window reached maxPathsPerWindow or
 	// its memory budget, or the reporting agent its share of the window.
 	dropped uint64
+	// accepted: summaries that became evidence.
+	accepted uint64
+}
+
+// refused is the number of summaries refused as evidence.
+func (s evidenceStats) refused() uint64 {
+	return s.unattributable + s.outOfRange + s.implausible + s.foreign
 }
 
 // evidenceStore keeps the per-window path evidence of the most recent
@@ -371,6 +378,7 @@ func (s *evidenceStore) observe(agentID string, sum *controller_agent.PathSummar
 		}
 	}
 	w.version++
+	s.stats.accepted++
 
 	if agentID != "" {
 		if _, known := s.agents[src]; known || len(s.agents) < maxKnownAgentsRNICs {

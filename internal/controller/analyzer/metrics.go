@@ -24,6 +24,7 @@ type Metrics struct {
 	// Localization instruments; nil until registerLocalization succeeds.
 	localizationRuns    metric.Int64Counter
 	localizationDropped metric.Int64Counter
+	localizationRefused metric.Int64Counter
 }
 
 // NewMetrics registers the analyzer instruments on the given meter. The meter
@@ -115,11 +116,19 @@ func (m *Metrics) registerLocalization(read func() []Finding) error {
 	}
 	dropped, err := m.meter.Int64Counter(
 		"rpingmesh.analyzer.localization_dropped_paths_total",
-		metric.WithDescription("Total number of path summaries left out of the localization evidence because a window reached analyzer_localization_max_paths_per_window"),
+		metric.WithDescription("Total number of path summaries left out of the localization evidence because a window reached analyzer_localization_max_paths_per_window or its memory budget, or one agent its share of a window"),
 		metric.WithUnit("{path}"),
 	)
 	if err != nil {
 		return fmt.Errorf("create localization_dropped_paths_total counter: %w", err)
+	}
+	refused, err := m.meter.Int64Counter(
+		"rpingmesh.analyzer.localization_refused_summaries_total",
+		metric.WithDescription("Total number of path summaries refused as localization evidence, by reason: foreign (the source RNIC is not registered to the reporting agent with this controller, or another agent reports it), implausible (more probes than the window has milliseconds), out_of_range (a window that is too old, in the future or not aligned to its length), unattributable (no GID or ToR)"),
+		metric.WithUnit("{summary}"),
+	)
+	if err != nil {
+		return fmt.Errorf("create localization_refused_summaries_total counter: %w", err)
 	}
 	suspects, err := m.meter.Int64ObservableGauge(
 		"rpingmesh.analyzer.localization_suspects",
@@ -177,6 +186,7 @@ func (m *Metrics) registerLocalization(read func() []Finding) error {
 
 	m.localizationRuns = runs
 	m.localizationDropped = dropped
+	m.localizationRefused = refused
 	return nil
 }
 
@@ -208,6 +218,23 @@ func (m *Metrics) recordLocalizationRun(ctx context.Context) {
 		return
 	}
 	m.localizationRuns.Add(ctx, 1)
+}
+
+// Reasons for which a path summary is refused as localization evidence: the
+// values of the "reason" attribute of localization_refused_summaries_total.
+const (
+	RefusedForeign        = "foreign"
+	RefusedImplausible    = "implausible"
+	RefusedOutOfRange     = "out_of_range"
+	RefusedUnattributable = "unattributable"
+)
+
+// recordRefused counts path summaries refused as localization evidence.
+func (m *Metrics) recordRefused(ctx context.Context, reason string, n uint64) {
+	if m == nil || m.localizationRefused == nil || n == 0 {
+		return
+	}
+	m.localizationRefused.Add(ctx, int64(n), metric.WithAttributes(attribute.String("reason", reason)))
 }
 
 // recordDroppedPaths counts the path summaries a full window refused.

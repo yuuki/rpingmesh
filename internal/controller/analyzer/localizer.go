@@ -137,10 +137,14 @@ type localizer struct {
 	// unlistedTors, droppedPaths and mixedWindows are what the previous
 	// evaluation saw of the conditions that weaken the evidence, so that
 	// each is logged when it changes and not on every evaluation.
-	unlistedTors     int
-	droppedPaths     uint64
-	refusedSummaries uint64
-	mixedWindows     bool
+	unlistedTors int
+	droppedPaths uint64
+	mixedWindows bool
+	unanswering  int
+	// refusalLogAt and refusalLogged are when logRefusals last warned, and
+	// the counters it reported then.
+	refusalLogAt  time.Time
+	refusalLogged evidenceStats
 
 	// findings is the result of the latest evaluation, read by the metric
 	// callbacks.
@@ -193,6 +197,7 @@ func (l *localizer) observe(ctx context.Context, agentID string, summaries []*co
 	}
 	dropped := 0
 	l.mu.Lock()
+	before := l.store.stats
 	for _, s := range summaries {
 		switch {
 		case s == nil:
@@ -204,8 +209,50 @@ func (l *localizer) observe(ctx context.Context, agentID string, summaries []*co
 			dropped++
 		}
 	}
+	after := l.store.stats
 	l.mu.Unlock()
 	l.metrics.recordDroppedPaths(ctx, dropped)
+	l.metrics.recordRefused(ctx, RefusedForeign, after.foreign-before.foreign)
+	l.metrics.recordRefused(ctx, RefusedImplausible, after.implausible-before.implausible)
+	l.metrics.recordRefused(ctx, RefusedOutOfRange, after.outOfRange-before.outOfRange)
+	l.metrics.recordRefused(ctx, RefusedUnattributable, after.unattributable-before.unattributable)
+}
+
+// refusalLogInterval is the least time between two warnings about refused
+// summaries.
+const refusalLogInterval = time.Minute
+
+// logRefusals warns that summaries were refused as evidence since the last
+// warning, at most once per refusalLogInterval. It does not depend on an
+// evaluation: when every summary is refused (a proxy sends the agents'
+// registrations and their reports to different controllers), there is no
+// evidence and no evaluation runs, and this line is the only sign in the
+// log that fault localization is on and reports nothing.
+func (l *localizer) logRefusals() {
+	now := l.now()
+	l.mu.Lock()
+	stats := l.store.stats
+	l.mu.Unlock()
+
+	l.evalMu.Lock()
+	defer l.evalMu.Unlock()
+	last := l.refusalLogged
+	if stats.refused() == last.refused() || (!l.refusalLogAt.IsZero() && now.Sub(l.refusalLogAt) < refusalLogInterval) {
+		return
+	}
+	l.refusalLogAt, l.refusalLogged = now, stats
+	accepted := stats.accepted - last.accepted
+	ev := l.logger.Warn().
+		Uint64("foreign", stats.foreign-last.foreign).
+		Uint64("implausible", stats.implausible-last.implausible).
+		Uint64("out_of_range", stats.outOfRange-last.outOfRange).
+		Uint64("unattributable", stats.unattributable-last.unattributable).
+		Uint64("accepted", accepted)
+	if accepted == 0 {
+		ev.Msg("Every path summary since the last report of this kind was refused as localization evidence: fault localization has no evidence and reports nothing. foreign: the source RNIC is not registered to the reporting agent with this controller process (after a controller restart until the agents register again, or for good when a proxy sends registrations and reports to different controllers), or another agent reports it; implausible: more probes than the window has milliseconds; out_of_range: a window that is too old, in the future or not aligned to its length; unattributable: no GID or ToR")
+		return
+	}
+	ev.Msg("Path summaries were refused as localization evidence (foreign: the source RNIC is not registered to the reporting agent with this controller process, or another agent reports it; implausible: more probes than the window has milliseconds; out_of_range: a window that is too old, in the future or not aligned to its length; unattributable: no GID or ToR)")
 }
 
 // run evaluates on every tick until ctx is cancelled.
@@ -216,6 +263,7 @@ func (l *localizer) run(ctx context.Context) {
 		select {
 		case <-ticker.C:
 			l.evaluateRecovering(ctx)
+			l.logRefusals()
 		case <-ctx.Done():
 			return
 		}
@@ -341,12 +389,11 @@ func (l *localizer) logWeakEvidence(sp *span, stats evidenceStats, otherPaths in
 			Msg("Path summaries were left out of the localization evidence: a window reached analyzer_localization_max_paths_per_window or its memory budget, or one agent reported more paths than its share of a window")
 		l.droppedPaths = stats.dropped
 	}
-	if refused := stats.foreign + stats.implausible; refused != l.refusedSummaries {
-		l.logger.Warn().
-			Uint64("foreign_summaries", stats.foreign).
-			Uint64("implausible_summaries", stats.implausible).
-			Msg("Path summaries were refused as localization evidence: their source RNIC is not registered to the reporting agent with this controller or is reported by another agent (foreign), or they count more probes than their window has milliseconds (implausible). The counts are totals since the controller started")
-		l.refusedSummaries = refused
+	if sp.unanswering != l.unanswering {
+		l.unanswering = sp.unanswering
+		l.logger.Info().
+			Int("rnics", sp.unanswering).
+			Msg("Probes to these RNICs are lost while their own probes are delivered: their agents restarted or their responders do not answer. The paths to them are left out of fault localization")
 	}
 }
 
@@ -421,6 +468,11 @@ func logFindingFields(ev *zerolog.Event, f Finding) *zerolog.Event {
 
 func logComponentFields(ev *zerolog.Event, c Component) *zerolog.Event {
 	ev = ev.Str("component", c.Kind)
+	if c.Silent {
+		// It does not answer and does not report: down, or its agent is
+		// stopped.
+		ev = ev.Bool("silent", true)
+	}
 	for _, f := range []struct{ key, value string }{
 		{"tor", c.Tor},
 		{"spine_group", c.SpineGroup},
@@ -526,6 +578,9 @@ func buildSpan(windows []*windowSnapshot, topo *Topology) *span {
 				pathIdx[spanKey] = idx
 			}
 			p := &sp.paths[idx]
+			if ev.probes > 0 {
+				sp.rnics[src].reports = true
+			}
 			p.probes = saturatingAdd(p.probes, ev.probes)
 			p.failed = saturatingAdd(p.failed, ev.failed)
 			if ev.failed > 0 {

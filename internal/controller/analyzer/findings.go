@@ -67,6 +67,11 @@ type Component struct {
 	// stated facts of the ToR for the kinds below.
 	SpineGroup string
 	Rail       string
+	// Silent reports that an rnic sent no probes in the evidence span, or
+	// that none of a host's RNICs did. The evidence against it is then that
+	// it does not answer, which is all the data supports: a host that is
+	// down and an agent that is stopped look the same.
+	Silent bool
 	// GID identifies an rnic component; AgentID an rnic's or a host's agent
 	// ("" when no agent reported the RNIC). Neither is ever a metric
 	// attribute.
@@ -232,9 +237,17 @@ func (s *solver) component(c int32) Component {
 	case ComponentRNIC:
 		rnic := &sp.rnics[c]
 		comp.GID, comp.AgentID = rnic.gid, rnic.agent
+		comp.Silent = !rnic.reports
 		torFacts(&comp, rnic.tor)
 	case ComponentHost:
 		comp.AgentID = sp.hosts[c-s.baseHost]
+		comp.Silent = true
+		for i := range sp.rnics {
+			if sp.rnics[i].host == c-s.baseHost && sp.rnics[i].reports {
+				comp.Silent = false
+				break
+			}
+		}
 	case ComponentTor:
 		torFacts(&comp, c-s.baseTor)
 	case ComponentTorUplink:
@@ -295,13 +308,6 @@ func (s *solver) sibling(c int32) (tier int, member, scope int32, ok bool) {
 // siblingLimit is the most members of the group that are reported
 // individually.
 //
-// No member is reported individually under a scope that is itself part of
-// the explanation with a dispersion above maxScopeDispersion. The scope's
-// excess is then spread too unevenly over its paths for the model to hold
-// (a fault in a tier the facts do not describe, between the scope and its
-// members, looks like this), and what remains on one member after
-// subtracting the scope's average is that unevenness, not a second fault.
-//
 // A ToR's uplinks need more care, because a fault in the tier above can
 // look like them. The model holds that a ToR spreads its paths evenly over
 // as many uplinks as its siblings. A ToR with fewer uplinks (by design, or
@@ -324,7 +330,7 @@ func (s *solver) sibling(c int32) (tier int, member, scope int32, ok bool) {
 //     two ToRs' uplinks are folded: two uplink faults cannot be told from
 //     one fault in an unknown tier above both.
 func (s *solver) siblingLimit(g *siblingGroup) int {
-	if s.selected[g.scope] && (g.uplinks || g.tier == tierGroup || s.dispersion(g.scope, s.theta[g.scope]) > maxScopeDispersion) {
+	if s.selected[g.scope] && (g.uplinks || g.tier == tierGroup) {
 		return 0
 	}
 	if g.tier == tierTor && g.uplinks {

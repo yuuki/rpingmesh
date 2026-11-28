@@ -1039,3 +1039,173 @@ func TestLocalizer_VerifySource(t *testing.T) {
 		t.Errorf("verifier calls = %v, want %v", calls, want)
 	}
 }
+
+// TestEvidenceStore_RefusesLongAgentIDs verifies that the store keeps no
+// agent ID longer than a registration's may be, whoever calls it.
+func TestEvidenceStore_RefusesLongAgentIDs(t *testing.T) {
+	store := newEvidenceStore(2, 100, 0)
+	nowNs := windowEnd(0)
+	o := obs{src: "a", srcTor: "tor-0", dst: "b", dstTor: "tor-1", total: 30}
+	store.observe(strings.Repeat("x", maxAgentIDLen), o.summary(0), nowNs)
+	if len(store.agents) != 1 || len(store.windows) != 1 {
+		t.Fatalf("an agent ID of %d bytes was refused", maxAgentIDLen)
+	}
+	o.src = "c"
+	store.observe(strings.Repeat("x", maxAgentIDLen+1), o.summary(0), nowNs)
+	if len(store.agents) != 1 || len(store.windows[0].pathKeys) != 1 || store.stats.unattributable != 1 {
+		t.Errorf("an agent ID of %d bytes: %d agent records, %d paths, %d unattributable; want 1, 1 and 1",
+			maxAgentIDLen+1, len(store.agents), len(store.windows[0].pathKeys), store.stats.unattributable)
+	}
+}
+
+// TestLocalizer_NoEvidenceIsSilentAndVisible covers a controller that
+// cannot confirm any reporter: the agents' registrations reach another
+// controller (a proxy balances per call), or this one has just restarted.
+// A ToR loses 5% of its probes. Nothing is reported, no evidence is kept,
+// every summary is counted as refused, and the log says so without any
+// evaluation having run: at most once a minute.
+func TestLocalizer_NoEvidenceIsSilentAndVisible(t *testing.T) {
+	metrics, reader := newTestMetrics(t)
+	az, clock := newTestLocalizer(t, LocalizationConfig{VerifySource: func(string, string) bool { return false }}, metrics)
+	var logs bytes.Buffer
+	az.loc.logger = zerolog.New(&logs)
+	ctx := context.Background()
+
+	window := lossyTor0()
+	for w := 0; w < 4; w++ {
+		ingestWindow(az, clock, w, window)
+		clock.ns = windowClose(w)
+		if az.loc.evaluate(ctx) {
+			t.Errorf("window %d: an evaluation ran without evidence", w)
+		}
+		az.loc.logRefusals()
+	}
+	requireNone(t, az.loc.currentFindings())
+	if n := len(az.loc.store.windows); n != 0 {
+		t.Errorf("%d windows kept from reporters that could not be confirmed", n)
+	}
+
+	refused := collectSum(t, reader, "rpingmesh.analyzer.localization_refused_summaries_total")
+	if len(refused.DataPoints) != 1 || refused.DataPoints[0].Value != int64(4*len(window)) {
+		t.Fatalf("localization_refused_summaries_total = %+v, want one series of %d", refused.DataPoints, 4*len(window))
+	}
+	if reason, _ := refused.DataPoints[0].Attributes.Value("reason"); reason.AsString() != RefusedForeign {
+		t.Errorf("reason = %q, want %q", reason.AsString(), RefusedForeign)
+	}
+
+	// The four calls are 30 s apart: the first and the third are due, and
+	// each reports what was refused since the warning before.
+	lines := strings.Split(strings.TrimSpace(logs.String()), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("%d log lines, want 2: %s", len(lines), logs.String())
+	}
+	var first, second map[string]any
+	if err := json.Unmarshal([]byte(lines[0]), &first); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal([]byte(lines[1]), &second); err != nil {
+		t.Fatal(err)
+	}
+	if first["level"] != "warn" || first["foreign"] != float64(len(window)) || first["accepted"] != float64(0) ||
+		!strings.Contains(first["message"].(string), "has no evidence and reports nothing") {
+		t.Errorf("first warning = %v", first)
+	}
+	if second["foreign"] != float64(2*len(window)) {
+		t.Errorf("second warning counts %v foreign summaries, want the %d of two windows", second["foreign"], 2*len(window))
+	}
+	// Bring the log up to date before the next part.
+	clock.ns += 60 * uint64(time.Second)
+	az.loc.logRefusals()
+
+	// Within a minute of the last warning nothing more is logged, however
+	// many summaries are refused; after it, one line covers them all.
+	logs.Reset()
+	last := clock.ns
+	for i := 0; i < 3; i++ {
+		ingestWindow(az, clock, 4, window)
+		clock.ns = last + uint64(i+1)*10*uint64(time.Second)
+		az.loc.logRefusals()
+	}
+	if logs.Len() != 0 {
+		t.Errorf("warnings within a minute of the last one: %s", logs.String())
+	}
+	clock.ns = last + 60*uint64(time.Second)
+	az.loc.logRefusals()
+	var later map[string]any
+	if err := json.Unmarshal(bytes.TrimSpace(logs.Bytes()), &later); err != nil {
+		t.Fatalf("%v: %s", err, logs.String())
+	}
+	if later["foreign"] != float64(3*len(window)) {
+		t.Errorf("warning after a minute counts %v foreign summaries, want %d", later["foreign"], 3*len(window))
+	}
+	logs.Reset()
+	az.loc.logRefusals()
+	if logs.Len() != 0 {
+		t.Errorf("a warning without new refusals: %s", logs.String())
+	}
+}
+
+// TestLocalizer_RefusalsAreCountedByReason verifies the reasons of
+// localization_refused_summaries_total, and that the warning names what
+// was accepted when some summaries were.
+func TestLocalizer_RefusalsAreCountedByReason(t *testing.T) {
+	metrics, reader := newTestMetrics(t)
+	az, clock := newTestLocalizer(t, LocalizationConfig{}, metrics)
+	var logs bytes.Buffer
+	az.loc.logger = zerolog.New(&logs)
+	clock.ns = windowEnd(0)
+
+	good := obs{src: "a", srcTor: "tor-0", dst: "b", dstTor: "tor-1", total: 30}.summary(0)
+	foreign := obs{src: "a", srcTor: "tor-0", dst: "c", dstTor: "tor-1", total: 30}.summary(0)
+	implausible := obs{src: "d", srcTor: "tor-0", dst: "b", dstTor: "tor-1", total: testWindowMs + 1}.summary(0)
+	unaligned := obs{src: "d", srcTor: "tor-0", dst: "b", dstTor: "tor-1", total: 30}.summary(0)
+	unaligned.WindowStartUnixNs++
+	noTor := obs{src: "d", dst: "b", dstTor: "tor-1", total: 30}.summary(0)
+	az.Ingest(context.Background(), &controller_agent.ProbeAnalysisReport{AgentId: "host-a", Summaries: []*controller_agent.PathSummary{good}})
+	az.Ingest(context.Background(), &controller_agent.ProbeAnalysisReport{AgentId: "host-d", Summaries: []*controller_agent.PathSummary{
+		foreign, implausible, implausible, unaligned, unaligned, unaligned, noTor, noTor, noTor, noTor,
+	}})
+
+	got := map[string]int64{}
+	for _, p := range collectSum(t, reader, "rpingmesh.analyzer.localization_refused_summaries_total").DataPoints {
+		reason, _ := p.Attributes.Value("reason")
+		got[reason.AsString()] = p.Value
+	}
+	want := map[string]int64{RefusedForeign: 1, RefusedImplausible: 2, RefusedOutOfRange: 3, RefusedUnattributable: 4}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Errorf("refused by reason = %v, want %v", got, want)
+	}
+
+	az.loc.logRefusals()
+	var line map[string]any
+	if err := json.Unmarshal(bytes.TrimSpace(logs.Bytes()), &line); err != nil {
+		t.Fatalf("%v: %s", err, logs.String())
+	}
+	if line["accepted"] != float64(1) || line["foreign"] != float64(1) || line["unattributable"] != float64(4) ||
+		strings.Contains(line["message"].(string), "has no evidence") {
+		t.Errorf("warning = %v", line)
+	}
+}
+
+// TestLocalizer_LogsUnansweringRNICs verifies that the localizer says, once,
+// that it leaves out the paths to RNICs that do not answer, and how many.
+func TestLocalizer_LogsUnansweringRNICs(t *testing.T) {
+	az, clock := newTestLocalizer(t, LocalizationConfig{}, nil)
+	var logs bytes.Buffer
+	az.loc.logger = zerolog.New(&logs).Level(zerolog.InfoLevel)
+	inbound := meshWindow(4, 4, 1000, func(st, sr, dt, dr int) uint32 {
+		if dt == 0 {
+			return 1000
+		}
+		return 0
+	})
+	for w := 0; w < 4; w++ {
+		ingestWindow(az, clock, w, inbound)
+		clock.ns = windowClose(w)
+		az.loc.evaluate(context.Background())
+	}
+	requireNone(t, az.loc.currentFindings())
+	if n := strings.Count(logs.String(), "left out of fault localization"); n != 1 || !strings.Contains(logs.String(), `"rnics":4`) {
+		t.Errorf("want one line about 4 RNICs that do not answer, got %d: %s", n, logs.String())
+	}
+}

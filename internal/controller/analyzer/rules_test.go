@@ -635,3 +635,167 @@ func TestRule_CatchAllCompetesWithALargeRack(t *testing.T) {
 	atBaseline := window(func(int) uint32 { return 2 })
 	requireLocalized(t, solveLoss(t, nil, repeat(atBaseline, 3)...), KindLoss, "tor/tor-0")
 }
+
+// TestRule_DetectionThreshold pins detectNats: a component enters the
+// explanation only when it gains what a lone component needs to reach the
+// minimum confidence, 14 + ln(0.95/0.05) = 16.94 nats, not at the prior of
+// 14 nats. The paths of tor-0 carry 315 lost probes where the baseline
+// expects 228, which gains 14.8 nats: tor-0 stays out. With 333 lost probes
+// (21.1 nats) it is in, and reported.
+func TestRule_DetectionThreshold(t *testing.T) {
+	if got, want := testParams().detectNats(), priorNats+math.Log(0.95/0.05); math.Abs(got-want) > 1e-12 {
+		t.Fatalf("detectNats = %v, want %v", got, want)
+	}
+	window := func(perWindow int) []obs {
+		i := 0
+		return meshWindow(3, 4, 1000, func(st, sr, dt, dr int) uint32 {
+			if st != 0 && dt != 0 {
+				return 0
+			}
+			// tor-0 has 76 paths: each loses one probe, and the first
+			// perWindow-76 of them one more.
+			i++
+			if i <= perWindow-76 {
+				return 2
+			}
+			return 1
+		})
+	}
+	s := newSolver(spanOf(t, nil, repeat(window(105), 3)...), KindLoss, testParams())
+	if !s.prepare() {
+		t.Fatal("no events")
+	}
+	if _, gain := s.fit(s.baseTor); gain <= priorNats || gain >= s.p.detectNats() {
+		t.Fatalf("tor-0 gains %v nats: the test needs a gain between the prior %v and the threshold %v", gain, priorNats, s.p.detectNats())
+	}
+	if order, _ := s.greedy(nil, maxExplanation); len(order) != 0 {
+		t.Errorf("components %v entered the explanation below the detection threshold", order)
+	}
+	requireNone(t, solveLoss(t, nil, repeat(window(105), 3)...))
+	requireLocalized(t, solveLoss(t, nil, repeat(window(111), 3)...), KindLoss, "tor/tor-0")
+}
+
+// TestRule_GroupUnderALossyRailIsFolded pins that a spine group is not
+// reported on its own under a rail that is itself part of the explanation.
+// Every path that leaves a spine group loses 1% (the rail's cores); the
+// paths that leave g0 lose 3%. A group with fewer links to the cores than
+// its siblings looks like this under a core that drops packets. The rail
+// is the finding, and it lists the group.
+func TestRule_GroupUnderALossyRailIsFolded(t *testing.T) {
+	topo := groupsTopology(t, 0, 0, 1, 1, 2, 2, 3, 3)
+	group := func(tor int) int { return tor / 2 }
+	window := meshWindow(8, 3, 1000, func(st, sr, dt, dr int) uint32 {
+		switch {
+		case group(st) == group(dt):
+			return 0
+		case group(st) == 0 || group(dt) == 0:
+			return 30
+		}
+		return 10
+	})
+	findings := solveLoss(t, topo, repeat(window, 3)...)
+	f := requireCandidates(t, findings, KindLoss, StateLocalized, "rail/r0")
+	if got := strings.Join(f.Members, ","); got != "g0" {
+		t.Errorf("members of the rail's finding = %q, want g0", got)
+	}
+}
+
+// TestRule_RemainderNeedsSteadyCover pins that a component without paths of
+// its own is judged on the remainder of its events only when the components
+// that cover its paths are steady. The paths of gid-0-0 lose 30% in the
+// first two windows (a burst of the RNIC), and all paths of its ToR lose
+// 30% in the last two (a burst of the ToR). Neither lasts. Over the four
+// windows the RNIC's paths lose 30% throughout, so after the ToR's average
+// share the remainder looks even; but the ToR is not steady, and the
+// remainder says nothing. Nothing is reported.
+func TestRule_RemainderNeedsSteadyCover(t *testing.T) {
+	window := func(rnicBurst, torBurst bool) []obs {
+		return meshWindow(3, 4, 1000, func(st, sr, dt, dr int) uint32 {
+			onRNIC := (st == 0 && sr == 0) || (dt == 0 && dr == 0)
+			onTor := st == 0 || dt == 0
+			if (rnicBurst && onRNIC) || (torBurst && onTor) {
+				return 300
+			}
+			return 0
+		})
+	}
+	sp := spanOf(t, nil, window(true, false), window(true, false), window(false, true), window(false, true))
+	s := newSolver(sp, KindLoss, testParams())
+	findings := s.solve()
+	requireNone(t, findings)
+
+	// The test needs both components in the explanation, the RNIC without
+	// enough paths of its own, and a remainder that is spread evenly.
+	rnic := int32(-1)
+	for i, r := range sp.rnics {
+		if r.gid == "gid-0-0" {
+			rnic = int32(i)
+		}
+	}
+	if !s.selected[rnic] || !s.selected[s.baseTor] {
+		t.Fatalf("explanation holds the RNIC: %v, the ToR: %v; the test needs both", s.selected[rnic], s.selected[s.baseTor])
+	}
+	if _, decided := s.persistsOnOwnPaths(rnic); decided {
+		t.Fatal("the RNIC is judged on paths of its own: the test needs it covered by the ToR")
+	}
+	if steady, decided := s.persistsOnOwnPaths(s.baseTor); !decided || steady {
+		t.Fatalf("the ToR on its own paths: steady %v, decided %v; the test needs a ToR that does not persist", steady, decided)
+	}
+}
+
+// TestComponent_SilentHostAndRNIC pins the Silent mark: a suspected RNIC
+// that sent no probes in the span, and a suspected host none of whose RNICs
+// did, are marked, so that the finding says "does not answer" and nothing
+// more. An RNIC or host that reports is not marked.
+func TestComponent_SilentHostAndRNIC(t *testing.T) {
+	// host-x has two RNICs, one under tor-0 and one under tor-1. Every
+	// probe to them is lost. In the first span they send nothing; in the
+	// second they do, and those probes are lost as well.
+	window := func(reports bool) []obs {
+		out := meshWindow(3, 4, 1000, func(int, int, int, int) uint32 { return 0 })
+		for tor := 0; tor < 2; tor++ {
+			x := fmt.Sprintf("x-%d", tor)
+			for r := 0; r < 4; r++ {
+				for peer := 0; peer < 3; peer++ {
+					in := link(peer, r, tor, 9, 1000, 1000)
+					in.dst = x
+					out = append(out, in)
+					if reports {
+						back := link(tor, 9, peer, r, 1000, 1000)
+						back.src, back.agent = x, "host-x"
+						out = append(out, back)
+					}
+				}
+			}
+		}
+		return out
+	}
+	silent := repeat(window(false), 3)
+	// The agent of the silent RNICs is known from an earlier report.
+	known := link(0, 9, 1, 0, 1, 0)
+	known.src, known.agent = "x-0", "host-x"
+	known2 := link(1, 9, 0, 0, 1, 0)
+	known2.src, known2.agent = "x-1", "host-x"
+	store := newEvidenceStore(4, 1<<20, 0)
+	store.observe("host-x", known.summary(0), windowEnd(0))
+	store.observe("host-x", known2.summary(0), windowEnd(0))
+	for w, win := range silent {
+		for _, o := range win {
+			store.observe(o.agent, o.summary(w+1), windowEnd(w+1))
+		}
+	}
+	// The span is the last three windows: the earlier report is outside it.
+	store.spanWindows = 3
+	sp := buildSpan(store.snapshots(windowClose(3)), nil)
+	findings := localize(sp, testParams(), testParams())
+	f := requireCandidates(t, findings, KindLoss, StateLocalized, "host/host-x")
+	if !f.Suspects[0].Component.Silent {
+		t.Errorf("a host that sent no probes in the span is not marked silent: %+v", f.Suspects[0].Component)
+	}
+
+	findings = solveLoss(t, nil, repeat(window(true), 3)...)
+	f = requireCandidates(t, findings, KindLoss, StateLocalized, "host/host-x")
+	if f.Suspects[0].Component.Silent {
+		t.Errorf("a host whose probes are in the span is marked silent")
+	}
+}

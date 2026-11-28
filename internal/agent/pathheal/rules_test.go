@@ -1105,6 +1105,38 @@ func TestHealthyCandidatesAreKeptForTheNextTurn(t *testing.T) {
 	}
 }
 
+// A steer ends the flow's round of evidence. With a cool-down that is not
+// longer than a window (the configuration allows a window of up to 300 s
+// and a cool-down from 60 s), the flow is decided again in the next window;
+// when it cannot be steered then, its "none" comes after a new round, not
+// with the count of the round that ended in the steer.
+func TestSteerEndsTheRoundOfEvidence(t *testing.T) {
+	cfg := noCandidates()
+	cfg.Cooldown = cfg.Window
+	f := newFeeder(t, cfg)
+	f.run(24, func(w int64) { // the last window that is judged is window 18
+		lost := 0
+		if w >= 1 {
+			lost = 10
+		}
+		f.service(dst1, 0x111, lost)
+		if w <= 3 {
+			// Two other flows of the application, which end after the
+			// windows that justify the steer.
+			f.service(dst1, 0x222, 0)
+			f.service(dst1, 0x333, 0)
+		}
+	})
+	// The flow is degraded in windows 1 to 3, which are judged while window
+	// 9 runs: the steer. Window 4 is judged while window 10 runs, without
+	// alternates; twice N + 1 windows later, window 18 is the first one
+	// after which the "none" is due.
+	want := []string{"steer/healthy_alternates after window 3", "none/no_alternate_evidence after window 18"}
+	if got := f.outcomes(); len(got) != 2 || got[0] != want[0] || got[1] != want[1] {
+		t.Errorf("advisories: %v; want %v", got, want)
+	}
+}
+
 // A destination whose probes keep going to two responder queue pairs has no
 // verdict, and after five minutes the engine counts it, so that the service
 // can say so. Here service tracing has a queue pair that does not answer,

@@ -56,25 +56,91 @@ func listenUnix(path string, mode os.FileMode) (net.Listener, error) {
 	return ln, nil
 }
 
-// checkSocketDir requires the socket's directory to belong to this process's
-// user or root and to be writable by its owner only.
+// checkSocketDir requires that only this process's user and root can put a
+// socket at a path in dir, now or later.
+//
+// The directory itself must belong to this user or root and be writable by
+// its owner only: whoever can write it can replace the socket. Every
+// directory above it must belong to this user or root as well and must not
+// be writable by group or others, unless it has the sticky bit (like /tmp):
+// whoever can write a directory without that bit can rename the directory
+// below it away and put one of its own in its place. The directories are
+// checked on the path as it is given and on the path with every symbolic
+// link resolved, and a symbolic link on the way must itself belong to this
+// user or root, because its owner can point it elsewhere.
+//
+// The check reads owners and mode bits. It does not read access control
+// lists, and it holds for the moment the agent starts.
 func checkSocketDir(dir string) error {
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return fmt.Errorf("socket directory: %w", err)
+	}
+	resolved, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		return fmt.Errorf("socket directory: %w", err)
+	}
+	if err := checkDirOwnerAndMode(resolved, false); err != nil {
+		return err
+	}
+	for _, path := range []string{resolved, abs} {
+		for p := path; ; p = filepath.Dir(p) {
+			if p != resolved {
+				if err := checkAncestor(p); err != nil {
+					return err
+				}
+			}
+			if p == filepath.Dir(p) {
+				break
+			}
+		}
+	}
+	return nil
+}
+
+// checkAncestor checks one directory on the way to the socket's directory:
+// the directory p names, and p itself when it is a symbolic link.
+func checkAncestor(p string) error {
+	link, err := os.Lstat(p)
+	if err != nil {
+		return fmt.Errorf("socket directory: %w", err)
+	}
+	if link.Mode()&os.ModeSymlink != 0 {
+		if err := checkOwner(p, link, "symbolic link"); err != nil {
+			return err
+		}
+	}
+	return checkDirOwnerAndMode(p, true)
+}
+
+// checkDirOwnerAndMode requires dir to be a directory of this process's
+// user or root that group and others cannot write. With stickyOK, a
+// directory they can write is accepted when it has the sticky bit.
+func checkDirOwnerAndMode(dir string, stickyOK bool) error {
 	info, err := os.Stat(dir)
 	if err != nil {
 		return fmt.Errorf("socket directory: %w", err)
 	}
 	if !info.IsDir() {
-		return fmt.Errorf("socket directory %s is not a directory", dir)
+		return fmt.Errorf("socket directory: %s is not a directory", dir)
 	}
-	if perm := info.Mode().Perm(); perm&0o022 != 0 {
+	if perm := info.Mode().Perm(); perm&0o022 != 0 && (!stickyOK || info.Mode()&os.ModeSticky == 0) {
+		if stickyOK {
+			return fmt.Errorf("socket directory: %s, a directory above it, has mode %04o: it must not be writable by group or others unless it has the sticky bit", dir, perm)
+		}
 		return fmt.Errorf("socket directory %s has mode %04o: it must not be writable by group or others", dir, perm)
 	}
+	return checkOwner(dir, info, "directory")
+}
+
+// checkOwner requires the file to belong to this process's user or root.
+func checkOwner(path string, info os.FileInfo, what string) error {
 	st, ok := info.Sys().(*syscall.Stat_t)
 	if !ok {
-		return fmt.Errorf("socket directory %s: cannot read its owner", dir)
+		return fmt.Errorf("socket directory: cannot read the owner of %s", path)
 	}
 	if uid := uint32(os.Geteuid()); st.Uid != uid && st.Uid != 0 {
-		return fmt.Errorf("socket directory %s belongs to uid %d: it must belong to uid %d or root", dir, st.Uid, uid)
+		return fmt.Errorf("socket directory: the %s %s belongs to uid %d: it must belong to uid %d or root", what, path, st.Uid, uid)
 	}
 	return nil
 }

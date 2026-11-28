@@ -35,7 +35,41 @@ const (
 	// MaxSocketPathLen is the longest socket path the kernel accepts
 	// (sizeof(sockaddr_un.sun_path) minus the terminating NUL).
 	MaxSocketPathLen = 107
+
+	// connLogBurst and connLogPeriod bound the log lines about consumers
+	// that connect, leave or are rejected. A process that may open the
+	// socket can connect in a loop; without the bound it would write up to
+	// two hundred lines per second into the agent's log.
+	connLogBurst  = 10
+	connLogPeriod = 10 * time.Second
 )
+
+// logLimit lets connLogBurst events per connLogPeriod through and counts
+// the others.
+type logLimit struct {
+	mu         sync.Mutex
+	start      time.Time
+	n          int
+	suppressed uint64
+}
+
+// allow reports whether an event at now may be logged and, when it may, how
+// many events were suppressed since the last one that was.
+func (l *logLimit) allow(now time.Time) (bool, uint64) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if now.Sub(l.start) >= connLogPeriod {
+		l.start, l.n = now, 0
+	}
+	if l.n >= connLogBurst {
+		l.suppressed++
+		return false, 0
+	}
+	l.n++
+	suppressed := l.suppressed
+	l.suppressed = 0
+	return true, suppressed
+}
 
 // PublisherStats is a snapshot of the publisher's counters.
 type PublisherStats struct {
@@ -65,6 +99,8 @@ type Publisher struct {
 	hello  Hello
 	ln     net.Listener
 	logger zerolog.Logger
+	// connLogs limits the lines about connections (see connEvent).
+	connLogs logLimit
 
 	mu        sync.Mutex
 	consumers map[*consumer]struct{}
@@ -142,13 +178,30 @@ func (p *Publisher) accept() {
 			if errors.Is(err, net.ErrClosed) {
 				return
 			}
-			p.logger.Warn().Err(err).Msg("Accepting a path healing consumer failed")
+			p.connEvent(zerolog.WarnLevel).Err(err).Msg("Accepting a path healing consumer failed")
 			time.Sleep(acceptPause)
 			continue
 		}
 		p.admit(conn)
 		time.Sleep(acceptPause)
 	}
+}
+
+// connEvent starts a log line about a consumer connection, or returns nil
+// when such lines were written connLogBurst times within connLogPeriod (a
+// nil event ignores what is added to it). The next line that is written
+// says how many were left out. The counters of Stats count every
+// connection.
+func (p *Publisher) connEvent(level zerolog.Level) *zerolog.Event {
+	ok, suppressed := p.connLogs.allow(time.Now())
+	if !ok {
+		return nil
+	}
+	ev := p.logger.WithLevel(level)
+	if suppressed > 0 {
+		ev = ev.Uint64("suppressed_lines", suppressed)
+	}
+	return ev
 }
 
 // admit registers conn as a consumer, or closes it when the publisher is
@@ -161,7 +214,7 @@ func (p *Publisher) admit(conn net.Conn) {
 		conn.Close()
 		if full {
 			p.rejected.Add(1)
-			p.logger.Warn().Int("max_consumers", MaxConsumers).Msg("Path healing consumer rejected: too many connections")
+			p.connEvent(zerolog.WarnLevel).Int("max_consumers", MaxConsumers).Msg("Path healing consumer rejected: too many connections")
 		}
 		return
 	}
@@ -172,11 +225,13 @@ func (p *Publisher) admit(conn net.Conn) {
 	p.mu.Unlock()
 
 	p.connections.Add(1)
-	ev := p.logger.Info().Int("consumers", n)
-	if pid, uid, gid, ok := peerCred(conn); ok {
-		ev = ev.Int32("peer_pid", pid).Uint32("peer_uid", uid).Uint32("peer_gid", gid)
+	if ev := p.connEvent(zerolog.InfoLevel); ev != nil {
+		ev = ev.Int("consumers", n)
+		if pid, uid, gid, ok := peerCred(conn); ok {
+			ev = ev.Int32("peer_pid", pid).Uint32("peer_uid", uid).Uint32("peer_gid", gid)
+		}
+		ev.Msg("Path healing consumer connected")
 	}
-	ev.Msg("Path healing consumer connected")
 
 	go p.write(c)
 	go p.read(c)
@@ -238,7 +293,7 @@ func (p *Publisher) remove(c *consumer) {
 	delete(p.consumers, c)
 	n := len(p.consumers)
 	p.mu.Unlock()
-	p.logger.Info().Int("consumers", n).Msg("Path healing consumer disconnected")
+	p.connEvent(zerolog.InfoLevel).Int("consumers", n).Msg("Path healing consumer disconnected")
 }
 
 // Publish queues one encoded message for every connected consumer. It never

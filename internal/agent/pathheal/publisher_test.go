@@ -4,15 +4,20 @@ package pathheal
 
 import (
 	"bufio"
+	"bytes"
 	"errors"
 	"io"
 	"net"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/rs/zerolog"
+	"github.com/rs/zerolog/log"
 )
 
 // socketDir returns a directory fit for the socket: owned by the test's
@@ -461,4 +466,249 @@ func TestListen_ExistingPath(t *testing.T) {
 			t.Errorf("a socket was created at the symlink's target (err %v)", err)
 		}
 	})
+}
+
+// The directories above the socket's directory count as well: whoever can
+// write one of them can swap the directory below it for one of its own.
+func TestListen_DirectoriesAbove(t *testing.T) {
+	// tree returns base/mid/sock, with mid in the given mode and sock fit
+	// for the socket.
+	tree := func(t *testing.T, midMode os.FileMode) (base, mid, sock string) {
+		t.Helper()
+		base = socketDir(t)
+		mid = filepath.Join(base, "mid")
+		sock = filepath.Join(mid, "sock")
+		if err := os.MkdirAll(sock, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(mid, midMode); err != nil {
+			t.Fatal(err)
+		}
+		return base, mid, sock
+	}
+	listen := func(dir string) error {
+		p, err := Listen(filepath.Join(dir, "s.sock"), 0o660, goldenHello())
+		if err == nil {
+			p.Close()
+		}
+		return err
+	}
+
+	for _, mode := range []os.FileMode{0o777, 0o775, 0o757} {
+		_, _, sock := tree(t, mode)
+		if err := listen(sock); err == nil || !strings.Contains(err.Error(), "a directory above it") {
+			t.Errorf("directory above with mode %04o: Listen error = %v", mode, err)
+		}
+	}
+	// With the sticky bit, as /tmp has it, others cannot rename what they do
+	// not own.
+	for _, mode := range []os.FileMode{0o755, 0o700, 0o777 | os.ModeSticky} {
+		_, _, sock := tree(t, mode)
+		if err := listen(sock); err != nil {
+			t.Errorf("directory above with mode %v: Listen error = %v", mode, err)
+		}
+	}
+
+	t.Run("through a symbolic link", func(t *testing.T) {
+		base, _, sock := tree(t, 0o755)
+		link := filepath.Join(base, "link")
+		if err := os.Symlink(sock, link); err != nil {
+			t.Fatal(err)
+		}
+		if err := listen(link); err != nil {
+			t.Errorf("Listen through a symbolic link to a fit directory: %v", err)
+		}
+	})
+
+	t.Run("symbolic link into a tree others can write", func(t *testing.T) {
+		base, _, sock := tree(t, 0o777)
+		link := filepath.Join(base, "link")
+		if err := os.Symlink(sock, link); err != nil {
+			t.Fatal(err)
+		}
+		if err := listen(link); err == nil || !strings.Contains(err.Error(), "a directory above it") {
+			t.Errorf("Listen error = %v", err)
+		}
+	})
+
+	t.Run("directory above of another user", func(t *testing.T) {
+		if os.Geteuid() != 0 {
+			t.Skip("needs root to change a directory's owner")
+		}
+		_, mid, sock := tree(t, 0o755)
+		if err := os.Chown(mid, 12345, 12345); err != nil {
+			t.Fatal(err)
+		}
+		if err := listen(sock); err == nil || !strings.Contains(err.Error(), "belongs to uid 12345") {
+			t.Errorf("Listen error = %v", err)
+		}
+	})
+
+	t.Run("symbolic link of another user", func(t *testing.T) {
+		if os.Geteuid() != 0 {
+			t.Skip("needs root to change a link's owner")
+		}
+		base, _, sock := tree(t, 0o755)
+		link := filepath.Join(base, "link")
+		if err := os.Symlink(sock, link); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Lchown(link, 12345, 12345); err != nil {
+			t.Fatal(err)
+		}
+		if err := listen(link); err == nil || !strings.Contains(err.Error(), "symbolic link") {
+			t.Errorf("Listen error = %v", err)
+		}
+	})
+}
+
+// A symbolic link at the socket path is never followed, also when it points
+// to a socket nobody listens on, which Listen would remove at the path
+// itself.
+func TestListen_SymlinkToStaleSocket(t *testing.T) {
+	dir := socketDir(t)
+	target := filepath.Join(dir, "old.sock")
+	old, err := net.ListenUnix("unix", &net.UnixAddr{Name: target, Net: "unix"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	old.SetUnlinkOnClose(false)
+	old.Close()
+	path := filepath.Join(dir, "s.sock")
+	if err := os.Symlink(target, path); err != nil {
+		t.Fatal(err)
+	}
+	p, err := Listen(path, 0o660, goldenHello())
+	if err == nil {
+		p.Close()
+		t.Fatal("Listen replaced a symbolic link")
+	}
+	if !strings.Contains(err.Error(), "not a socket") {
+		t.Errorf("Listen error = %v", err)
+	}
+	if info, err := os.Lstat(path); err != nil || info.Mode()&os.ModeSymlink == 0 {
+		t.Errorf("the symbolic link is gone (%v, err %v)", info, err)
+	}
+	if _, err := os.Lstat(target); err != nil {
+		t.Errorf("the link's target was removed: %v", err)
+	}
+}
+
+// dialPatiently connects to the socket and tries again while the kernel's
+// queue of connections waiting to be accepted is full: a non-blocking
+// connect, which is what Go makes, then fails with EAGAIN.
+func dialPatiently(t *testing.T, path string) net.Conn {
+	t.Helper()
+	deadline := time.Now().Add(20 * time.Second)
+	for {
+		c, err := net.DialTimeout("unix", path, 10*time.Second)
+		if err == nil {
+			return c
+		}
+		if !errors.Is(err, syscall.EAGAIN) || time.Now().After(deadline) {
+			t.Fatalf("dial: %v", err)
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+}
+
+// Accepted connections are spaced, so a process that connects in a loop
+// costs the agent at most a hundred accepts per second.
+func TestPublisher_AcceptsAreSpaced(t *testing.T) {
+	p, path := startPublisher(t)
+	const n = 30
+	start := time.Now()
+	conns := make([]net.Conn, 0, n)
+	defer func() {
+		for _, c := range conns {
+			c.Close()
+		}
+	}()
+	for i := 0; i < n; i++ {
+		conns = append(conns, dialPatiently(t, path))
+	}
+	waitFor(t, "every connection to be accepted", func() bool {
+		st := p.Stats()
+		return st.Connections+st.Rejected == n
+	})
+	if elapsed, least := time.Since(start), (n-1)*acceptPause*8/10; elapsed < least {
+		t.Errorf("%d connections were accepted within %v, want at least %v", n, elapsed, least)
+	}
+	if st := p.Stats(); st.Connections != MaxConsumers || st.Rejected != n-MaxConsumers {
+		t.Errorf("%d consumers admitted and %d rejected, want %d and %d", st.Connections, st.Rejected, MaxConsumers, n-MaxConsumers)
+	}
+}
+
+func TestLogLimit(t *testing.T) {
+	var l logLimit
+	start := time.Unix(1_700_000_000, 0)
+	for i := 0; i < connLogBurst; i++ {
+		if ok, suppressed := l.allow(start.Add(time.Duration(i) * time.Millisecond)); !ok || suppressed != 0 {
+			t.Fatalf("event %d: allowed %v, suppressed %d; want allowed", i, ok, suppressed)
+		}
+	}
+	for i := 0; i < 25; i++ {
+		if ok, _ := l.allow(start.Add(time.Second)); ok {
+			t.Fatalf("event %d beyond the burst was allowed", i)
+		}
+	}
+	if ok, _ := l.allow(start.Add(connLogPeriod - time.Millisecond)); ok {
+		t.Fatal("an event just before the end of the period was allowed")
+	}
+	// The first event of the next period goes through and reports the
+	// events that were left out.
+	if ok, suppressed := l.allow(start.Add(connLogPeriod)); !ok || suppressed != 26 {
+		t.Fatalf("first event of the next period: allowed %v, suppressed %d; want allowed and 26", ok, suppressed)
+	}
+	if ok, suppressed := l.allow(start.Add(connLogPeriod + time.Millisecond)); !ok || suppressed != 0 {
+		t.Fatalf("second event of the next period: allowed %v, suppressed %d", ok, suppressed)
+	}
+}
+
+// lockedBuffer collects log output from several goroutines.
+type lockedBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (w *lockedBuffer) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.b.Write(p)
+}
+
+func (w *lockedBuffer) lines() int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return bytes.Count(w.b.Bytes(), []byte("\n"))
+}
+
+// A process that connects in a loop does not fill the agent's log: the
+// lines about connections are limited, the counters are not.
+func TestPublisher_ConnectLoopDoesNotFloodTheLog(t *testing.T) {
+	// The package's tests run with logging off (TestMain); this one reads
+	// the log. It does not run in parallel with any other test.
+	out := &lockedBuffer{}
+	saved, savedLevel := log.Logger, zerolog.GlobalLevel()
+	log.Logger = zerolog.New(out)
+	zerolog.SetGlobalLevel(zerolog.InfoLevel)
+	t.Cleanup(func() {
+		log.Logger = saved
+		zerolog.SetGlobalLevel(savedLevel)
+	})
+
+	p, path := startPublisher(t)
+	const n = 60
+	for i := 0; i < n; i++ {
+		dialPatiently(t, path).Close()
+	}
+	waitFor(t, "every connection to be counted", func() bool {
+		st := p.Stats()
+		return st.Connections+st.Rejected == n && st.Consumers == 0
+	})
+	// Each connection logs "connected" and "disconnected": 120 lines
+	// without the limit. The loop may cross from one period into the next.
+	if got := out.lines(); got == 0 || got > 2*connLogBurst {
+		t.Errorf("%d connections wrote %d log lines, want 1 to %d", n, got, 2*connLogBurst)
+	}
 }

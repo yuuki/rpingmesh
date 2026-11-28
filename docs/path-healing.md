@@ -293,7 +293,9 @@ a short, complete consumer that prints the advisories. A consumer should:
 5. Never write to the socket, and keep reading. A consumer that stops
    reading for 2 seconds while its socket buffer is full is disconnected.
 6. Reconnect when the connection closes. The agent closes it when it stops,
-   and removes the socket file.
+   and removes the socket file. Wait between two attempts, and treat a
+   connect that fails with `EAGAIN` like one that was refused: the agent
+   accepts at most 100 connections per second.
 
 Things an advisory does not promise:
 
@@ -344,12 +346,31 @@ the configured service names. Grant access accordingly.
 - For a consumer in a container, bind-mount the directory, not the socket
   file: the agent creates a new socket file at every start.
 - The agent refuses a directory that its owner's group or others can write,
-  or that belongs to another user than the agent's or root. Do not place
-  the socket in `/tmp`.
+  or that belongs to another user than the agent's or root. It checks every
+  directory above it in the same way, up to `/`, on the path as configured
+  and on the path with symbolic links resolved: whoever can write a
+  directory above can swap the one below it. A directory above may be
+  writable by others only when it has the sticky bit, as `/tmp` has; a
+  symbolic link on the way must belong to the agent's user or root. The
+  check reads owners and mode bits, not access control lists, and it is made
+  when the agent starts. Do not place the socket directly in `/tmp`.
 - At most 8 consumers connect at once. A further connection is closed
   without a `hello`.
-- The agent logs the process, user and group IDs of every consumer that
-  connects.
+- The agent logs the process, user and group IDs of a consumer that
+  connects. It writes at most 10 lines about connections per 10 seconds;
+  the next line then says how many it left out (`suppressed_lines`).
+
+What a process that may connect can do, besides reading every advisory:
+
+- Hold the 8 connections, so that other consumers are turned away.
+- Connect in a loop. The agent accepts at most 100 connections per second
+  and 16 wait to be accepted, so the connect of another consumer can fail
+  with `EAGAIN` and has to be tried again.
+
+It cannot make the agent spend more than that, grow the agent's memory,
+fill its log or slow its probing: every consumer has a bounded queue and
+its own writer, and the engine never waits for one. Give access to the
+users of the consumers only.
 
 ## Metrics
 

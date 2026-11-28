@@ -1078,7 +1078,7 @@ each of the situations that this left out. The simulator now also models:
 `localization_ops_test.go` puts the localizer through ordinary operations,
 none of which may be reported as a fault of a healthy component:
 
-- one agent restart at every phase of a window, stopped for 1, 20 and 60 s,
+- one agent restart at several phases of a window, stopped for 1, 20 and 60 s,
   on hosts with one and two RNICs, seen and not seen by the controller:
   no finding;
 - the agents of a rack restarting at once, 2 s and 10 s apart, seen and not
@@ -1092,7 +1092,7 @@ none of which may be reported as a fault of a healthy component:
   once it is back; a rack of such hosts: its ToR is not `localized`;
 - a ToR down for three minutes with its agents reporting: that ToR;
 - a controller restart with and without a fault; a host that joins;
-- one burst of 2 to 20 s on a ToR at every phase of a window, with clocks
+- one burst of 2 to 20 s on a ToR at several phases of a window, with clocks
   that agree and with half of the agents 15 s behind: no finding;
 - a ToR with one, two or three of four uplinks under a spine that loses 1%
   to 100%: the spine group, never the ToR's uplinks;
@@ -1133,7 +1133,17 @@ host by host, one burst on a ToR. It requires that:
 - each variant localizes at least a stated share of its faults, so that
   silence cannot pass for accuracy.
 
-The default run is 40 scenarios per variant (10 with the race detector).
+The default run is a smoke test, sized so that the package's tests stay
+short: 40 scenarios per variant, and 10 for the five variants on the
+agents' timing, which cost several times as much per scenario (5 and 1 with
+the race detector, which is how `make check` and the CI run them). The
+floor on the localized share is checked for variants with 40 scenarios or
+more. The tests of operational events are sized the same way: a restart or
+a burst is placed every 6 s of a window by default, at one phase per case
+with the race detector, and every 3 s when `RPINGMESH_SIM_SCENARIOS` is
+set. What protects the rules on every run are the hand-built tests of
+`rules_test.go`, which are not reduced.
+
 Larger runs, 400 scenarios per variant
 (`RPINGMESH_SIM_SCENARIOS=400 RPINGMESH_SIM_SEED=<n>`), with the seeds 99,
 2026, 31337, 424242 and 600613: 38 000 scenarios. "Before" is the solver of

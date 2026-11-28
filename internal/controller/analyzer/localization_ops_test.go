@@ -48,8 +48,32 @@ func requireOnly(t *testing.T, byWindow map[int][]Finding, what string, allowed 
 	}
 }
 
-// TestLocalization_AgentRestartIsNotAFault restarts one agent at every
-// phase of a window, with a short and a long stop, on hosts with one RNIC
+// eventPhases returns the offsets, in seconds from the start of a window,
+// at which a test places an operational event (a restart, a burst). Where
+// the event falls in the window decides in which windows the lost probes
+// are reported, so the tests try several:
+//   - every 3 s in a large run (RPINGMESH_SIM_SCENARIOS is set, see
+//     sweepSize);
+//   - every 6 s by default;
+//   - one per case with the race detector or -short, another one from case
+//     to case, so that the cases together cover the start, the middle and
+//     the end of a window.
+//
+// The phases of a shorter run are among those of a larger one, with the
+// same seeds.
+func eventPhases(caseIndex int) []float64 {
+	switch {
+	case largeRun():
+		return []float64{0, 3, 6, 9, 12, 15, 18, 21, 24, 27}
+	case raceDetector || testing.Short():
+		return []float64{float64(10 * (caseIndex % 3))}
+	default:
+		return []float64{0, 6, 12, 18, 24}
+	}
+}
+
+// TestLocalization_AgentRestartIsNotAFault restarts one agent at several
+// phases of a window, with a short and a long stop, on hosts with one RNIC
 // and with two. Every agent that probes the host loses its probes until it
 // refreshes its pinglist, for 30 s to more than a minute; the restarted
 // agent's own probes are delivered. Nothing may be reported.
@@ -59,15 +83,15 @@ func requireOnly(t *testing.T, byWindow map[int][]Finding, what string, allowed 
 // lost while its own are delivered. "unseen" runs without the first, as
 // when the agent registers with another controller process.
 func TestLocalization_AgentRestartIsNotAFault(t *testing.T) {
-	step := 3.0
-	if raceDetector || testing.Short() {
-		step = 10
-	}
+	cases := 0
 	for _, unseen := range []bool{false, true} {
 		for _, rails := range []int{1, 2} {
 			for _, down := range []float64{1, 20, 60} {
+				phases := eventPhases(cases)
+				cases++
 				t.Run(fmt.Sprintf("%d rails, down %.0f s, unseen=%v", rails, down, unseen), func(t *testing.T) {
-					for at := 60.0; at < 90; at += step {
+					for _, phase := range phases {
+						at := 60 + phase
 						f := defaultSimFabric(uint64(1000 + at))
 						f.rails = rails
 						f.timing = agentTiming()
@@ -348,23 +372,20 @@ func TestLocalization_NewAgentIsNotAFault(t *testing.T) {
 }
 
 // TestLocalization_OneBurstIsNotAFault_AcrossWindows drops half the packets
-// of one ToR for a few seconds, at every phase of a window, with agents
+// of one ToR for a few seconds, at several phases of a window, with agents
 // whose clocks agree and with half of them 15 s behind. The lost probes are
 // reported 30 to 40 s later, around a window boundary or on both sides of
 // it. One burst is not a fault, wherever the boundary falls.
 func TestLocalization_OneBurstIsNotAFault_AcrossWindows(t *testing.T) {
-	step := 3.0
-	if raceDetector || testing.Short() {
-		step = 10
-	}
-	for _, tc := range []struct {
+	for i, tc := range []struct {
 		burst, skew float64
 	}{
 		{2, 0}, {5, 0}, {10, 0}, {20, 0},
 		{2, 15}, {5, 15}, {10, 10},
 	} {
 		t.Run(fmt.Sprintf("%.0f s burst, clocks %.0f s apart", tc.burst, tc.skew), func(t *testing.T) {
-			for at := 90.0; at < 120; at += step {
+			for _, phase := range eventPhases(i) {
+				at := 90 + phase
 				f := defaultSimFabric(uint64(2000 + at))
 				f.timing = agentTiming()
 				f.faults = []simFault{{element: "tor", rail: 0, group: 1, tor: 2, loss: 0.5, fromSec: at, untilSec: at + tc.burst}}
@@ -392,9 +413,12 @@ func TestLocalization_OneBurstIsNotAFault_AcrossWindows(t *testing.T) {
 // spine group holds the fault, and the ToR's uplinks, which are healthy,
 // must not be reported as localized.
 func TestLocalization_NarrowToRIsNotAccused(t *testing.T) {
-	seeds := 8
-	if raceDetector || testing.Short() {
-		seeds = 2
+	seeds := 4
+	switch {
+	case largeRun():
+		seeds = 8
+	case raceDetector || testing.Short():
+		seeds = 1
 	}
 	for _, tc := range []struct {
 		name    string

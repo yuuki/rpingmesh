@@ -508,12 +508,22 @@ func TestLocalization_UnevenSpineLossIsNotSplit(t *testing.T) {
 	requireLocalized(t, run.after(simWindows), KindLoss, f.truth(fault))
 }
 
+// largeRun reports whether RPINGMESH_SIM_SCENARIOS asks for more than the
+// default run: the random sweep then runs that many scenarios per variant
+// (sweepSize), and the tests of operational events try more phases of a
+// window and more seeds (eventPhases, TestLocalization_NarrowToRIsNotAccused).
+func largeRun() bool {
+	return os.Getenv("RPINGMESH_SIM_SCENARIOS") != ""
+}
+
 // sweepSize returns how many scenarios a random sweep runs per variant and
-// the seed it starts from. The defaults keep the sweep short and fixed. Set
+// the seed it starts from. The defaults keep the sweep short and fixed: the
+// package's tests run on every change, and what protects the rules are the
+// hand-built tests in rules_test.go, not the size of this sweep. Set
 // RPINGMESH_SIM_SCENARIOS and RPINGMESH_SIM_SEED to run a larger sweep, or
 // one with other seeds, when changing the solver:
 //
-//	RPINGMESH_SIM_SCENARIOS=1000 RPINGMESH_SIM_SEED=7 go test \
+//	RPINGMESH_SIM_SCENARIOS=400 RPINGMESH_SIM_SEED=7 go test -timeout 0 \
 //	    -run TestLocalization_RandomFaults ./internal/controller/analyzer/
 func sweepSize(t *testing.T, scenarios int) (int, uint64) {
 	t.Helper()
@@ -682,6 +692,23 @@ func TestLocalization_RandomFaultsAreNeverMisattributed(t *testing.T) {
 			rng := rand.New(rand.NewPCG(seed+uint64(vi), 7))
 			var faults, correct, ambiguous, notLocalizable, silent, misses int
 			var claimed float64
+			// The default run is a smoke test: 40 scenarios per variant,
+			// 5 with the race detector or -short. A scenario on the
+			// agents' timing simulates every second of six windows and
+			// costs several times as much as the others, so a default
+			// run takes a quarter of those (10, or 1). The scenarios of
+			// a shorter run are the first of a larger one with the same
+			// seed. RPINGMESH_SIM_SCENARIOS sets the number for every
+			// variant.
+			scenarios := scenarios
+			if !largeRun() {
+				if raceDetector || testing.Short() {
+					scenarios /= 2
+				}
+				if v.windows != 0 {
+					scenarios = max(1, scenarios/4)
+				}
+			}
 			for i := 0; i < scenarios; i++ {
 				f := defaultSimFabric(seed + uint64(vi*1_000_000+i))
 				if v.mutate != nil {

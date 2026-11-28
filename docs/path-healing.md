@@ -267,7 +267,14 @@ a short, complete consumer that prints the advisories. A consumer should:
 Things an advisory does not promise:
 
 - It rests on probes sent 45 s to about 75 s before `time_unix_ms`. The
-  path may have changed since.
+  path may have changed since, and the flow may have ended.
+- A probe measures the round trip: out with the flow label, and back with
+  the same label. The advisory cannot say which direction is degraded, and a
+  consumer changes only the packets its own host sends. If the way back is
+  the faulty one, the flow heals when the consumer on the remote host acts
+  on the advisory of its own agent. The two agents do not coordinate and may
+  name different alternates; that is fine, because each end steers only its
+  own direction.
 - The agent assumes that its probe with a flow label takes the path of a
   queue pair with that label. That holds when both use the same source GID
   and the driver derives the UDP source port from the label. It does not

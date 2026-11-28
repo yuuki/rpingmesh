@@ -377,6 +377,18 @@ What follows is not validated, or known not to hold.
   kernel and rdma-core sources say so for mlx5; the existing documentation
   notes that this needs hardware validation and does not hold on soft-RoCE,
   nor when the application uses another source GID than the agent.
+- **A probe measures the round trip, and a queue pair has two ends.** The
+  responder answers a probe with the probe's flow label, so a probe with
+  label L exercises the path from the local to the remote RNIC and the path
+  back, both hashed with L. The engine cannot tell which direction is
+  degraded. A consumer moves only the packets its own side sends. When the
+  fault is on the way back, the flow heals only when the remote end moves
+  too. The remote host's agent traces the same connection and publishes its
+  own advisory, with alternates of its own choice; the two agents do not
+  coordinate.
+- **An advisory can concern a flow that has ended.** A window is evaluated
+  45 s after it ended, so the queue pair may be gone when its advisory is
+  published.
 - **`mlx5dv_modify_qp_udp_sport` changes the port only.** On a fabric that
   also hashes the IPv6 flow label field, a queue pair moved this way does
   not take the probed path. Reconnecting with the label does.

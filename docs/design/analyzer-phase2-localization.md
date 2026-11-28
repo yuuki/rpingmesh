@@ -3,6 +3,11 @@
 Status: design only, not implemented (tracking ID P3-H). It builds on the
 Phase 1 analyzer merged in PR #36.
 
+Note: the Phase 1 window ring (`windowBucket`) was removed from the analyzer
+because nothing read it. `analyzer_window_retention` is still accepted but has
+no effect. Where this document mentions the ring, it describes the analyzer
+before that change.
+
 ## Goals
 
 - Turn the per-path SLO violations that Phase 1 detects into **fault

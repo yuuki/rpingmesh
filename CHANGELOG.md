@@ -10,6 +10,10 @@ All notable changes to this project are documented in this file.
   module) and its `Legacy Tests` workflow. It was frozen, unsupported and not
   part of any release; the implementation at the repository root is
   unchanged.
+- The controller's in-memory ring of recent analyzer windows. Nothing read
+  it, and it kept up to 20 windows of 8192 path summaries each. The
+  configuration key `analyzer_window_retention` is still accepted and
+  validated, but it has no effect.
 
 ### Fixed
 

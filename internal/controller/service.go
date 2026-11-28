@@ -35,6 +35,14 @@ type probeAnalyzer interface {
 	Ingest(ctx context.Context, report *controller_agent.ProbeAnalysisReport) int
 }
 
+// responderObserver is implemented by an analyzer that wants to know when
+// an agent registers new responder queue pairs: the probes that other
+// agents send to those RNICs are lost until they refresh their pinglists,
+// which is no fault of the network.
+type responderObserver interface {
+	ResponderChanged(gids []string, since, at time.Time)
+}
+
 // ControllerService implements the gRPC ControllerService defined in
 // controller_agent.proto. It handles agent registration and pinglist
 // distribution.
@@ -56,11 +64,13 @@ type ControllerService struct {
 	sources   map[[16]byte]sourceOwner
 }
 
-// sourceOwner is the agent that registered an RNIC, and until when the
-// record counts.
+// sourceOwner is the agent that registered an RNIC, with which responder
+// queue pair and when, and until when the record counts.
 type sourceOwner struct {
-	agentID string
-	expires time.Time
+	agentID    string
+	qpn        uint32
+	registered time.Time
+	expires    time.Time
 }
 
 const (
@@ -74,12 +84,19 @@ const (
 
 // recordSources notes that agentID holds the registration of the given
 // RNICs, except those the registry skipped because another agent holds them.
-func (s *ControllerService) recordSources(agentID string, rnics []*controller_agent.RnicInfo, skipped []string) {
+// It returns the RNICs whose responder queue pair is not the one this
+// process last saw registered for them, and the time of that earlier
+// registration: the agent restarted (or re-created the RNIC's queues) at
+// some time after it. An RNIC this process has no record of counts as
+// changed since sourceOwnerTTL ago: after a controller restart nothing
+// tells whether its agent restarted meanwhile.
+func (s *ControllerService) recordSources(agentID string, rnics []*controller_agent.RnicInfo, skipped []string) (changed []string, since time.Time) {
 	skip := make(map[string]struct{}, len(skipped))
 	for _, gid := range skipped {
 		skip[gid] = struct{}{}
 	}
 	now := s.now()
+	since = now
 	s.sourcesMu.Lock()
 	defer s.sourcesMu.Unlock()
 	if s.sources == nil {
@@ -100,11 +117,23 @@ func (s *ControllerService) recordSources(agentID string, rnics []*controller_ag
 		if err != nil {
 			continue
 		}
-		if _, known := s.sources[gid]; !known && len(s.sources) >= maxSourceOwners {
+		old, known := s.sources[gid]
+		if !known && len(s.sources) >= maxSourceOwners {
 			continue
 		}
-		s.sources[gid] = sourceOwner{agentID: agentID, expires: now.Add(sourceOwnerTTL)}
+		if known = known && !now.After(old.expires); !known || old.agentID != agentID || old.qpn != rnic.GetQpn() {
+			changed = append(changed, rnic.GetGid())
+			last := now.Add(-sourceOwnerTTL)
+			if known {
+				last = old.registered
+			}
+			if last.Before(since) {
+				since = last
+			}
+		}
+		s.sources[gid] = sourceOwner{agentID: agentID, qpn: rnic.GetQpn(), registered: now, expires: now.Add(sourceOwnerTTL)}
 	}
+	return changed, since
 }
 
 // HoldsRNIC reports whether agentID registered the RNIC gid with this
@@ -225,7 +254,11 @@ func (s *ControllerService) RegisterAgent(
 		}, status.Errorf(codes.Internal, "failed to register RNICs: %v", err)
 	}
 
-	s.recordSources(req.GetAgentId(), rnics, skipped)
+	if changed, since := s.recordSources(req.GetAgentId(), rnics, skipped); len(changed) > 0 {
+		if observer, ok := s.analyzer.(responderObserver); ok {
+			observer.ResponderChanged(changed, since, s.now())
+		}
+	}
 
 	message := "Successfully registered agent"
 	if len(skipped) > 0 {

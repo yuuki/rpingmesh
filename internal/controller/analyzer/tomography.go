@@ -190,6 +190,9 @@ type span struct {
 	rttEvents  [][]spanEvent
 	// unanswering counts the RNICs marked by markUnanswering.
 	unanswering int
+	// restartedPaths counts the paths, per window, left out because the
+	// target's responder changed around that window.
+	restartedPaths int
 }
 
 // solverParams are the settings of one solve.
@@ -277,8 +280,14 @@ type solver struct {
 	// fabric or of the background (see markCatchAlls). They are no place of
 	// their own: the catch-all stands for them.
 	catchAll []bool
-	active   []int32 // components with at least one failed path
-	eligible []int8  // 0 unknown, 1 eligible, -1 not
+	// splitOdds holds, for a composite component that a split did not
+	// replace, the log odds of the best replacement against the component:
+	// how much better several more specific components explain its events,
+	// less the prior each extra component costs. It is negative, and it is
+	// part of the component's confidence (see alternatives).
+	splitOdds []float64
+	active    []int32 // components with at least one failed path
+	eligible  []int8  // 0 unknown, 1 eligible, -1 not
 
 	// Scratch for counting distinct members and neighbours.
 	rnicStamp []int32
@@ -505,6 +514,10 @@ func (s *solver) prepare() bool {
 	s.dirty = make([]bool, s.numComp)
 	s.selected = make([]bool, s.numComp)
 	s.banned = make([]bool, s.numComp)
+	s.splitOdds = make([]float64, s.numComp)
+	for c := range s.splitOdds {
+		s.splitOdds[c] = math.Inf(-1)
+	}
 	s.markCatchAlls(interCount)
 	s.eligible = make([]int8, s.numComp)
 	for _, c := range s.active {
@@ -1091,9 +1104,15 @@ func (s *solver) split(order []int32) []int32 {
 
 		replaced, gained := s.greedy(without, len(without)+maxSplitParts)
 		added := replaced[len(without):]
-		if (gained-gain)/phi > float64(len(added)-1)*priorNats {
+		odds := (gained-gain)/phi - float64(len(added)-1)*priorNats
+		if odds > 0 {
 			order = replaced
 			continue
+		}
+		// One component in its place is an alternative in its own right
+		// (alternatives fits it): only a set of several counts here.
+		if len(added) > 1 {
+			s.splitOdds[c] = odds
 		}
 		for i := len(added) - 1; i >= 0; i-- {
 			s.shift(added[i], -s.theta[added[i]])
@@ -1213,6 +1232,14 @@ func (s *solver) alternatives(c int32) []candidate {
 	for i := range cands {
 		cands[i].conf = math.Exp(cands[i].gain - priorNats - top)
 		total += cands[i].conf
+		// Several components in the place of c are an alternative too: the
+		// best set the split found, at its odds against c. Two weak faults
+		// that share a tier are explained fairly well by that tier alone,
+		// and almost as probably by themselves. The set is not listed as a
+		// candidate; it takes its share of the confidence.
+		if cands[i].comp == c && !math.IsInf(s.splitOdds[c], -1) {
+			total += cands[i].conf * math.Exp(s.splitOdds[c])
+		}
 	}
 	for i := range cands {
 		cands[i].conf /= total

@@ -129,8 +129,10 @@ type localizer struct {
 
 	// evalMu serializes evaluations and guards the fields below it.
 	evalMu sync.Mutex
-	// lastSpan is the evidence the previous evaluation ran on.
-	lastSpan []windowVersion
+	// lastSpan is the evidence the previous evaluation ran on, and
+	// lastRestarts the store's restartVersion at that time.
+	lastSpan     []windowVersion
+	lastRestarts uint64
 	// open holds the findings of the previous evaluation by key, to log a
 	// finding when it appears and when it clears.
 	open map[string]Finding
@@ -216,6 +218,17 @@ func (l *localizer) observe(ctx context.Context, agentID string, summaries []*co
 	l.metrics.recordRefused(ctx, RefusedImplausible, after.implausible-before.implausible)
 	l.metrics.recordRefused(ctx, RefusedOutOfRange, after.outOfRange-before.outOfRange)
 	l.metrics.recordRefused(ctx, RefusedUnattributable, after.unattributable-before.unattributable)
+}
+
+// responderChanged tells the localizer that the responders of the given
+// RNICs changed (see evidenceStore.responderChanged).
+func (l *localizer) responderChanged(gids []string, since, at time.Time) {
+	if len(gids) == 0 {
+		return
+	}
+	l.mu.Lock()
+	l.store.responderChanged(gids, uint64(max(since.UnixNano(), 0)), uint64(max(at.UnixNano(), 0)))
+	l.mu.Unlock()
 }
 
 // refusalLogInterval is the least time between two warnings about refused
@@ -306,15 +319,16 @@ func (l *localizer) evaluate(ctx context.Context) bool {
 	for i, w := range windows {
 		versions[i] = windowVersion{startNs: w.startNs, version: w.version}
 	}
-	if sameSpan(versions, l.lastSpan) {
+	if sameSpan(versions, l.lastSpan) && l.store.restartVersion == l.lastRestarts {
 		l.mu.Unlock()
 		return false
 	}
+	l.lastRestarts = l.store.restartVersion
 	// Only the copy is made under the lock that Ingest takes; pooling the
 	// windows and solving are not.
 	snapshots := make([]*windowSnapshot, len(windows))
 	for i, w := range windows {
-		snapshots[i] = w.snapshot(l.store.agents)
+		snapshots[i] = w.snapshot(l.store.agents, l.store.restarts)
 	}
 	stats := l.store.stats
 	l.mu.Unlock()
@@ -342,6 +356,8 @@ func (l *localizer) evaluate(ctx context.Context) bool {
 		Uint64("foreign_summaries", stats.foreign).
 		Uint64("dropped_paths", stats.dropped).
 		Int("other_window_length_paths", otherPaths).
+		Int("restarted_responder_paths", sp.restartedPaths).
+		Int("unanswering_rnics", sp.unanswering).
 		Dur("duration", time.Since(started)).
 		Msg("Localization evaluated")
 	return true
@@ -568,6 +584,12 @@ func buildSpan(windows []*windowSnapshot, topo *Topology) *span {
 			local = append(local, idx)
 		}
 		for i, key := range w.pathKeys {
+			// The probes to an RNIC whose responder changed around this
+			// window are lost for that reason, whatever the network does.
+			if w.rnics[key.dst].restarted {
+				sp.restartedPaths++
+				continue
+			}
 			ev := &w.pathEv[i]
 			src, dst := local[key.src], local[key.dst]
 			spanKey := pathKey{src: uint32(src), dst: uint32(dst)}

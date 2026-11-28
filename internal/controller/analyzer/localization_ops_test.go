@@ -53,23 +53,31 @@ func requireOnly(t *testing.T, byWindow map[int][]Finding, what string, allowed 
 // and with two. Every agent that probes the host loses its probes until it
 // refreshes its pinglist, for 30 s to more than a minute; the restarted
 // agent's own probes are delivered. Nothing may be reported.
+//
+// The controller learns of a restart in two ways, and each must do on its
+// own: the agent registers its new queue pairs, and the probes to it are
+// lost while its own are delivered. "unseen" runs without the first, as
+// when the agent registers with another controller process.
 func TestLocalization_AgentRestartIsNotAFault(t *testing.T) {
 	step := 3.0
 	if raceDetector || testing.Short() {
 		step = 10
 	}
-	for _, rails := range []int{1, 2} {
-		for _, down := range []float64{1, 20, 60} {
-			t.Run(fmt.Sprintf("%d rails, down %.0f s", rails, down), func(t *testing.T) {
-				for at := 60.0; at < 90; at += step {
-					f := defaultSimFabric(uint64(1000 + at))
-					f.rails = rails
-					f.timing = agentTiming()
-					f.timing.restarts = map[string]simRestart{f.agentName(1, 2, 3): {at: at, down: down}}
-					run := newSimRun(t, f, LocalizationConfig{Topology: f.topology(t, true, true)})
-					requireNoneEver(t, stepAll(run, 10), fmt.Sprintf("restart at %.0f s", at))
-				}
-			})
+	for _, unseen := range []bool{false, true} {
+		for _, rails := range []int{1, 2} {
+			for _, down := range []float64{1, 20, 60} {
+				t.Run(fmt.Sprintf("%d rails, down %.0f s, unseen=%v", rails, down, unseen), func(t *testing.T) {
+					for at := 60.0; at < 90; at += step {
+						f := defaultSimFabric(uint64(1000 + at))
+						f.rails = rails
+						f.timing = agentTiming()
+						f.timing.unseenRestarts = unseen
+						f.timing.restarts = map[string]simRestart{f.agentName(1, 2, 3): {at: at, down: down}}
+						run := newSimRun(t, f, LocalizationConfig{Topology: f.topology(t, true, true)})
+						requireNoneEver(t, stepAll(run, 10), fmt.Sprintf("restart at %.0f s", at))
+					}
+				})
+			}
 		}
 	}
 }
@@ -80,17 +88,64 @@ func TestLocalization_AgentRestartIsNotAFault(t *testing.T) {
 // while, which is what a failing ToR looks like, except that the rack's own
 // probes to the rest of the fabric are delivered.
 func TestLocalization_RackRestartIsNotAToRFault(t *testing.T) {
-	for _, spacing := range []float64{0, 2, 10} {
-		t.Run(fmt.Sprintf("%.0f s apart", spacing), func(t *testing.T) {
-			f := defaultSimFabric(7)
-			f.timing = agentTiming()
-			f.timing.restarts = map[string]simRestart{}
-			for h := 0; h < f.hosts; h++ {
-				f.timing.restarts[f.agentName(1, 2, h)] = simRestart{at: 62 + spacing*float64(h), down: 2}
-			}
-			run := newSimRun(t, f, LocalizationConfig{Topology: f.topology(t, true, true)})
-			requireNoneEver(t, stepAll(run, 12), "rack restart")
-		})
+	for _, unseen := range []bool{false, true} {
+		for _, spacing := range []float64{0, 2, 10} {
+			t.Run(fmt.Sprintf("%.0f s apart, unseen=%v", spacing, unseen), func(t *testing.T) {
+				f := defaultSimFabric(7)
+				f.timing = agentTiming()
+				f.timing.unseenRestarts = unseen
+				f.timing.restarts = map[string]simRestart{}
+				for h := 0; h < f.hosts; h++ {
+					f.timing.restarts[f.agentName(1, 2, h)] = simRestart{at: 62 + spacing*float64(h), down: 2}
+				}
+				run := newSimRun(t, f, LocalizationConfig{Topology: f.topology(t, true, true)})
+				requireNoneEver(t, stepAll(run, 12), "rack restart")
+			})
+		}
+	}
+}
+
+// TestLocalization_RackRestartDuringAFault restarts the agents of a rack
+// while the network under that rack is at fault: one uplink of its ToR
+// drops packets, or the ToR itself does. The restart adds loss on all paths
+// into the rack and under its ToR, which would turn an uplink fault into a
+// fault of the ToR as a whole and add findings on the restarted hosts. The
+// agents' registrations tell the controller which probes not to count.
+// While those are left out, what remains are the rack's own probes to other
+// ToRs, on which the ToR and its uplinks look the same: the finding is
+// ambiguous between the two for a few evaluations, and then again names the
+// fault. Nothing else is reported at any time.
+func TestLocalization_RackRestartDuringAFault(t *testing.T) {
+	for _, element := range []string{"uplink", "tor"} {
+		for _, spacing := range []float64{0, 5} {
+			t.Run(fmt.Sprintf("%s, %.0f s apart", element, spacing), func(t *testing.T) {
+				f := defaultSimFabric(17)
+				f.timing = agentTiming()
+				fault := simFault{element: element, rail: 0, group: 0, tor: 2, member: 3, loss: 0.3}
+				if element == "tor" {
+					fault.loss = 0.06
+				}
+				f.faults = []simFault{fault}
+				f.timing.restarts = map[string]simRestart{}
+				for h := 0; h < f.hosts; h++ {
+					f.timing.restarts[f.agentName(0, 2, h)] = simRestart{at: 190 + spacing*float64(h), down: 2}
+				}
+				run := newSimRun(t, f, LocalizationConfig{Topology: f.topology(t, true, true)})
+				byWindow := stepAll(run, 16)
+				tor := f.torName(0, 0, 2)
+				requireOnly(t, byWindow, "rack restart during a fault", func(fd Finding) bool {
+					if fd.State == StateLocalized {
+						return fd.Suspects[0].Component.identity() == f.truth(fault)
+					}
+					if fd.State != StateAmbiguous || len(fd.Suspects) != 2 {
+						return false
+					}
+					a, b := fd.Suspects[0].Component.identity(), fd.Suspects[1].Component.identity()
+					return a == ComponentTor+"/"+tor && b == ComponentTorUplink+"/"+tor
+				})
+				requireLocalized(t, byWindow[15], KindLoss, f.truth(fault))
+			})
+		}
 	}
 }
 

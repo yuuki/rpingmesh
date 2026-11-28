@@ -64,6 +64,15 @@ const (
 	agentBytes         = 64
 	windowBytesPerPath = 100
 	windowBytesFloor   = 1 << 20
+
+	// staleAfterRestartNs is how long after an agent registered a new
+	// responder queue pair the probes to its RNIC can still be reported as
+	// lost for that reason alone. The agents that probe it send to the old
+	// queue pair until they refresh their pinglist: after three timeouts in
+	// a row (the ACK timeout of 30 s and a sweep every 10 s) and at most
+	// once per 30 s, so up to about 70 s; the last of those probes is
+	// reported 40 s later. 150 s leaves room for clocks that differ.
+	staleAfterRestartNs = uint64(150 * 1_000_000_000)
 )
 
 // pathKey identifies a path within one window by the indexes of its source
@@ -129,6 +138,28 @@ type snapshotRNIC struct {
 	gid   string
 	tor   string
 	agent string // agent that reported the RNIC, "" when unknown
+	// restarted: the RNIC's responder changed in or shortly before this
+	// window (see evidenceStore.responderChanged). The probes sent to it in
+	// this window are not evidence.
+	restarted bool
+}
+
+// restartSpan is the time during which the probes to an RNIC can be lost
+// because its responder changed: from the agent's last registration with
+// the old responder to staleAfterRestartNs after its registration with the
+// new one.
+type restartSpan struct {
+	fromNs, untilNs uint64
+}
+
+// canonicalGID returns one spelling for all spellings of a GID, so that the
+// GID of a registration finds the GID of a path summary. A string that is
+// no GID is returned as it is.
+func canonicalGID(gid string) string {
+	if parsed, err := probe.ParseGID(gid); err == nil {
+		return probe.FormatGID(parsed)
+	}
+	return gid
 }
 
 // windowSnapshot is a copy of a window's evidence that an evaluation reads
@@ -139,8 +170,9 @@ type windowSnapshot struct {
 	pathEv   []pathEvidence
 }
 
-// snapshot copies the window. agents names the agent of each RNIC.
-func (w *windowEvidence) snapshot(agents map[string]agentRecord) *windowSnapshot {
+// snapshot copies the window. agents names the agent of each RNIC;
+// restarts marks the RNICs whose responder changed around this window.
+func (w *windowEvidence) snapshot(agents map[string]agentRecord, restarts map[string]restartSpan) *windowSnapshot {
 	snap := &windowSnapshot{
 		rnics:    make([]snapshotRNIC, len(w.rnics)),
 		pathKeys: append([]pathKey(nil), w.pathKeys...),
@@ -148,6 +180,12 @@ func (w *windowEvidence) snapshot(agents map[string]agentRecord) *windowSnapshot
 	}
 	for i, r := range w.rnics {
 		snap.rnics[i] = snapshotRNIC{gid: r.gid, tor: w.tors[r.tor], agent: agents[r.gid].agentID}
+		if len(restarts) == 0 {
+			continue
+		}
+		if span, ok := restarts[canonicalGID(r.gid)]; ok && span.fromNs < w.endNs() && w.startNs < span.untilNs {
+			snap.rnics[i].restarted = true
+		}
 	}
 	return snap
 }
@@ -295,6 +333,37 @@ type evidenceStore struct {
 	windowNs uint64
 	agents   map[string]agentRecord
 	stats    evidenceStats
+
+	// restarts holds, by canonical GID, the RNICs whose responder changed
+	// recently. restartVersion changes with it, so that an evaluation runs
+	// again on the same windows.
+	restarts       map[string]restartSpan
+	restartVersion uint64
+}
+
+// responderChanged notes that the responders of the given RNICs changed:
+// their agent registered a new queue pair at atNs, and had last registered
+// the old one at sinceNs. The probes sent to them in the windows between
+// sinceNs and staleAfterRestartNs after atNs are left out of the evidence:
+// they are lost because the probers send to a queue pair that is gone, not
+// because of the network.
+func (s *evidenceStore) responderChanged(gids []string, sinceNs, atNs uint64) {
+	span := restartSpan{fromNs: sinceNs, untilNs: atNs + staleAfterRestartNs}
+	for _, gid := range gids {
+		key := canonicalGID(gid)
+		entry := span
+		old, known := s.restarts[key]
+		switch {
+		case known && old.untilNs >= entry.fromNs:
+			// A second change before the first has worn off.
+			entry.fromNs = min(old.fromNs, entry.fromNs)
+			entry.untilNs = max(old.untilNs, entry.untilNs)
+		case !known && len(s.restarts) >= maxKnownAgentsRNICs:
+			continue
+		}
+		s.restarts[key] = entry
+	}
+	s.restartVersion++
 }
 
 func newEvidenceStore(spanWindows, maxPathsPerWindow int, rttThresholdNs uint64) *evidenceStore {
@@ -305,6 +374,7 @@ func newEvidenceStore(spanWindows, maxPathsPerWindow int, rttThresholdNs uint64)
 		maxWindowBytes:    uint64(maxPathsPerWindow)*windowBytesPerPath + windowBytesFloor,
 		rttThresholdNs:    rttThresholdNs,
 		agents:            make(map[string]agentRecord),
+		restarts:          make(map[string]restartSpan),
 	}
 }
 
@@ -492,6 +562,16 @@ func (s *evidenceStore) prune(nowNs uint64) {
 	for gid, rec := range s.agents {
 		if rec.lastSeenNs+agentTTLNs < nowNs {
 			delete(s.agents, gid)
+		}
+	}
+	// A change that no retained window can overlap any more: it ended
+	// longer ago than the oldest window the store keeps.
+	if s.windowNs > 0 {
+		horizon := uint64(s.spanWindows+extraRetainedWindows+1) * s.windowNs
+		for gid, span := range s.restarts {
+			if span.untilNs+horizon < nowNs {
+				delete(s.restarts, gid)
+			}
 		}
 	}
 }

@@ -23,6 +23,7 @@ import (
 	"context"
 	"sort"
 	"sync"
+	"time"
 
 	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
@@ -139,6 +140,20 @@ func (a *Analyzer) RunLocalization(ctx context.Context) {
 		return
 	}
 	a.loc.run(ctx)
+}
+
+// ResponderChanged tells the analyzer that the agent of the given RNICs
+// registered new responder queue pairs at the time at, and had last
+// registered the previous ones at since. Until the agents that probe these
+// RNICs have refreshed their pinglists, their probes go to queue pairs that
+// are gone and are reported as lost. Fault localization leaves the probes
+// to these RNICs out of its evidence for the windows that this affects; the
+// per-path SLO detection is unchanged. It does nothing without
+// localization.
+func (a *Analyzer) ResponderChanged(gids []string, since, at time.Time) {
+	if a.loc != nil {
+		a.loc.responderChanged(gids, since, at)
+	}
 }
 
 // Ingest processes one reported batch of per-path window summaries: it records

@@ -491,9 +491,44 @@ func (r *simRun) feed() {
 	w := r.next
 	r.next++
 	end := simBaseStartNs + uint64(w+1)*f.windowNs
+	r.registerRestarted(w)
 	r.clock.ns = end + 5*uint64(time.Second)
 	for _, rep := range f.reports(w, f.window(w)) {
 		r.az.Ingest(context.Background(), rep)
+	}
+}
+
+// registerRestarted tells the controller of the agents that came back from
+// a restart during window w: they register their new responder queue pairs.
+// Their last registration with the old ones was a heartbeat, taken as 30 s
+// before they stopped.
+func (r *simRun) registerRestarted(w int) {
+	f := r.fabric
+	if f.timing == nil || f.timing.unseenRestarts {
+		return
+	}
+	windowSec := float64(f.windowNs) / 1e9
+	at := func(sec float64) time.Time {
+		return time.Unix(0, int64(simBaseStartNs)+int64(sec*1e9))
+	}
+	agents := make([]string, 0, len(f.timing.restarts))
+	for agent := range f.timing.restarts {
+		agents = append(agents, agent)
+	}
+	sort.Strings(agents)
+	for _, agent := range agents {
+		restart := f.timing.restarts[agent]
+		back := restart.at + restart.down
+		if back < float64(w)*windowSec || back >= float64(w+1)*windowSec {
+			continue
+		}
+		var gids []string
+		for i := range f.rnics {
+			if f.rnics[i].agent == agent {
+				gids = append(gids, f.rnics[i].gid)
+			}
+		}
+		r.az.ResponderChanged(gids, at(restart.at-30), at(back))
 	}
 }
 
@@ -598,11 +633,27 @@ func claimedMiss(f Finding) float64 {
 // given the facts the topology file states. One lossy uplink is a ToR's
 // uplink set, one lossy spine its spine group, one lossy core switch its
 // rail. A faulty host may also be named RNIC by RNIC (its agent may be
-// silent, or the host may have one RNIC). Without spine groups in the facts
+// silent, or the host may have one RNIC), and a host whose RNICs are all
+// faulty on their own may be named as the host. Without spine groups in the facts
 // a rail's top tier is everything above its ToRs, so a lossy spine is in it.
 func (f *simFabric) accepted(fault simFault, withGroups, withRails bool) map[string]bool {
 	ok := map[string]bool{f.truth(fault): true}
 	switch fault.element {
+	case "rnic":
+		// When every RNIC of the host is faulty (one fault per rail), "the
+		// host" says no more than the faults do.
+		faulty := 0
+		for r := 0; r < f.rails; r++ {
+			for _, other := range f.faults {
+				if other.element == "rnic" && other.rail == r && other.group == fault.group && other.tor == fault.tor && other.host == fault.host {
+					faulty++
+					break
+				}
+			}
+		}
+		if f.rails > 1 && faulty == f.rails {
+			ok[ComponentHost+"/"+f.agentName(fault.group, fault.tor, fault.host)] = true
+		}
 	case "host":
 		for r := 0; r < f.rails; r++ {
 			ok[ComponentRNIC+"/"+f.gid(r, fault.group, fault.tor, fault.host)] = true

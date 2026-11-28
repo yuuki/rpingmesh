@@ -54,7 +54,7 @@ func (s *evidenceStore) snapshots(nowNs uint64) []*windowSnapshot {
 	windows, _ := s.span(nowNs)
 	out := make([]*windowSnapshot, len(windows))
 	for i, w := range windows {
-		out[i] = w.snapshot(s.agents)
+		out[i] = w.snapshot(s.agents, s.restarts)
 	}
 	return out
 }

@@ -21,6 +21,8 @@ import (
 //   - A restarted agent sends nothing while it is down, and what it had in
 //     flight is never reported.
 //   - Each agent stamps its windows with its own clock.
+//   - A restarted agent registers its new queue pairs with the controller
+//     when it is back (simRun.feed).
 //
 // Times are seconds since the start of window 0.
 type simTiming struct {
@@ -32,6 +34,10 @@ type simTiming struct {
 	restarts map[string]simRestart
 	// clockOffset is added to an agent's clock.
 	clockOffset map[string]float64
+	// unseenRestarts keeps the restarts from the controller: the restarted
+	// agents register with another controller process, so this one learns
+	// of a restart only from the probes that are lost.
+	unseenRestarts bool
 
 	sweepPhase map[string]float64 // per agent, drawn on first use
 	sent       int                // windows whose probes have been sent

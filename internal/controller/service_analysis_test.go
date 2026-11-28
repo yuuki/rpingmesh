@@ -206,3 +206,85 @@ func TestRecordSources_IsBounded(t *testing.T) {
 		t.Errorf("after the old records expired: %d records, want only the new one", len(svc.sources))
 	}
 }
+
+// observingAnalyzer is a fake analyzer that records the changed responders
+// it is told about.
+type observingAnalyzer struct {
+	fakeAnalyzer
+	changed [][]string
+	since   []time.Time
+	at      []time.Time
+}
+
+func (o *observingAnalyzer) ResponderChanged(gids []string, since, at time.Time) {
+	o.changed = append(o.changed, append([]string(nil), gids...))
+	o.since = append(o.since, since)
+	o.at = append(o.at, at)
+}
+
+// TestRegisterAgent_ReportsChangedResponders verifies that the analyzer
+// learns when an agent registers a responder queue pair other than the one
+// it registered before, and since when the old one may be gone: the probes
+// other agents send to it are lost until they refresh their pinglists. A
+// heartbeat with the same queue pairs is not reported. An RNIC this process
+// has no record of is reported as changed since sourceOwnerTTL ago, because
+// nothing tells whether its agent restarted while this controller was down.
+func TestRegisterAgent_ReportsChangedResponders(t *testing.T) {
+	const (
+		a = "fe80:0000:0000:0000:0000:0000:0000:0001"
+		b = "fe80:0000:0000:0000:0000:0000:0000:0002"
+		c = "fe80:0000:0000:0000:0000:0000:0000:0003"
+	)
+	now := time.Unix(1_700_000_000, 0)
+	fake := &fakeRegistry{registerSkipped: []string{c}}
+	svc := newTestService(fake)
+	svc.now = func() time.Time { return now }
+	az := &observingAnalyzer{}
+	svc.SetAnalyzer(az)
+	register := func(qpnA, qpnB uint32) {
+		t.Helper()
+		resp, err := svc.RegisterAgent(context.Background(), &controller_agent.AgentRegistrationRequest{
+			AgentId: "agent-1",
+			Rnics:   []*controller_agent.RnicInfo{{Gid: a, Qpn: qpnA}, {Gid: b, Qpn: qpnB}, {Gid: c, Qpn: 9}},
+		})
+		if err != nil || !resp.GetSuccess() {
+			t.Fatalf("RegisterAgent: %v, %+v", err, resp)
+		}
+	}
+	// expect checks the number of reports so far and the latest of them.
+	expect := func(what string, calls int, gids string, since, at time.Time) {
+		t.Helper()
+		if len(az.changed) != calls {
+			t.Fatalf("%s: %d reports of changed responders, want %d", what, len(az.changed), calls)
+		}
+		last := calls - 1
+		if got := strings.Join(az.changed[last], ","); got != gids || !az.since[last].Equal(since) || !az.at[last].Equal(at) {
+			t.Errorf("%s: changed %s since %v at %v; want %s since %v at %v", what, got, az.since[last], az.at[last], gids, since, at)
+		}
+	}
+
+	// The RNIC the registry skipped is never reported: it is not this
+	// agent's.
+	register(1, 2)
+	first := now
+	expect("first registration", 1, a+","+b, first.Add(-sourceOwnerTTL), first)
+
+	now = now.Add(time.Minute)
+	register(1, 2)
+	heartbeat := now
+	expect("heartbeat with the same queue pairs: no new report", 1, a+","+b, first.Add(-sourceOwnerTTL), first)
+
+	now = now.Add(20 * time.Second)
+	register(1, 7)
+	expect("one queue pair changed", 2, b, heartbeat, now)
+
+	// No registration for longer than the record lasts: unknown again.
+	now = now.Add(sourceOwnerTTL + time.Second)
+	register(1, 7)
+	expect("after the record expired", 3, a+","+b, now.Add(-sourceOwnerTTL), now)
+
+	// An analyzer that does not observe responders is not asked.
+	svc.SetAnalyzer(&fakeAnalyzer{})
+	now = now.Add(time.Minute)
+	register(5, 6)
+}

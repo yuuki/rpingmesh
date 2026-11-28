@@ -325,7 +325,7 @@ func (s *solver) sibling(c int32) (tier int, member, scope int32, ok bool) {
 //     the ToR does not touch the paths under it.)
 //   - A ToR's uplinks under a scope that is not part of the explanation
 //     are reported on their own only when a fault above would have shown on
-//     the scope's other paths, and has not (aboveWouldShow).
+//     the scope's other paths (aboveWouldShow).
 //   - Under the fabric, where the facts say nothing about the tier above,
 //     two ToRs' uplinks are folded: two uplink faults cannot be told from
 //     one fault in an unknown tier above both.
@@ -354,19 +354,22 @@ const aboveShare = 0.5
 
 // aboveWouldShow reports whether a fault in the tier above the group's
 // ToR, strong enough to explain the excess on its uplinks, would have left
-// evidence on the other paths of the scope, at least powerNats (three times
-// what it takes to count as a hint), and has not. When it would have, and
-// those paths are clean, the excess belongs to the named ToR's uplinks.
-// When it would not (a weak fault, few probes, no other ToR under the
-// scope), the silence of the other paths proves nothing.
+// evidence on the other paths of the scope: at least powerNats (three times
+// what it takes to count as a hint). Only then does it mean something that
+// those paths are clean. When it would not have (a weak fault, few probes,
+// no other ToR under the scope), their silence proves nothing.
+//
+// Whether the other paths are in fact clean is not decided here. If they
+// are not, the scope explains the evidence about as well as the ToR's
+// uplinks and shares the confidence with them (the finding is ambiguous),
+// or it is part of the explanation itself (siblingLimit), or its other ToRs
+// count as hinted siblings.
 //
 // Under a spine group or a rail the facts state, the scope's other paths
-// are those that do not touch the named ToR. An excess is fitted to them on
-// top of the explanation. (Fitting the scope as a whole would not do: the
-// ToR's own paths, already explained, would weigh the excess down.) Under
-// the fabric, for ToRs the facts say nothing about, the tier above is unknown:
-// only the other ToRs without facts can share it, and each of them must
-// have been probed enough to show the fault.
+// are those that do not touch the named ToR. Under the fabric, for ToRs the
+// facts say nothing about, the tier above is unknown: only the other ToRs
+// without facts can share it, and each of them must have been probed enough
+// to show the fault.
 func (s *solver) aboveWouldShow(g *siblingGroup) bool {
 	base, excess := s.p.baseline, aboveShare*g.minExcess
 	// The gain per trial a path at the rate base+excess is expected to
@@ -379,21 +382,7 @@ func (s *solver) aboveWouldShow(g *siblingGroup) bool {
 		for member := range g.members {
 			rest -= s.trials[s.baseUplink+member]
 		}
-		if rest*perTrial < powerNats {
-			return false
-		}
-		// The scope's other paths: those that touch no named ToR.
-		var others []int32
-		for _, f := range s.failed(g.scope) {
-			p := &s.sp.paths[s.fpath[f]]
-			_, src := g.members[s.sp.rnics[p.src].tor]
-			_, dst := g.members[s.sp.rnics[p.dst].tor]
-			if !src && !dst {
-				others = append(others, f)
-			}
-		}
-		theta, gain := s.fitPaths(others, rest)
-		return !(gain >= hintNats && theta >= hintExcessShare*g.minExcess)
+		return rest*perTrial >= powerNats
 	}
 
 	siblings := 0

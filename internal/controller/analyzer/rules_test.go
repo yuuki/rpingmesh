@@ -197,40 +197,6 @@ func TestRule_UplinksNeedACleanRestOfScope(t *testing.T) {
 	requireLocalized(t, solveLoss(t, topo, repeat(uplinkWindow(200), 3)...), KindLoss, "tor_uplink/tor-0")
 }
 
-// TestRule_UplinksNeedARestWithoutAHint pins the other half of the same
-// rule: with enough probes on the other paths of the spine group (3600),
-// those paths must be clean. Here they lose 21 probes where the baseline
-// expects 3.6: an excess of 0.48%, a quarter of tor-0's 1.9%, on 19 nats of
-// evidence. That is too little to make the group as a whole a candidate
-// (the confidence alone would name the uplinks, at 0.99), and it is a hint
-// of a fault above: a spine seen through fewer uplinks at tor-0 looks like
-// this. The uplinks are not named; the finding is folded into the group.
-func TestRule_UplinksNeedARestWithoutAHint(t *testing.T) {
-	topo := groupsTopology(t, 0, 0, 1, 1)
-	hint := func(perWindow int) []obs {
-		window := uplinkWindow(200)
-		n := 0
-		// The lost probes of the rest of the scope, on tor-1's six paths.
-		for n < perWindow {
-			for i := range window {
-				if (window[i].srcTor == "tor-1" || window[i].dstTor == "tor-1") && n < perWindow {
-					window[i].failed++
-					n++
-				}
-			}
-		}
-		return window
-	}
-	findings := solveLoss(t, topo, repeat(hint(7), 3)...)
-	f := requireCandidates(t, findings, KindLoss, StateNotLocalizable, "spine_group/g0")
-	// tor-1, whose paths carry the hint, is listed with tor-0.
-	if got := strings.Join(f.Members, ","); got != "tor-0,tor-1" {
-		t.Errorf("members = %s, want tor-0,tor-1", got)
-	}
-	// Without lost probes on the rest, the uplinks are named.
-	requireLocalized(t, solveLoss(t, topo, repeat(hint(0), 3)...), KindLoss, "tor_uplink/tor-0")
-}
-
 // TestRule_UplinksUnderALossyScopeAreFolded pins the rule that a ToR's
 // uplinks are not named under a scope that is itself part of the
 // explanation: every path of the spine group loses 1%, the paths of tor-0
@@ -580,11 +546,12 @@ func TestRule_DirectionIsJudgedPerPathClass(t *testing.T) {
 	// A core switch drops packets: every path between the two spine groups
 	// loses 30%, in both directions, and the paths within a group are fine.
 	// gid-0-9 is probed by the six RNICs of the other group (1000 probes
-	// each) and sends 100 probes to one of them; it sends 3000 probes within
-	// its group, all delivered. The RNICs of the other group send ten times
-	// as many probes within their group as to this one. The probes within a
-	// group do not cross the cores and say nothing about the paths that do:
-	// no RNIC is taken as "not answering", and the rail is reported.
+	// each) and sends 100 probes to one of them. It sends 3000 probes within
+	// its group, to gid-1-9, which nobody else probes: all delivered. The
+	// RNICs of the other group send 10 000 probes each within their group,
+	// to gid-2-9 and gid-3-9, all delivered. The probes within a group do
+	// not cross the cores and say nothing about the paths that do: no RNIC
+	// is taken as "not answering", and the rail is reported.
 	t.Run("within a spine group and beyond it", func(t *testing.T) {
 		topo := groupsTopology(t, 0, 0, 1, 1)
 		window := meshWindow(4, 3, 1000, func(st, sr, dt, dr int) uint32 {
@@ -593,19 +560,12 @@ func TestRule_DirectionIsJudgedPerPathClass(t *testing.T) {
 			}
 			return 0
 		})
-		for i := range window {
-			// Within the other group: 10 000 probes per path.
-			if o := &window[i]; o.srcTor != o.dstTor && (o.srcTor == "tor-2" || o.srcTor == "tor-3") && (o.dstTor == "tor-2" || o.dstTor == "tor-3") {
-				o.total = 10_000
-			}
-		}
+		window = append(window, link(0, 9, 1, 9, 3000, 0), link(0, 9, 2, 0, 100, 30))
 		for r := 0; r < 3; r++ {
-			window = append(window, link(0, 9, 1, r, 1000, 0))
-			for tor := 2; tor < 4; tor++ {
-				window = append(window, link(tor, r, 0, 9, 1000, 300))
-			}
+			window = append(window,
+				link(2, r, 0, 9, 1000, 300), link(3, r, 0, 9, 1000, 300),
+				link(2, r, 3, 9, 10_000, 0), link(3, r, 2, 9, 10_000, 0))
 		}
-		window = append(window, link(0, 9, 2, 0, 100, 30))
 		sp := spanOf(t, topo, repeat(window, 3)...)
 		findings := localize(sp, testParams(), testParams())
 		if sp.unanswering != 0 {
@@ -613,6 +573,91 @@ func TestRule_DirectionIsJudgedPerPathClass(t *testing.T) {
 		}
 		requireLocalized(t, findings, KindLoss, "rail/r0")
 	})
+}
+
+// TestRule_DirectionNeedsCleanProbers pins the condition on the probers.
+// The uplinks of tor-0 lose 30%. gid-1-9 is probed only by the RNICs of
+// tor-0, so every path to it loses probes, and its own probes, to an RNIC
+// that nobody else probes, are delivered. That looks like a responder that
+// does not answer, except that its probers lose probes to every other
+// target as well: the loss is theirs. gid-1-9 is not marked.
+func TestRule_DirectionNeedsCleanProbers(t *testing.T) {
+	window := meshWindow(4, 4, 1000, func(st, sr, dt, dr int) uint32 {
+		if (st == 0) != (dt == 0) {
+			return 300
+		}
+		return 0
+	})
+	for r := 0; r < 4; r++ {
+		window = append(window, link(0, r, 1, 9, 1000, 300))
+	}
+	window = append(window, link(1, 9, 2, 9, 3000, 0))
+	sp := spanOf(t, nil, repeat(window, 3)...)
+	findings := localize(sp, testParams(), testParams())
+	if sp.unanswering != 0 {
+		t.Errorf("%d RNICs marked as not answering: the probers lose probes to every target", sp.unanswering)
+	}
+	requireLocalized(t, findings, KindLoss, "tor_uplink/tor-0")
+}
+
+// TestRule_DirectionCountsThePathsAFaultHits pins how "an RNIC that others
+// reach normally" is decided: by the probes of the other RNICs to it, not
+// by all probes to it. A fault hits six of the eight paths to gid-0-0 and
+// four of its own eight paths, each fully (one flow label per path). The
+// targets of the four paths that are hit are reached normally by everyone
+// else, so those paths count among the RNIC's own probes, which then carry
+// the loss: the RNIC is not marked. Deciding by all probes to a target
+// would drop exactly the paths that are hit, and leave four clean ones.
+func TestRule_DirectionCountsThePathsAFaultHits(t *testing.T) {
+	window := meshWindow(3, 4, 1000, func(st, sr, dt, dr int) uint32 {
+		switch {
+		case dt == 0 && dr == 0 && st != 0 && (st-1)*4+sr < 6: // six of the eight paths to it
+			return 1000
+		case st == 0 && sr == 0 && dt != 0 && (dt-1)*4+dr >= 4: // four of its own eight
+			return 1000
+		}
+		return 0
+	})
+	sp := spanOf(t, nil, repeat(window, 3)...)
+	findings := localize(sp, testParams(), testParams())
+	if sp.unanswering != 0 {
+		t.Errorf("%d RNICs marked as not answering, although half of the RNIC's own probes are lost", sp.unanswering)
+	}
+	for _, f := range findings {
+		for _, sus := range f.Suspects {
+			if sus.Component.GID != "gid-0-0" {
+				t.Errorf("a component other than gid-0-0 is named:%s", describeFindings(findings))
+			}
+		}
+	}
+}
+
+// TestRule_DirectionLeavesOutTheProbersPathToTheRNIC pins that the probers'
+// other probes are judged without their path to the RNIC in question.
+// gid-0-9 has one prober, gid-1-0, which loses every probe to it and sends
+// 2000 probes to two other targets, all delivered; gid-0-9's own probes are
+// delivered. gid-0-9 does not answer its only prober and is marked. With
+// the lost path counted among the prober's own probes, a third of them
+// would be lost, and the prober would seem to carry the loss itself.
+func TestRule_DirectionLeavesOutTheProbersPathToTheRNIC(t *testing.T) {
+	window := []obs{
+		link(1, 0, 0, 9, 1000, 1000),
+		link(1, 0, 2, 0, 1000, 0), link(1, 0, 2, 1, 1000, 0),
+		link(0, 9, 2, 0, 1000, 0), link(0, 9, 2, 1, 1000, 0),
+		link(2, 0, 2, 1, 1000, 0), link(2, 1, 2, 0, 1000, 0),
+	}
+	sp := spanOf(t, nil, repeat(window, 3)...)
+	requireNone(t, localize(sp, testParams(), testParams()))
+	if sp.unanswering != 1 || !sp.rnics[func() int {
+		for i, r := range sp.rnics {
+			if r.gid == "gid-0-9" {
+				return i
+			}
+		}
+		return 0
+	}()].unanswering {
+		t.Errorf("%d RNICs marked as not answering, want gid-0-9", sp.unanswering)
+	}
 }
 
 // TestRule_UnansweringDespiteAFaultInAnotherClass pins that an RNIC whose
@@ -911,5 +956,50 @@ func TestComponent_SilentHostAndRNIC(t *testing.T) {
 	f = requireCandidates(t, findings, KindLoss, StateLocalized, "host/host-x")
 	if f.Suspects[0].Component.Silent {
 		t.Errorf("a host whose probes are in the span is marked silent")
+	}
+}
+
+// TestRule_SeveralComponentsShareTheConfidence pins that the best set of
+// several components the split found counts against a component's
+// confidence. Two weak faults share a spine group: the paths that leave the
+// group lose 0.1% more than the baseline (the rail's cores), and the paths
+// of tor-1 another 0.1% (its uplinks). The group as a whole explains the
+// evidence well, with 315 nats, and the two faults together only 9.1 nats
+// better, which is not worth the prior of a second component (14 nats).
+// But it makes them e^(9.1-14), or 0.7%, as probable as the group: the
+// group is reported with a confidence of 0.993, not of 1.
+func TestRule_SeveralComponentsShareTheConfidence(t *testing.T) {
+	topo := groupsTopology(t, 0, 0, 1, 1)
+	// Lost probes per path and window of 1000: 1 at the baseline, one more
+	// across the groups, one more on the paths of tor-1.
+	window := meshWindow(4, 3, 1000, func(st, sr, dt, dr int) uint32 {
+		if st == dt {
+			return 1
+		}
+		lost := uint32(1)
+		if st/2 != dt/2 {
+			lost++
+		}
+		if st == 1 || dt == 1 {
+			lost++
+		}
+		return lost
+	})
+	s := newSolver(spanOf(t, topo, repeat(window, 5)...), KindLoss, testParams())
+	findings := s.solve()
+	f := requireCandidates(t, findings, KindLoss, StateLocalized, "spine_group/g0")
+	group := int32(-1)
+	for c := s.baseGroup; c < s.baseRail; c++ {
+		if s.sp.groups[c-s.baseGroup] == "g0" {
+			group = c
+		}
+	}
+	odds := s.splitOdds[group]
+	if math.IsInf(odds, -1) || odds > -3 || odds < -6 {
+		t.Fatalf("log odds of the two faults against the group = %v; the test needs them a few nats below zero", odds)
+	}
+	want := 1 / (1 + math.Exp(odds))
+	if conf := f.Suspects[0].Confidence; math.Abs(conf-want) > 0.002 || conf >= 0.999 {
+		t.Errorf("confidence of the group = %v, want %v: the two faults in its place take their share", conf, want)
 	}
 }

@@ -9,6 +9,8 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"errors"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -23,6 +25,8 @@ import (
 	"github.com/yuuki/rpingmesh/internal/config"
 	"github.com/yuuki/rpingmesh/internal/probe"
 	"github.com/yuuki/rpingmesh/internal/rdmabridge"
+	"github.com/yuuki/rpingmesh/internal/telemetry"
+	"github.com/yuuki/rpingmesh/internal/testutil/otelmetrics"
 	"github.com/yuuki/rpingmesh/proto/controller_agent"
 )
 
@@ -71,9 +75,9 @@ func TestPathHealing_DisabledChangesNothing(t *testing.T) {
 	a.logger = zerolog.New(&logs)
 	goroutines := runtime.NumGoroutine()
 
-	a.createPathHealing()
+	a.createPathHealing(context.Background())
 
-	if a.healing != nil {
+	if a.healing.Load() != nil {
 		t.Error("an engine was created")
 	}
 	if logs.Len() != 0 {
@@ -120,13 +124,18 @@ func TestPathHealing_SocketFailureKeepsAgentRunning(t *testing.T) {
 	a, p := healingTestAgent(t)
 	a.cfg.PathHealingEnabled, a.cfg.ServiceTracingEnabled = true, true
 	a.cfg.PathHealingSocketPath = filepath.Join(filepath.Dir(a.cfg.PathHealingSocketPath), "missing", "s.sock")
+	a.serviceMonitor = newTestServiceMonitor(t, &fakeResolver{}, &fakeEventSource{}, &fakeServiceProber{})
 	var logs bytes.Buffer
 	a.logger = zerolog.New(&logs)
+	goroutines := runtime.NumGoroutine()
 
-	a.createPathHealing()
+	a.createPathHealing(context.Background())
 
-	if a.healing != nil {
+	if a.healing.Load() != nil {
 		t.Fatal("path healing started without a socket")
+	}
+	if n := runtime.NumGoroutine(); n != goroutines {
+		t.Errorf("goroutines went from %d to %d", goroutines, n)
 	}
 	if !bytes.Contains(logs.Bytes(), []byte("continuing without it")) {
 		t.Errorf("log = %s, want the reason and that the agent continues", logs.String())
@@ -178,7 +187,7 @@ func TestPathHealing_EndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatalf("newPathHealing: %v", err)
 	}
-	a.healing = h
+	a.healing.Store(h)
 	t.Cleanup(h.stop)
 	if info, err := os.Lstat(a.cfg.PathHealingSocketPath); err != nil || info.Mode().Perm() != 0o600 {
 		t.Fatalf("socket: %v, err %v; want mode 0600", info, err)
@@ -395,7 +404,7 @@ func TestPathHealing_AsksToResolveASilentDestination(t *testing.T) {
 	if err != nil {
 		t.Fatalf("newPathHealing: %v", err)
 	}
-	a.healing = h
+	a.healing.Store(h)
 	t.Cleanup(h.stop)
 	resolver := &recordingResolver{}
 	h.resolver = resolver
@@ -426,5 +435,190 @@ func TestPathHealing_AsksToResolveASilentDestination(t *testing.T) {
 			t.Fatal("the engine did not ask to resolve a destination that answers nothing")
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// TestPathHealing_NotActiveWithoutServiceTracing: path healing judges the
+// probes along traced flows. When the eBPF tracer could not start there are
+// none, and the agent must not look as if it gave advice: no engine, no
+// socket (so no consumer gets a hello), no candidate pass, and a log line
+// that says why.
+func TestPathHealing_NotActiveWithoutServiceTracing(t *testing.T) {
+	a, p := healingTestAgent(t)
+	a.cfg.PathHealingEnabled, a.cfg.ServiceTracingEnabled = true, true
+	var logs bytes.Buffer
+	a.logger = zerolog.New(&logs)
+	goroutines := runtime.NumGoroutine()
+
+	a.createPathHealing(context.Background()) // a.serviceMonitor is nil
+
+	if a.healing.Load() != nil {
+		t.Fatal("path healing started without service tracing")
+	}
+	if _, err := os.Lstat(a.cfg.PathHealingSocketPath); !os.IsNotExist(err) {
+		t.Errorf("a socket file exists (err %v)", err)
+	}
+	if n := runtime.NumGoroutine(); n != goroutines {
+		t.Errorf("goroutines went from %d to %d", goroutines, n)
+	}
+	if p.healingEnabled || len(p.newPasses()) != 3 {
+		t.Errorf("the prober has %d passes, want the usual 3", len(p.newPasses()))
+	}
+	if !bytes.Contains(logs.Bytes(), []byte("service tracing does not run")) {
+		t.Errorf("log = %s, want the reason", logs.String())
+	}
+}
+
+// fakeTracer is an eBPF tracer that attaches to nothing.
+type fakeTracer struct {
+	fakeEventSource
+	kernelULP int
+}
+
+func (f *fakeTracer) EnableKernelULP() error {
+	f.kernelULP++
+	return nil
+}
+
+// TestCreateServiceTracing_PathHealingFollowsTheTracer runs the agent's own
+// creation and stop steps: path healing is created with service tracing,
+// runs from then on, is wired to the service monitor, and ends with Stop.
+// When the tracer cannot start, neither runs.
+func TestCreateServiceTracing_PathHealingFollowsTheTracer(t *testing.T) {
+	t.Run("tracer starts", func(t *testing.T) {
+		a, p := healingTestAgent(t)
+		a.cfg.PathHealingEnabled, a.cfg.ServiceTracingEnabled = true, true
+		a.cfg.ServiceTracingKernelULPEnabled = true
+		tracer := &fakeTracer{}
+		a.openTracer = func() (serviceTracer, error) { return tracer, nil }
+		a.createResultsFanIn()
+
+		a.createServiceTracing(context.Background())
+
+		h := a.healing.Load()
+		if a.serviceMonitor == nil || h == nil {
+			t.Fatalf("service monitor %v, path healing %v; want both", a.serviceMonitor, h)
+		}
+		if tracer.kernelULP != 1 {
+			t.Errorf("kernel ULP tracing was enabled %d times, want once", tracer.kernelULP)
+		}
+		if h.resolver != serviceResolveRequester(a.serviceMonitor) {
+			t.Error("the engine's requests to resolve a destination do not go to the service monitor")
+		}
+		if !h.sample().Active || !p.healingEnabled {
+			t.Error("path healing is not active, or the prober has no candidate pass")
+		}
+		conn, err := net.Dial("unix", a.cfg.PathHealingSocketPath)
+		if err != nil {
+			t.Fatalf("dial: %v", err)
+		}
+		defer conn.Close()
+
+		// The engine runs: a result that the fan-in passes on shows up in
+		// its statistics, which it publishes at every step.
+		r := &probe.ProbeResult{SentAt: time.Now(), Success: true}
+		fillTargetMetadata(r, 1, 0x12345, &controller_agent.PingTarget{
+			TargetGid: "fe80::b01", TargetQpn: 777, FlowLabel: 0x12345, FlowLabelCount: 1,
+			PinglistType: controller_agent.PinglistType_SERVICE_TRACING,
+		})
+		p.emitResult(r)
+		deadline := time.Now().Add(15 * time.Second)
+		for len(h.service.Stats().Devices) == 0 {
+			if time.Now().After(deadline) {
+				t.Fatal("the engine never took a step: it was not started")
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+
+		a.Stop(context.Background())
+
+		if h.sample().Active {
+			t.Error("path healing is active after Stop")
+		}
+		if _, err := os.Lstat(a.cfg.PathHealingSocketPath); !os.IsNotExist(err) {
+			t.Errorf("the socket file exists after Stop (err %v)", err)
+		}
+		conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+		if _, err := io.Copy(io.Discard, conn); err != nil {
+			t.Errorf("the consumer's connection was not closed by Stop: %v", err)
+		}
+	})
+
+	t.Run("tracer cannot start", func(t *testing.T) {
+		a, p := healingTestAgent(t)
+		a.cfg.PathHealingEnabled, a.cfg.ServiceTracingEnabled = true, true
+		a.openTracer = func() (serviceTracer, error) { return nil, errors.New("no BTF") }
+		var logs bytes.Buffer
+		a.logger = zerolog.New(&logs)
+
+		a.createServiceTracing(context.Background())
+
+		if a.serviceMonitor != nil || a.healing.Load() != nil {
+			t.Fatalf("service monitor %v, path healing %v; want neither", a.serviceMonitor, a.healing.Load())
+		}
+		if _, err := os.Lstat(a.cfg.PathHealingSocketPath); !os.IsNotExist(err) {
+			t.Errorf("a socket file exists (err %v)", err)
+		}
+		if p.healingEnabled {
+			t.Error("the prober has a candidate pass")
+		}
+		for _, want := range []string{"the eBPF tracer could not start", "Path healing is enabled but service tracing does not run"} {
+			if !bytes.Contains(logs.Bytes(), []byte(want)) {
+				t.Errorf("log lacks %q: %s", want, logs.String())
+			}
+		}
+	})
+
+	t.Run("service tracing off", func(t *testing.T) {
+		a, _ := healingTestAgent(t)
+		a.openTracer = func() (serviceTracer, error) {
+			t.Error("the tracer was opened although service tracing is off")
+			return nil, errors.New("off")
+		}
+		a.createServiceTracing(context.Background())
+		if a.serviceMonitor != nil || a.healing.Load() != nil {
+			t.Error("something was created although service tracing is off")
+		}
+	})
+
+	t.Run("path healing off", func(t *testing.T) {
+		a, p := healingTestAgent(t)
+		a.cfg.ServiceTracingEnabled = true
+		a.openTracer = func() (serviceTracer, error) { return &fakeTracer{}, nil }
+		a.createServiceTracing(context.Background())
+		if a.serviceMonitor == nil {
+			t.Fatal("no service monitor")
+		}
+		if a.healing.Load() != nil || p.healingEnabled {
+			t.Error("path healing was created although it is off")
+		}
+		if _, err := os.Lstat(a.cfg.PathHealingSocketPath); !os.IsNotExist(err) {
+			t.Errorf("a socket file exists (err %v)", err)
+		}
+	})
+}
+
+// TestMetricsCollectorOptions_PathHealing: the path healing instruments
+// exist exactly when the feature is enabled, so a disabled feature exports
+// no series.
+func TestMetricsCollectorOptions_PathHealing(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		a, _ := healingTestAgent(t)
+		a.cfg.PathHealingEnabled = enabled
+		provider, reader := otelmetrics.NewManualProvider(t)
+		mc, err := telemetry.NewMetricsCollectorWithProvider(provider, metricsCollectorOptions(a.cfg)...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = mc.RegisterPathHealingCallback(func() telemetry.PathHealingSample {
+			return telemetry.PathHealingSample{Active: true}
+		})
+		if (err == nil) != enabled {
+			t.Errorf("path_healing_enabled %v: registering the callback returned %v", enabled, err)
+		}
+		exported := otelmetrics.Find(otelmetrics.Collect(t, reader), "rpingmesh.agent.path_healing_active") != nil
+		if exported != enabled {
+			t.Errorf("path_healing_enabled %v: rpingmesh.agent.path_healing_active exported = %v", enabled, exported)
+		}
 	}
 }

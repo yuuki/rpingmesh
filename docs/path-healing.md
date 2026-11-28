@@ -50,7 +50,10 @@ RDMA hardware.
    is degraded.
 
 When the socket cannot be created, the agent logs the reason, keeps probing
-and reports `rpingmesh.agent.path_healing_active = 0`.
+and reports `rpingmesh.agent.path_healing_active = 0`. The same holds when
+service tracing could not start (its eBPF tracer needs the capabilities of
+`10-service-tracing.conf`): without traced flows there is nothing to judge,
+so the agent creates no socket and no consumer gets a `hello`.
 
 ## Configuration
 
@@ -384,7 +387,7 @@ Exported only with `path_healing_enabled: true`.
 
 | Metric | Type | Attributes | Description |
 |--------|------|-----------|-------------|
-| `rpingmesh.agent.path_healing_active` | Gauge | — | `1` while the socket is listening, `0` when path healing could not start |
+| `rpingmesh.agent.path_healing_active` | Gauge | — | `1` while the socket is listening and the engine runs, `0` when path healing could not start (no socket, or service tracing does not run) |
 | `rpingmesh.agent.path_healing_consumers` | Gauge | — | Connected consumers |
 | `rpingmesh.agent.path_healing_paths` | Gauge | `source_rdma_device` | Tracked paths |
 | `rpingmesh.agent.path_healing_flows` | Gauge | `source_rdma_device`, `state` (`degraded`, `other`) | Tracked traced flows; `degraded` over the configured number of windows |
@@ -403,7 +406,8 @@ nor in `rpingmesh.service.*`, and not in the analysis reports.
 
 | Observation | Likely cause |
 |-------------|--------------|
-| `Path healing is enabled but could not start` in the log, `path_healing_active` is 0 | The socket's directory does not exist (the drop-in is missing), is writable by group or others, or the path is in use by another agent |
+| `Path healing is enabled but could not start` in the log, `path_healing_active` is 0 | The socket's directory does not exist (the drop-in is missing), it or a directory above it is writable by group or others or belongs to another user, or the path is in use by another agent. The log line names the directory |
+| `Path healing is enabled but service tracing does not run` in the log, `path_healing_active` is 0, no socket | The eBPF tracer of service tracing could not start; the log line before it says why. `rpingmesh.agent.service_trace_active` is 0 as well |
 | `path_healing_socket_mode must be a quoted octal string` at startup | The mode is written without quotes in the YAML file |
 | No advisory although a flow loses packets | Fewer than `path_healing_min_probes_per_window` probes per window on the flow (many flows share the service-tracing rate); loss below the threshold; `rpingmesh.agent.service_trace_active` is 0; or the windows are incomplete |
 | `path_healing_windows_total{result="incomplete"}` grows steadily | Probe results are dropped before they reach the engine: check `path_healing_results_dropped_total{reason="queue_full"}`, the agent log for `Result channel full`, and whether the metrics export is blocked. A pinglist target with an unparsable GID has the same effect |

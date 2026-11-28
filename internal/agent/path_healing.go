@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"context"
 	"sort"
 	"sync/atomic"
 	"time"
@@ -71,19 +72,34 @@ func pathHealingEngineConfig(cfg *config.AgentConfig) pathheal.Config {
 	return c
 }
 
-// createPathHealing creates the path healing engine and its event socket,
-// if path healing is enabled. Disabled, it does nothing at all: no
-// goroutine, no socket, no metric instrument, no log line, and the probers
-// keep the three passes they always had.
+// createPathHealing creates the path healing engine and its event socket
+// and starts the engine, if path healing is enabled. Disabled, it does
+// nothing at all: no goroutine, no socket, no metric instrument, no log
+// line, and the probers keep the three passes they always had.
 //
-// A socket that cannot be created (the systemd drop-in that provides its
-// directory is missing, the directory is writable by others, the path is in
-// use) is logged and the agent continues without path healing, the way it
-// continues without service tracing; rpingmesh.agent.path_healing_active
-// then reports 0. It must run after the probers and the metrics collector
-// exist and before the results fan-in starts, which reads a.healing.
-func (a *Agent) createPathHealing() {
+// Path healing judges the probes along traced flows. When service tracing
+// does not run (its eBPF tracer could not start), there are none: an engine
+// and a socket would report "active" and greet every consumer with a hello
+// and then never say anything. So it does not start then. A socket that
+// cannot be created (the systemd drop-in that provides its directory is
+// missing, the directory is writable by others, the path is in use) has
+// the same effect. Both are logged and the agent continues without path
+// healing, the way it continues without service tracing;
+// rpingmesh.agent.path_healing_active then reports 0.
+//
+// It must run after the probers, the metrics collector and the service
+// monitor exist. The engine runs from here until Stop or until ctx is done,
+// like the socket, which accepts consumers from its creation; it sees
+// results once the probers are started.
+func (a *Agent) createPathHealing(ctx context.Context) {
 	if !a.cfg.PathHealingEnabled {
+		return
+	}
+	inactive := func() telemetry.PathHealingSample { return telemetry.PathHealingSample{} }
+	if a.serviceMonitor == nil {
+		a.logger.Warn().
+			Msg("Path healing is enabled but service tracing does not run, so there are no flows to judge; continuing without it")
+		a.registerPathHealingMetrics(inactive)
 		return
 	}
 	healing, err := a.newPathHealing(pathHealingEngineConfig(a.cfg))
@@ -91,10 +107,14 @@ func (a *Agent) createPathHealing() {
 		a.logger.Warn().Err(err).
 			Str("socket_path", a.cfg.PathHealingSocketPath).
 			Msg("Path healing is enabled but could not start; continuing without it")
-		a.registerPathHealingMetrics(func() telemetry.PathHealingSample { return telemetry.PathHealingSample{} })
+		a.registerPathHealingMetrics(inactive)
 		return
 	}
-	a.healing = healing
+	// The engine asks the service monitor to resolve a destination again
+	// when its responder stops answering (a peer agent that restarted).
+	healing.resolver = a.serviceMonitor
+	a.healing.Store(healing)
+	healing.service.Start(ctx)
 	a.registerPathHealingMetrics(healing.sample)
 	a.logger.Info().
 		Str("socket_path", a.cfg.PathHealingSocketPath).
@@ -106,7 +126,8 @@ func (a *Agent) createPathHealing() {
 }
 
 // newPathHealing builds the engine with engineCfg, opens the event socket
-// and enables the candidate pass of every prober.
+// and enables the candidate pass of every prober. It does not start the
+// engine.
 func (a *Agent) newPathHealing(engineCfg pathheal.Config) (*pathHealing, error) {
 	engine, err := pathheal.New(engineCfg, time.Now())
 	if err != nil {

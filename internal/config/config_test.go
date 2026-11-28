@@ -1205,6 +1205,12 @@ func TestRedactDatabaseURI_AmbiguousForms(t *testing.T) {
 		{"postgres://rpm:s3 cret@db.example/rpingmesh", "postgres://(not shown)", "s3 cret"},
 		{"postgres://rpm:it's3cret@db.example/rpingmesh", "postgres://(not shown)", "s3cret"},
 		{"postgres://rpm: s3cret@db.example/rpingmesh", "postgres://(not shown)", "s3cret"},
+		// A '?' in the user information starts the query for net/url, which
+		// then reads a password parameter after the '@'.
+		{"A://?@&pAssword=0000", "A://(not shown)", "0000"},
+		{"http://?@&password=s3cret", "http://(not shown)", "s3cret"},
+		{"http://?password=s3cret@rqlite.example:4001", "http://(not shown)", "s3cret"},
+		{"postgres://rpm:?x@db.example/rpingmesh?password=s3cret", "postgres://(not shown)", "s3cret"},
 		// Not a URI scheme before "://".
 		{"://rpm:s3cret@db.example/rpingmesh", "(not shown)", "s3cret"},
 		{"1postgres://rpm:s3cret@db.example/rpingmesh", "(not shown)", "s3cret"},

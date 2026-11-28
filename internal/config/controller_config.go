@@ -472,7 +472,9 @@ func isURIScheme(s string) bool {
 // passwords holding '#', '?' or ';', and would print them. When an '@' or a
 // '#' remains after the user information, the parsers may disagree on where
 // the password ends (an unescaped '/' in it, say), so only the scheme is
-// shown; of a string without a scheme, nothing is.
+// shown; of a string without a scheme, nothing is. The same holds when the
+// user information has a '?' and the string a '=': net/url starts the query
+// at that '?'.
 //
 // A string can also read as a keyword/value connection string of libpq and
 // pgx (host=db.example password=s3cret), which has no scheme and in which
@@ -494,6 +496,12 @@ func RedactDatabaseURI(uri string) string {
 	var b strings.Builder
 	b.WriteString(scheme + "://")
 	if i := strings.IndexAny(rest, "@/"); i >= 0 && rest[i] == '@' {
+		// net/url, which rqlite's client uses, ends the host at a '?': for
+		// it, a query starts inside the user information and runs over
+		// what follows, where a password=... parameter would be printed.
+		if strings.Contains(rest[:i], "?") && strings.Contains(rest, "=") {
+			return scheme + "://(not shown)"
+		}
 		user, _, hasPassword := strings.Cut(rest[:i], ":")
 		b.WriteString(user)
 		if hasPassword {

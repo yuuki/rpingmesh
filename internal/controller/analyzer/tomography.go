@@ -76,10 +76,10 @@ const (
 	// length. Both rules are off for a span configured to one window.
 	minEventWindows = 2
 	maxWindowShare  = 0.75
-	// minOwnShare is the share of a component's events that must lie on
-	// paths no other component of the explanation covers for the
-	// persistence of its own excess to be judged on those paths alone (see
-	// persists).
+	// minOwnShare is the share of the probes on a component's paths with
+	// events that must be on paths no other component of the explanation
+	// covers, for the component's persistence to be judged on those paths
+	// alone (see persists).
 	minOwnShare = 0.25
 
 	// maxExplanation bounds the components one evaluation can add to the
@@ -864,49 +864,93 @@ func (s *solver) eventWindows(c int32) int {
 // The events on the component's paths are not all its own once another
 // component explains part of them: a ToR that drops packets for a few
 // seconds while a fault above it lasts has events in every window (the
-// fault's) and an excess of its own in one or two (the burst's). So the
-// rule is applied to the events on the paths that no other component of
-// the explanation covers, when they are at least minOwnShare of the
-// component's events: those are the component's alone (for the ToR above,
-// the paths under it). Otherwise it is applied to the events beyond what
-// the rest of the explanation and the baseline account for, window by
-// window, with the trials taken as spread evenly over the windows.
+// fault's) and an excess of its own in one or two (the burst's). So:
+//
+//   - The rule is applied to the events on the component's own paths, those
+//     that no other component of the explanation covers, when these paths
+//     hold at least minOwnShare of the probes of its paths with events
+//     (for the ToR above: the paths under it).
+//   - A component with too few paths of its own (an RNIC under a degraded
+//     ToR) is judged on what remains of its events after the share of the
+//     components that cover its paths, window by window. Their share is
+//     taken as the same in every window, which holds only when they are
+//     steady: each of them must persist on paths of its own. When one does
+//     not, the remainder says nothing about any single window, and the
+//     component is not reported.
 func (s *solver) persists(c int32) bool {
 	if s.p.spanWindows < minEventWindows {
 		return true
 	}
-	windows := min(s.sp.windows, MaxLocalizationWindows)
-	var own, all [MaxLocalizationWindows]float64
-	var ownEvents, events, expected, failedTrials float64
+	if steady, decided := s.persistsOnOwnPaths(c); decided {
+		return steady
+	}
+	// The components that cover c's paths must be steady themselves.
+	gen := s.nextGen()
 	for _, f := range s.failed(c) {
-		alone := true
 		for _, other := range s.pathComps(f) {
-			if other != c && s.selected[other] {
-				alone = false
-				break
+			if other == c || !s.selected[other] || s.compStamp[other] == gen {
+				continue
+			}
+			s.compStamp[other] = gen
+			if steady, decided := s.persistsOnOwnPaths(other); !decided || !steady {
+				return false
 			}
 		}
+	}
+
+	windows := min(s.sp.windows, MaxLocalizationWindows)
+	var perWindow [MaxLocalizationWindows]float64
+	var expected, failedTrials float64
+	for _, f := range s.failed(c) {
 		for _, wc := range s.fwin[s.fwinOff[f]:s.fwinOff[f+1]] {
-			all[wc.window] += wc.count
-			if alone {
-				own[wc.window] += wc.count
-				ownEvents += wc.count
-			}
+			perWindow[wc.window] += wc.count
 		}
-		events += s.fevents[f]
 		expected += s.ftrials[f] * (s.frate[f] - s.theta[c])
 		failedTrials += s.ftrials[f]
 	}
-	perWindow := &own
-	if ownEvents < minOwnShare*events {
-		expected += (s.trials[c] - failedTrials) * s.p.baseline
-		expected /= float64(windows)
-		for w := 0; w < windows; w++ {
-			all[w] = math.Max(0, all[w]-expected)
-		}
-		perWindow = &all
+	// The paths without events: the others' share on them is at least the
+	// baseline.
+	expected += (s.trials[c] - failedTrials) * s.p.baseline
+	expected /= float64(windows)
+	for w := 0; w < windows; w++ {
+		perWindow[w] = math.Max(0, perWindow[w]-expected)
 	}
+	return s.spreadOverWindows(&perWindow)
+}
 
+// persistsOnOwnPaths applies the persistence rule to the events on the
+// paths of c that no other component of the explanation covers. decided is
+// false when those paths hold less than minOwnShare of the probes of c's
+// paths with events: they are then too few to judge c by.
+func (s *solver) persistsOnOwnPaths(c int32) (persists, decided bool) {
+	var perWindow [MaxLocalizationWindows]float64
+	var ownTrials, failedTrials float64
+	for _, f := range s.failed(c) {
+		failedTrials += s.ftrials[f]
+		own := true
+		for _, other := range s.pathComps(f) {
+			if other != c && s.selected[other] {
+				own = false
+				break
+			}
+		}
+		if !own {
+			continue
+		}
+		ownTrials += s.ftrials[f]
+		for _, wc := range s.fwin[s.fwinOff[f]:s.fwinOff[f+1]] {
+			perWindow[wc.window] += wc.count
+		}
+	}
+	if ownTrials < minOwnShare*failedTrials {
+		return false, false
+	}
+	return s.spreadOverWindows(&perWindow), true
+}
+
+// spreadOverWindows applies the share rule to events counted per window.
+func (s *solver) spreadOverWindows(perWindow *[MaxLocalizationWindows]float64) bool {
+	windows := min(s.sp.windows, MaxLocalizationWindows)
 	var total, busiest float64
 	with := 0
 	for w := 0; w < windows; w++ {

@@ -800,15 +800,24 @@ func (p *Prober) probeLoop(ctx context.Context) {
 			continue
 		}
 
-		target := pass.targets[pass.next]
-		pass.next++
-		p.reserveSend(pass.ptype, now)
-		pass.spaceOut(now)
+		target := p.takeTarget(pass, now)
 		if target == nil {
 			continue
 		}
 		p.sendProbe(target, p.flowLabelRotationEpoch(now), pass.services[target], pass.ptype == pinglistHealingCandidate)
 	}
+}
+
+// takeTarget returns the target the pass sends next, at now, and books the
+// send: the pass moves on, its limiter reserves the slot, and a pass that
+// spreads its probes draws the time of its next one. Called only once
+// nextSend reported that the pass may send now.
+func (p *Prober) takeTarget(pass *sendPass, now time.Time) *controller_agent.PingTarget {
+	target := pass.targets[pass.next]
+	pass.next++
+	p.reserveSend(pass.ptype, now)
+	pass.spaceOut(now)
+	return target
 }
 
 // newPasses returns the probe loop's passes: ToR-mesh, inter-ToR and service

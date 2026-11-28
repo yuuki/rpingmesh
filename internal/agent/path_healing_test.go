@@ -716,3 +716,45 @@ func TestPathHealing_NoCandidatePassWithoutCandidates(t *testing.T) {
 		t.Errorf("the prober has %d passes, want the usual 3", len(p.newPasses()))
 	}
 }
+
+// TestPathHealing_SampleCountsDrops: the metrics sample reports what was
+// lost on the way, results before the engine and advisories before a
+// consumer. A loss that is not counted looks like a quiet network.
+func TestPathHealing_SampleCountsDrops(t *testing.T) {
+	a, _ := healingTestAgent(t)
+	a.cfg.PathHealingEnabled, a.cfg.ServiceTracingEnabled = true, true
+	h, err := a.newPathHealing(pathHealingEngineConfig(a.cfg))
+	if err != nil {
+		t.Fatalf("newPathHealing: %v", err)
+	}
+	t.Cleanup(h.stop)
+
+	// The engine is not running, so its input queue fills and overflows.
+	for i := 0; i < 5000; i++ {
+		h.service.Offer(&probe.ProbeResult{SequenceNum: uint64(i)})
+	}
+	if s := h.sample(); s.ResultsQueueFull == 0 || s.ResultsQueueFull != h.service.InputDropped() {
+		t.Errorf("sample reports %d results dropped at the full queue, the service counted %d", s.ResultsQueueFull, h.service.InputDropped())
+	}
+
+	// A consumer that connects and never reads: its queue fills.
+	conn, err := net.Dial("unix", a.cfg.PathHealingSocketPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	deadline := time.Now().Add(10 * time.Second)
+	for h.sample().Consumers != 1 {
+		if time.Now().After(deadline) {
+			t.Fatal("the consumer was not admitted")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	line := append(bytes.Repeat([]byte("x"), 1000), '\n')
+	for i := 0; i < 5000; i++ {
+		h.publisher.Publish(line)
+	}
+	if s := h.sample(); s.EventsDropped == 0 || s.EventsDropped != h.publisher.Stats().Dropped {
+		t.Errorf("sample reports %d events dropped for the consumer, the publisher counted %d", s.EventsDropped, h.publisher.Stats().Dropped)
+	}
+}

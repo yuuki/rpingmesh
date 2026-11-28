@@ -539,13 +539,18 @@ func TestCleanString(t *testing.T) {
 
 func TestEncodeRejectsInvalidAdvisories(t *testing.T) {
 	for name, mutate := range map[string]func(*Advisory){
-		"zero flow label":          func(a *Advisory) { a.Flow.FlowLabel, a.Flow.UDPSport = 0, UDPSourcePort(0) },
-		"flow label above 20 bits": func(a *Advisory) { a.Flow.FlowLabel = 1 << 20 },
-		"port not derived":         func(a *Advisory) { a.Flow.UDPSport++ },
-		"lost above probes":        func(a *Advisory) { a.Flow.Lost = a.Flow.Probes + 1 },
-		"steer without alternate":  func(a *Advisory) { a.Alternates = nil },
-		"none with alternate":      func(a *Advisory) { a.Advice = AdviceNone },
-		"unknown advice":           func(a *Advisory) { a.Advice = "reroute" },
+		"zero flow label": func(a *Advisory) { a.Flow.FlowLabel, a.Flow.UDPSport = 0, UDPSourcePort(0) },
+		"flow label above 20 bits": func(a *Advisory) {
+			a.Flow.FlowLabel, a.Flow.UDPSport = 1<<20|0x12345, UDPSourcePort(1<<20|0x12345)
+		},
+		"alternate label above 20 bits": func(a *Advisory) {
+			a.Alternates[0].FlowLabel, a.Alternates[0].UDPSport = 1<<20|0x777, UDPSourcePort(1<<20|0x777)
+		},
+		"port not derived":        func(a *Advisory) { a.Flow.UDPSport++ },
+		"lost above probes":       func(a *Advisory) { a.Flow.Lost = a.Flow.Probes + 1 },
+		"steer without alternate": func(a *Advisory) { a.Alternates = nil },
+		"none with alternate":     func(a *Advisory) { a.Advice = AdviceNone },
+		"unknown advice":          func(a *Advisory) { a.Advice = "reroute" },
 		"alternate on flow's port": func(a *Advisory) {
 			a.Alternates[0].FlowLabel, a.Alternates[0].UDPSport = a.Flow.FlowLabel, a.Flow.UDPSport
 		},
@@ -675,5 +680,36 @@ func TestDocumentMatchesTheFormat(t *testing.T) {
 		if !bytes.Contains(doc, []byte(statement)) {
 			t.Errorf("docs/path-healing.md does not state: %s", statement)
 		}
+	}
+}
+
+// The characters that an HTML-aware encoder would escape go out as they
+// are: an escape makes a string six times as long, and the bound of a line
+// is computed with at most twice.
+func TestEncodeKeepsHTMLCharacters(t *testing.T) {
+	a := goldenSteer()
+	a.Destination.Hostname = "a<b>&c"
+	line, err := EncodeAdvisory(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(line, []byte(`"hostname":"a<b>&c"`)) {
+		t.Errorf("the host name was escaped: %s", line)
+	}
+}
+
+// encode refuses a message above the bound of a line. The bounds of the
+// strings and lists make that unreachable for the messages of this
+// package; the check is what keeps the promise if one of them is missed.
+func TestEncodeRefusesAnOverlongLine(t *testing.T) {
+	type big struct {
+		X string `json:"x"`
+	}
+	fits := MaxLineBytes - len(`{"x":""}`) - 1 // the newline
+	if line, err := encode(big{strings.Repeat("y", fits)}); err != nil || len(line) != MaxLineBytes {
+		t.Errorf("a message of exactly the bound: %d bytes, err %v", len(line), err)
+	}
+	if _, err := encode(big{strings.Repeat("y", fits+1)}); err == nil {
+		t.Error("encode accepted a message one byte above the bound")
 	}
 }

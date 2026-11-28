@@ -34,6 +34,8 @@ type feeder struct {
 	// the number of times it asked for a set that was not empty.
 	cands    []Candidate
 	candSets int
+	// candHistory holds the labels of every such set, in order.
+	candHistory [][]uint32
 }
 
 func newFeeder(t *testing.T, cfg Config) *feeder {
@@ -102,6 +104,11 @@ func (f *feeder) next() {
 		f.cands = list
 		if len(list) > 0 {
 			f.candSets++
+			labels := make([]uint32, len(list))
+			for i, c := range list {
+				labels[i] = c.FlowLabel
+			}
+			f.candHistory = append(f.candHistory, labels)
 		}
 	}
 }
@@ -566,5 +573,254 @@ func TestTurnSurvivesOneWindowWithoutAVerdict(t *testing.T) {
 	}
 	if f.candSets != 1 {
 		t.Errorf("the engine asked for %d candidate sets, want 1: the window without a verdict must not start a new turn", f.candSets)
+	}
+}
+
+// A second window without a verdict later in the same turn does not end
+// the turn either: the windows without a need are counted in a row, and a
+// window with a need in between starts the count again.
+func TestTurnSurvivesWindowsWithoutAVerdictThatAreApart(t *testing.T) {
+	f := newFeeder(t, testConfig())
+	f.run(20, func(w int64) {
+		if w == 3 || w == 5 {
+			f.probes(dst1, 0x111, kindService, 2, 2, 0)
+		} else {
+			f.service(dst1, 0x111, 10)
+		}
+		f.candidates(0)
+	})
+	// The candidates count from window 8; the flow is degraded in 8 to 10.
+	if len(f.advs) != 1 || f.advs[0].Advice != AdviceSteer || f.at[0] != 10 {
+		t.Fatalf("advisories: %v; want one steer after window 10", f.outcomes())
+	}
+	if f.candSets != 1 {
+		t.Errorf("the engine asked for %d candidate sets, want 1", f.candSets)
+	}
+}
+
+// When the flow has its answer or is healthy again, the candidate labels go:
+// the prober is told to stop, and their paths leave the table once the
+// rings have turned over.
+func TestCandidatesAreWithdrawnAfterTheEpisode(t *testing.T) {
+	f := newFeeder(t, testConfig())
+	f.run(80, func(w int64) {
+		lost := 0
+		if w < 14 {
+			lost = 10 // the flow's path fails for the first windows only
+		}
+		f.service(dst1, 0x111, lost)
+		f.candidates(0)
+	})
+	if len(f.advs) != 1 || f.advs[0].Advice != AdviceSteer {
+		t.Fatalf("advisories: %v; want one steer", f.outcomes())
+	}
+	if len(f.cands) != 0 {
+		t.Errorf("the prober still has %d candidate labels", len(f.cands))
+	}
+	if d := f.e.Stats().Devices["mlx5_0"]; d.Paths != 1 || d.CandidatePaths != 0 {
+		t.Errorf("%d paths and %d candidate labels remain, want the flow's path alone", d.Paths, d.CandidatePaths)
+	}
+}
+
+// "none" comes when two turns of candidates ended without a steer, not
+// earlier, and again one cool-down later. A destination that waits for its
+// turn waits with it.
+func TestNoneComesAfterTwoTurns(t *testing.T) {
+	t.Run("one destination that answers nothing", func(t *testing.T) {
+		f := newFeeder(t, testConfig())
+		f.run(60, func(int64) {
+			f.service(dst1, 0x111, 10)
+			f.candidates(10)
+		})
+		// The flow is degraded from window 1. The first turn begins when
+		// that window is judged (window 7 is running then), its windows 8
+		// to 11 are judged ten windows later, and the second turn's
+		// windows end with window 21. The cool-down is 30 windows.
+		want := []string{"none/no_healthy_alternate after window 21", "none/no_healthy_alternate after window 51"}
+		if got := f.outcomes(); len(got) != 2 || got[0] != want[0] || got[1] != want[1] {
+			t.Errorf("advisories: %v; want %v", got, want)
+		}
+		if a := f.advs[0]; a.Evidence.MeasuredLabels != 4 || a.Evidence.DegradedLabels != 4 || a.Evidence.HealthyLabels != 0 {
+			t.Errorf("evidence of the first none: %+v; want the four candidates of the second turn, all degraded", a.Evidence)
+		}
+	})
+
+	// More destinations than the candidate rate pays for at once: the ones
+	// that wait for a turn get no "none" for lack of evidence in between.
+	t.Run("more destinations than turns at once", func(t *testing.T) {
+		cfg := testConfig()
+		cfg.MaxCandidatePaths = 8 // the candidates of two destinations
+		f := newFeeder(t, cfg)
+		const destinations = 5
+		f.run(120, func(int64) {
+			for d := 0; d < destinations; d++ {
+				dst := dst2
+				dst[13] = byte(d + 1)
+				f.service(dst, 0x111, 10)
+			}
+			f.candidates(10)
+		})
+		seen := map[string]bool{}
+		for i, a := range f.advs {
+			if a.Advice != AdviceNone || a.Reason != ReasonNoHealthyAlternate {
+				t.Errorf("advisory %d for %s: %s/%s after window %d, want none/%s", i, a.Destination.GID, a.Advice, a.Reason, f.at[i], ReasonNoHealthyAlternate)
+			}
+			seen[a.Destination.GID] = true
+		}
+		if len(seen) != destinations {
+			t.Errorf("%d of %d destinations got an advisory in 120 windows", len(seen), destinations)
+		}
+	})
+}
+
+// A label with the UDP source port of the flow is the flow's own path on a
+// fabric that hashes the 5-tuple. It is no alternate, however healthy its
+// probes look, and it does not count toward the least number of alternates.
+func TestAlternateNeverHasTheFlowsPort(t *testing.T) {
+	const flow = 0x111
+	twin := uint32(0)
+	for l := uint32(1); l <= flowLabelMask; l++ {
+		if l != flow && UDPSourcePort(l) == UDPSourcePort(flow) {
+			twin = l
+			break
+		}
+	}
+	if twin == 0 {
+		t.Fatal("no second label with the flow's UDP source port")
+	}
+	for _, tc := range []struct {
+		name   string
+		others []uint32 // healthy labels on other ports
+		advice string
+		reason string
+	}{
+		{"with two labels on other ports", []uint32{0x222, 0x333}, AdviceSteer, ReasonHealthyAlternates},
+		{"with one label on another port", []uint32{0x222}, AdviceNone, ReasonTooFewHealthyAlternates},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFeeder(t, noCandidates())
+			f.run(24, func(int64) {
+				f.service(dst1, flow, 10)
+				f.service(dst1, twin, 0)
+				for _, l := range tc.others {
+					f.service(dst1, l, 0)
+				}
+			})
+			if len(f.advs) == 0 {
+				t.Fatal("no advisory")
+			}
+			a := f.advs[0]
+			if a.Advice != tc.advice || a.Reason != tc.reason {
+				t.Fatalf("advisories: %v; want %s/%s", f.outcomes(), tc.advice, tc.reason)
+			}
+			for _, alt := range a.Alternates {
+				if alt.FlowLabel == twin || alt.UDPSport == a.Flow.UDPSport {
+					t.Errorf("alternate %+v has the flow's UDP source port", alt)
+				}
+			}
+			if _, err := EncodeAdvisory(a); err != nil {
+				t.Errorf("the advisory cannot be encoded: %v", err)
+			}
+		})
+	}
+}
+
+// The cause of an advisory says what degraded the flow in the evaluated
+// windows: loss, delay, or both.
+func TestAdvisoryCause(t *testing.T) {
+	const slow = 900 * time.Microsecond
+	for _, tc := range []struct {
+		name string
+		fill func(f *feeder)
+		want string
+	}{
+		{"loss", func(f *feeder) { f.service(dst1, 0x111, 10) }, CauseLoss},
+		{"delay", func(f *feeder) { f.probes(dst1, 0x111, kindService, 10, 0, slow) }, CauseRTT},
+		{"both in one window", func(f *feeder) { f.probes(dst1, 0x111, kindService, 10, 3, slow) }, CauseLossAndRTT},
+		{"loss in one window, delay in the others", func(f *feeder) {
+			if f.window == 2 {
+				f.service(dst1, 0x111, 10)
+			} else {
+				f.probes(dst1, 0x111, kindService, 10, 0, slow)
+			}
+		}, CauseLossAndRTT},
+	} {
+		f := newFeeder(t, noCandidates())
+		f.run(10, func(int64) {
+			tc.fill(f)
+			f.service(dst1, 0x222, 0)
+			f.service(dst1, 0x333, 0)
+		})
+		if len(f.advs) != 1 || f.advs[0].Advice != AdviceSteer || f.at[0] != 3 {
+			t.Fatalf("%s: advisories: %v; want one steer after window 3", tc.name, f.outcomes())
+		}
+		if got := f.advs[0].Flow.Cause; got != tc.want {
+			t.Errorf("%s: cause %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}
+
+// A label that was degraded is not offered as an alternate within the
+// cool-down, also when it was not probed for a while in between: its path,
+// and with it the memory of the degraded windows, is kept that long.
+func TestDegradedLabelIsRememberedThroughTheCooldown(t *testing.T) {
+	f := newFeeder(t, noCandidates())
+	// 37 windows: the last one that is judged is window 32, the last of the
+	// label's cool-down.
+	f.run(37, func(w int64) {
+		// Label 0x999 is degraded in two windows, too few for an advisory
+		// of its own, then silent for longer than the rings hold, then
+		// back and healthy.
+		switch {
+		case w == 1 || w == 2:
+			f.service(dst1, 0x999, 10)
+		case w >= 17:
+			f.service(dst1, 0x999, 0)
+		}
+		// The flow fails when the label is back.
+		lost := 0
+		if w >= 17 {
+			lost = 10
+		}
+		f.service(dst1, 0x111, lost)
+		f.service(dst1, 0x222, 0)
+	})
+	// Two labels are healthy over the flow's degraded windows, but one of
+	// them was degraded in window 2, within the cool-down of 30 windows.
+	if len(f.advs) != 1 || f.advs[0].Advice != AdviceNone || f.advs[0].Reason != ReasonTooFewHealthyAlternates {
+		t.Fatalf("advisories: %v; want one none/%s", f.outcomes(), ReasonTooFewHealthyAlternates)
+	}
+	if ev := f.advs[0].Evidence; ev.HealthyLabels != 2 {
+		t.Errorf("evidence %+v: want both labels counted as healthy, and the one that was degraded not offered", ev)
+	}
+}
+
+// The candidate labels of a destination are chosen anew for every episode,
+// so a set that fell on bad paths once is not the first choice again.
+func TestCandidatesDifferBetweenEpisodes(t *testing.T) {
+	f := newFeeder(t, testConfig())
+	f.run(120, func(w int64) {
+		lost := 0
+		if w < 12 || (w >= 70 && w < 82) { // two episodes, far apart
+			lost = 10
+		}
+		f.service(dst1, 0x111, lost)
+		f.candidates(0)
+	})
+	if len(f.candHistory) != 2 {
+		t.Fatalf("the engine asked for %d candidate sets (%v), want one per episode", len(f.candHistory), f.candHistory)
+	}
+	first := map[uint32]bool{}
+	for _, l := range f.candHistory[0] {
+		first[l] = true
+	}
+	same := 0
+	for _, l := range f.candHistory[1] {
+		if first[l] {
+			same++
+		}
+	}
+	if same == len(f.candHistory[1]) {
+		t.Errorf("both episodes got the candidates %v", f.candHistory[0])
 	}
 }

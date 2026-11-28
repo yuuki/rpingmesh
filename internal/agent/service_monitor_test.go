@@ -675,13 +675,29 @@ func TestServiceMonitor_RequestResolve(t *testing.T) {
 		t.Fatalf("a rebuild without a request asked the controller (%d calls) or changed the target (QPN %d)", resolver.callCount(), qpn())
 	}
 
-	// Requests the monitor has no target for: another device, another remote.
+	// Requests the monitor has no target for: another device, another
+	// remote, and a remote the controller did not know. The last one has a
+	// cache entry without a target, which is asked for again at its own
+	// pace (serviceUnresolvedRetry), not at every request.
 	other, _ := probe.ParseGID("0000:0000:0000:0000:0000:ffff:0a00:0077")
+	unknown, _ := probe.ParseGID("0000:0000:0000:0000:0000:ffff:0a00:0088")
+	m.handleEvent(createRC(0x1000, testUverbsDev, 2, 0x101))
+	m.handleEvent(connectTo(0x1000, 2, 0x201, 0x54321, unknown, 3))
+	m.rebuild(ctx, false)
+	callsBefore := resolver.callCount()
 	m.RequestResolve("mlx5_7", remoteGID)
 	m.RequestResolve("mlx5_0", other)
+	m.RequestResolve("mlx5_0", unknown)
 	if m.markRequestedResolves() {
-		t.Error("requests for an unknown device and an unknown remote marked a target")
+		t.Error("requests for an unknown device, an unknown remote and an unresolved remote marked a target")
 	}
+	m.rebuild(ctx, false)
+	if got := resolver.callCount(); got != callsBefore {
+		t.Errorf("a request for a remote without a target cost %d controller calls", got-callsBefore)
+	}
+	m.handleEvent(servicetrace.Event{Kind: servicetrace.KindQPDestroy, Context: 0x1000, QPHandle: 2})
+	m.rebuild(ctx, false)
+	baseline := resolver.callCount()
 
 	// The controller cannot be reached: the old target stays, and the
 	// request stays open.
@@ -694,8 +710,8 @@ func TestServiceMonitor_RequestResolve(t *testing.T) {
 		t.Fatal("the request marked no target")
 	}
 	m.rebuild(ctx, false)
-	if resolver.callCount() != 2 || qpn() != 5 {
-		t.Fatalf("after a failed resolution: %d calls, QPN %d; want 2 calls and the old QPN 5", resolver.callCount(), qpn())
+	if resolver.callCount() != baseline+1 || qpn() != 5 {
+		t.Fatalf("after a failed resolution: %d calls more, QPN %d; want 1 call and the old QPN 5", resolver.callCount()-baseline, qpn())
 	}
 
 	// The next rebuild of any kind asks again and gets the new number.
@@ -703,8 +719,8 @@ func TestServiceMonitor_RequestResolve(t *testing.T) {
 	resolver.err = nil
 	resolver.mu.Unlock()
 	m.rebuild(ctx, false)
-	if resolver.callCount() != 3 || qpn() != 9 {
-		t.Fatalf("after the resolution: %d calls, QPN %d; want 3 calls and the new QPN 9", resolver.callCount(), qpn())
+	if resolver.callCount() != baseline+2 || qpn() != 9 {
+		t.Fatalf("after the resolution: %d calls more, QPN %d; want 2 calls and the new QPN 9", resolver.callCount()-baseline, qpn())
 	}
 	resolver.mu.Lock()
 	last := resolver.calls[len(resolver.calls)-1]
@@ -715,8 +731,8 @@ func TestServiceMonitor_RequestResolve(t *testing.T) {
 
 	// The answer closed the request.
 	m.rebuild(ctx, false)
-	if resolver.callCount() != 3 {
-		t.Errorf("a rebuild after the answer asked the controller again (%d calls)", resolver.callCount())
+	if resolver.callCount() != baseline+2 {
+		t.Errorf("a rebuild after the answer asked the controller again (%d calls more)", resolver.callCount()-baseline)
 	}
 }
 
@@ -730,7 +746,7 @@ func TestServiceMonitor_RequestResolveLoop(t *testing.T) {
 	source := &fakeEventSource{}
 	prober := &fakeServiceProber{}
 	m := newTestServiceMonitor(t, resolver, source, prober)
-	m.resolveDelay = 50 * time.Millisecond
+	m.resolveDelay = 300 * time.Millisecond
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -749,13 +765,21 @@ func TestServiceMonitor_RequestResolveLoop(t *testing.T) {
 	resolver.mu.Lock()
 	resolver.targets[remoteGIDStr] = &controller_agent.PingTarget{TargetGid: remoteGIDStr, TargetQpn: 9}
 	resolver.mu.Unlock()
+	asked := time.Now()
 	for i := 0; i < 5; i++ {
 		m.RequestResolve("mlx5_0", remoteGID)
+		time.Sleep(10 * time.Millisecond)
 	}
 
-	deadline := time.Now().Add(3 * time.Second)
+	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
 		if targets, _ := prober.last(); len(targets) == 1 && targets[0].GetTargetQpn() == 9 {
+			// The requests are collected for the delay, so that several of
+			// them cost one controller call and the calls stay apart.
+			if waited := time.Since(asked); waited < m.resolveDelay*8/10 {
+				t.Errorf("the request was served after %v, want the delay of %v first", waited, m.resolveDelay)
+			}
+			time.Sleep(2 * m.resolveDelay)
 			if got := resolver.callCount(); got != calls+1 {
 				t.Errorf("five requests cost %d controller calls, want 1", got-calls)
 			}

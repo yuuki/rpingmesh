@@ -41,10 +41,7 @@ func simSchedule(t *testing.T, p *Prober, dur time.Duration, before func(now tim
 			now = now.Add(wait)
 			continue
 		}
-		target := pass.targets[pass.next]
-		pass.next++
-		p.reserveSend(pass.ptype, now)
-		pass.spaceOut(now)
+		target := p.takeTarget(pass, now)
 		sends[target.GetTargetGid()] = append(sends[target.GetTargetGid()], now)
 		now = now.Add(simSendCost)
 	}

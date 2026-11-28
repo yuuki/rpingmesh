@@ -294,13 +294,18 @@ type pairState struct {
 	// comparable). resolveAt is the window after which the engine last
 	// asked for the destination to be resolved again and resolveGap the
 	// number of windows it waits before it asks once more (0: it has no
-	// request open).
+	// request open). deadSince is the first window of the current run of
+	// windows in which probes along traced flows timed out and none was
+	// answered (-1 outside such a run), and lastLoss the newest window with
+	// such a timeout (see resolveDue).
 	resp       []respWindow
 	acked      bool
 	ackQPN     uint32
 	ackAt      time.Time
 	resolveAt  int64
 	resolveGap int64
+	deadSince  int64
+	lastLoss   int64
 	// suspect is set while a flow of the pair awaits a decision. Only then
 	// does a cluster-monitoring probe toward the destination start a path;
 	// lastSuspect is the newest evaluated window in which it was set (-1
@@ -555,7 +560,7 @@ func (e *Engine) Observe(r *probe.ProbeResult) {
 func (e *Engine) newPair(rn *rnicState, dst [16]byte) *pairState {
 	pair := &pairState{
 		dst: dst, paths: make(map[uint32]*pathState), resp: make([]respWindow, e.ringLen),
-		admittedAt: -1, lastTurnAt: -1, lastSuspect: -1, resolveAt: -1,
+		admittedAt: -1, lastTurnAt: -1, lastSuspect: -1, resolveAt: -1, deadSince: -1,
 	}
 	for i := range pair.resp {
 		pair.resp[i].idx = -1
@@ -765,27 +770,55 @@ func (e *Engine) evaluate(idx int64, now time.Time, out *Output) {
 
 // resolveDue reports whether the destination's responder should be resolved
 // again after window idx: a probe along a traced flow timed out in the
-// window, and the queue pair those probes are sent to has answered no probe
-// that was sent in the window or later. A responder that answers any label
-// in the window is alive, and the timeouts are the network's.
+// window, and nothing shows that the queue pair those probes are sent to is
+// alive. Two things show that it is:
 //
-// The first request goes out with the first such window. While the
-// responder stays silent the request is repeated after DegradedWindows+1
+//   - It answered a probe that was sent in the window or later, on any
+//     label.
+//   - It answered a probe after the flows' probes stopped being answered,
+//     and no other label was probed in the window. The timeouts are then
+//     the path's as far as anyone can tell. A flow that stays on a failed
+//     ECMP member loses every probe for as long as it stays, and nothing
+//     else is probed between two turns of candidate labels or in the
+//     cool-down of a steer. If the responder is replaced in that time, the
+//     next probes on other labels show it.
+//
+// The first request goes out with the first window that qualifies. While
+// the responder stays silent the request is repeated after DegradedWindows+1
 // windows, then after twice as many, up to the cool-down, so a destination
-// that is down costs the controller little.
+// that is down costs the controller little. The interval starts anew when a
+// probe along a traced flow is answered again, or when the timeouts ended as
+// many windows ago as the rings hold. It does not start anew because another
+// label was answered: a fault of one ECMP member costs one request, however
+// long the flow stays on the failed member.
 func (e *Engine) resolveDue(pair *pairState, idx int64) bool {
-	silent := false
-	if !pair.acked || pair.ackQPN != pair.qpn || e.windowOf(pair.ackAt) < idx {
-		for _, p := range pair.paths {
-			if w := p.slot(idx); w != nil && w.service && w.lost > 0 {
-				silent = true
-				break
-			}
+	lost, answered, others := false, false, false
+	for _, p := range pair.paths {
+		w := p.slot(idx)
+		switch {
+		case w == nil:
+		case w.service:
+			lost = lost || w.lost > 0
+			answered = answered || w.sent > w.lost
+		case w.sent > 0:
+			others = true
 		}
 	}
-	if !silent {
-		pair.resolveGap = 0
+	if answered || (!lost && pair.deadSince >= 0 && idx-pair.lastLoss >= e.ringLen) {
+		pair.deadSince, pair.resolveGap = -1, 0
+	}
+	if !lost {
 		return false
+	}
+	pair.lastLoss = idx
+	if !answered && pair.deadSince < 0 {
+		pair.deadSince = idx
+	}
+	if pair.acked && pair.ackQPN == pair.qpn {
+		at := e.windowOf(pair.ackAt)
+		if at >= idx || (pair.deadSince >= 0 && at > pair.deadSince && !others) {
+			return false
+		}
 	}
 	if pair.resolveGap > 0 && idx < pair.resolveAt+pair.resolveGap {
 		return false

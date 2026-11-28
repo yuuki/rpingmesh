@@ -371,14 +371,49 @@ pinglist labels, or said `none` for every flow of the restarted peer.
   in it. A window is judged `Settle` after it ended, so the windows
   shortly before the first answer of a new responder are unknown as well.
 - **The destination is resolved again when its responder is silent.** When
-  probes along a traced flow time out and the queue pair they are sent to
-  answers no probe on any label, the engine asks the service monitor to
-  resolve the destination now: with the first such window, then after
-  N + 1 windows, then after twice as many, up to the cool-down. The
-  monitor collects requests for two seconds, asks the controller for those
-  remotes only, and keeps the old target until it has an answer. A fault of
-  one ECMP member costs one such request per destination: until the
-  candidates answer, nothing tells it from a silent responder.
+  probes along a traced flow time out and nothing shows that the queue pair
+  they are sent to is alive, the engine asks the service monitor to resolve
+  the destination now: with the first such window, then after N + 1
+  windows, then after twice as many, up to the cool-down. The monitor
+  collects requests for two seconds, asks the controller for those remotes
+  only, and keeps the old target until it has an answer.
+
+  Two things show that the queue pair is alive. It answered a probe that
+  was sent in the window or later, on any label. Or it answered a probe
+  after the flows' probes stopped being answered, and no other label was
+  probed in the window: the timeouts are then the path's as far as anyone
+  can tell. The second rule is for a flow that stays on a failed ECMP
+  member. Its probes time out for as long as it stays, and between two
+  turns of candidate labels, and in the cool-down of a steer, nothing else
+  is probed toward the destination. The interval between two requests
+  starts anew when a probe of a flow is answered again (or the timeouts
+  ended ten windows ago), not when another label is answered.
+
+  A fault of one ECMP member therefore costs one request per destination:
+  until a candidate answers, nothing tells it from a silent responder.
+  Measured with flows that nobody moves for two hours
+  (`TestMemberFailureCostsOneRequestToResolve`):
+
+  | Destinations behind the failed member | Requests in 2 h | Controller calls in 2 h |
+  |---------------------------------------|-----------------|-------------------------|
+  | 1 | 1 | 1 |
+  | 10 | 10 | 1 |
+  | 50 | 76 | 3 |
+  | 150 | 352 | 5 |
+
+  Beyond 25 destinations the candidate rate does not pay for all of them at
+  once, and a destination that waits longer than N + 1 windows for its turn
+  is asked for again. One more request follows when all four candidates of
+  a turn fall on the failed member (one turn in 4096 with eight members;
+  it happened once in the row for 50). The
+  version before this rule started the interval anew whenever a candidate
+  answered, and took every silence between two turns for a silent
+  responder: 29 requests per destination and hour, 57 to 561 controller
+  calls in two hours for the four rows. What the rule gives up: when the
+  responder is replaced while a flow stays on a failed member, the engine
+  asks with the next candidate turn or cluster-monitoring probe that goes
+  unanswered, not at once; the refresh every
+  `pinglist_update_interval_sec` resolves the destination in any case.
 - **The destination's identity follows the probe that was sent last**, not
   the result that arrived last. The timeout of a probe to the old responder
   arrives half a minute after the answers of the new one and would bring
@@ -610,8 +645,10 @@ as its socket does.
 - **Local RNIC state**: one per RNIC of the host.
 - **Candidate labels**: bounded per RNIC by the rate (see above).
 - **Requests to resolve a destination**: the engine asks per destination at
-  growing intervals; the service monitor holds at most 4096 open requests
-  and serves them in one controller call per two seconds.
+  growing intervals, at most once per cool-down for a destination that
+  stays silent (12 per hour at the defaults); the service monitor holds at
+  most 4096 open requests and serves them in one controller call per two
+  seconds (`TestServiceMonitor_RequestResolveCollectsForTwoSeconds`).
 - **Metrics**: nine `rpingmesh.agent.path_healing_*` instruments with the
   attributes `source_rdma_device`, `source_tor`, `target_tor` and fixed
   enumerations. No GID, flow label or destination RNIC is an attribute.

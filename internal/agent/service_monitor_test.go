@@ -790,6 +790,65 @@ func TestServiceMonitor_RequestResolveLoop(t *testing.T) {
 	t.Fatalf("the request was not served; resolver calls: %v", resolver.calls)
 }
 
+// TestServiceMonitor_RequestResolveCollectsForTwoSeconds pins the time the
+// monitor collects requests before it asks the controller. The documents
+// promise at most one controller call per two seconds for any number of
+// requests, and path healing sends one request per destination when a
+// fabric fault hits many destinations in the same window.
+func TestServiceMonitor_RequestResolveCollectsForTwoSeconds(t *testing.T) {
+	m := newTestServiceMonitor(t, &fakeResolver{}, &fakeEventSource{}, &fakeServiceProber{})
+	if m.resolveDelay != 2*time.Second {
+		t.Errorf("a new monitor collects requests for %v, want 2s", m.resolveDelay)
+	}
+}
+
+// TestServiceMonitor_RequestResolveWithoutTargetIsFree verifies that the
+// running monitor does nothing for a request it has no target for: no
+// controller call and no update of the prober's targets.
+func TestServiceMonitor_RequestResolveWithoutTargetIsFree(t *testing.T) {
+	resolver := &fakeResolver{targets: map[string]*controller_agent.PingTarget{
+		remoteGIDStr: {TargetGid: remoteGIDStr, TargetQpn: 5},
+	}}
+	source := &fakeEventSource{}
+	prober := &fakeServiceProber{}
+	m := newTestServiceMonitor(t, resolver, source, prober)
+	m.resolveDelay = 50 * time.Millisecond
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := m.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer m.Stop()
+
+	source.Emit(createRC(0x1000, testUverbsDev, 1, 0x100))
+	source.Emit(connectTo(0x1000, 1, 0x200, 0x12345, remoteGID, 3))
+	waitForUpdate(t, prober, 0)
+	time.Sleep(10 * m.debounce) // let the rebuilds of the two events finish
+	_, updates := prober.last()
+	calls := resolver.callCount()
+
+	other, _ := probe.ParseGID("0000:0000:0000:0000:0000:ffff:0a00:0077")
+	m.RequestResolve("mlx5_0", other)     // a remote without a flow
+	m.RequestResolve("mlx5_7", remoteGID) // a device the monitor does not have
+	time.Sleep(6 * m.resolveDelay)
+	if _, n := prober.last(); n != updates {
+		t.Errorf("requests without a target updated the prober's targets %d times", n-updates)
+	}
+	if got := resolver.callCount(); got != calls {
+		t.Errorf("requests without a target cost %d controller calls", got-calls)
+	}
+
+	// The loop still serves a request that has a target.
+	resolver.mu.Lock()
+	resolver.targets[remoteGIDStr] = &controller_agent.PingTarget{TargetGid: remoteGIDStr, TargetQpn: 9}
+	resolver.mu.Unlock()
+	m.RequestResolve("mlx5_0", remoteGID)
+	if targets := waitForUpdate(t, prober, updates); len(targets) != 1 || targets[0].GetTargetQpn() != 9 {
+		t.Errorf("targets after a request with a target: %v, want the new QPN 9", targets)
+	}
+}
+
 // TestServiceMonitor_RequestResolveIsBounded verifies that the remotes that
 // wait for a requested resolution are bounded.
 func TestServiceMonitor_RequestResolveIsBounded(t *testing.T) {

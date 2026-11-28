@@ -492,6 +492,83 @@ func TestPeerAgentThatStaysDown(t *testing.T) {
 	t.Logf("first advisory %v after the agent stopped; resolve requests at %v", s.advisoryAt[0]-3*time.Minute, asked)
 }
 
+// A fault of one ECMP member costs one request to resolve per destination,
+// also when nobody moves the flows. The flows then lose every probe for
+// hours, their steer is repeated after every cool-down, and between the
+// turns of candidate labels nothing else is probed toward the destination.
+// The engine once took each of those silences for a silent responder: 29
+// requests per destination and hour, which the service monitor turned into
+// 28 to 280 controller calls per hour for 1 to 150 destinations.
+//
+// Until a candidate label answers, nothing tells the fault from a silent
+// responder. So a destination that waits for its turn at candidate probing
+// longer than N + 1 windows is asked for a second time (the candidate rate
+// pays for 25 destinations at once), and so is a destination whose four
+// candidates of a turn all fall on the failed member (one turn in 4096
+// with eight members).
+func TestMemberFailureCostsOneRequestToResolve(t *testing.T) {
+	t.Parallel() // simulated time only
+	const m, bad = 8, 3
+	const faultAt = 3 * time.Minute
+	hours := 2
+	if brief() {
+		hours = 1
+	}
+	for _, nDst := range []int{1, 10, 50, 150} {
+		s := newSim(6, defaultEngineConfig())
+		for d := 0; d < nDst; d++ {
+			g := gid(20)
+			g[13], g[14] = 7, byte(d)
+			s.flows = append(s.flows, &simFlow{dst: g, label: labelOnMember(m, bad, d)})
+		}
+		s.fabric = func(p simProbe) simFate {
+			if p.at >= faultAt && member(p.label, m) == bad {
+				return simFate{lost: true}
+			}
+			return simFate{rttNs: 20_000}
+		}
+		requests := map[[16]byte]int{}
+		// The service monitor serves the requests of two seconds with one
+		// controller call.
+		calls := map[time.Duration]bool{}
+		total, late := 0, 0
+		s.onResolve = func(r pathheal.ResolveRequest, at time.Duration) {
+			requests[r.TargetGID]++
+			calls[at/(2*time.Second)] = true
+			total++
+			if at > faultAt+10*time.Minute {
+				late++
+			}
+		}
+		s.run(faultAt + time.Duration(hours)*time.Hour)
+		steers := 0
+		for _, a := range s.advisories {
+			if a.Advice == pathheal.AdviceSteer {
+				steers++
+			}
+		}
+		t.Logf("%d destinations behind a failed member for %d h, flows not moved: %d steers; %d requests to resolve (%d of them later than 10 min after the fault) in %d controller calls",
+			nDst, hours, steers, total, late, len(calls))
+		if steers < nDst*hours*8 {
+			t.Errorf("%d destinations: %d steers in %d h, want one per flow and cool-down", nDst, steers, hours)
+		}
+		if len(requests) != nDst {
+			t.Errorf("%d destinations: requests for %d of them, want one for each", nDst, len(requests))
+		}
+		// Up to 25 destinations get their candidates at once.
+		if nDst <= 25 && total != nDst {
+			t.Errorf("%d destinations: %d requests, want one for each", nDst, total)
+		}
+		// Beyond that some wait for N + 1 windows or more. The requests
+		// stay a few per destination, in a few controller calls, and they
+		// end when the candidates have answered: the old rule sent 29 per
+		// destination and hour for as long as the flows stayed.
+		if total > 3*nDst || len(calls) > 10 || late > 1+nDst/25 {
+			t.Errorf("%d destinations: %d requests (%d later than 10 min after the fault) in %d controller calls", nDst, total, late, len(calls))
+		}
+	}
+}
+
 // sharedLossRuns overrides the number of one-hour runs per loss pattern of
 // TestLossSharedByAllPathsGivesNoSteer, for a measurement with more
 // flow-hours than the test's own:

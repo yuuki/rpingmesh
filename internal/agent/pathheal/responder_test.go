@@ -59,20 +59,53 @@ func TestComparable(t *testing.T) {
 }
 
 // The engine asks for a destination to be resolved again when probes along
-// a traced flow time out and their responder answers nothing. It repeats
-// the request while the responder stays silent, less and less often.
+// a traced flow time out and nothing shows that their responder is alive.
+// It repeats the request while the responder stays silent, less and less
+// often.
+//
+// The test feeds the engine as the agent does: a window is evaluated when
+// the answers of the five windows after it are known as well (Settle), and
+// its own timeouts.
 func TestResolveDue(t *testing.T) {
 	cfg := testConfig()
 	start := time.Unix(1_700_000_000, 0)
 	src, dst := gid(1, 1), gid(2, 1)
-	const label = 0x12345
+	const label, other = 0x12345, 0x777
+	const lag = 5
 	first := int64(cfg.DegradedWindows) + 1
+	cooldown := int64(cfg.Cooldown / cfg.Window)
 
 	type window struct {
 		lost, acked bool // of the flow's probes
 		sendError   bool // a probe of the flow failed before it left the host
-		otherAcked  bool // another label answered on the same queue pair
+		otherAcked  bool // another label was probed and answered by the same queue pair
+		otherLost   bool // another label was probed and not answered
 		want        bool
+	}
+	// lostFor returns n windows in which the flow loses its probes; the
+	// request is due in the windows named, counted from 1.
+	lostFor := func(n int, due ...int) []window {
+		out := make([]window, n)
+		for i := range out {
+			out[i].lost = true
+		}
+		for _, d := range due {
+			out[d-1].want = true
+		}
+		return out
+	}
+	with := func(windows []window, change func(w *window)) []window {
+		for i := range windows {
+			change(&windows[i])
+		}
+		return windows
+	}
+	join := func(parts ...[]window) []window {
+		var out []window
+		for _, p := range parts {
+			out = append(out, p...)
+		}
+		return out
 	}
 	run := func(t *testing.T, windows []window) {
 		t.Helper()
@@ -81,56 +114,62 @@ func TestResolveDue(t *testing.T) {
 			t.Fatal(err)
 		}
 		var seq uint64
-		send := func(idx int64, l uint32, service, ok bool) {
+		send := func(idx int64, l uint32, service bool, reason probe.FailureReason) {
 			seq++
 			r := &probe.ProbeResult{
 				SequenceNum: seq, SourceGID: src, TargetGID: dst, TargetQPN: 100, FlowLabel: l,
 				SourceRdmaDevice: "mlx5_0", SentAt: start.Add(time.Duration(idx)*cfg.Window + time.Second),
-				PinglistType: probe.PinglistTorMesh, Success: ok,
-			}
-			if service {
-				r.PinglistType = probe.PinglistServiceTracing
-			}
-			if !ok {
-				r.FailureReason = probe.FailureTimeout
+				PinglistType: probe.PinglistServiceTracing, Success: reason == "", FailureReason: reason,
+				HealingCandidate: !service,
 			}
 			e.Observe(r)
 		}
-		// Window 0 only creates the path: its statistics start with window 1.
-		send(0, label, true, true)
+		// Window 0 only creates the paths: their statistics start with
+		// window 1. The other label is a candidate label.
+		send(0, label, true, "")
+		pair := e.rnics[src].pairs[dst]
+		e.newPath(pair, other, 0)
+		answers := func(idx int64) {
+			if w := windows[idx-1]; w.acked {
+				send(idx, label, true, "")
+			}
+			if w := windows[idx-1]; w.otherAcked {
+				send(idx, other, false, "")
+			}
+		}
+		fed := int64(0)
 		for i, w := range windows {
 			idx := int64(i + 1)
-			if w.lost {
-				send(idx, label, true, false)
+			for fed < idx+lag && fed < int64(len(windows)) {
+				fed++
+				answers(fed)
 			}
-			if w.acked {
-				send(idx, label, true, true)
+			if w.lost {
+				send(idx, label, true, probe.FailureTimeout)
 			}
 			if w.sendError {
-				seq++
-				e.Observe(&probe.ProbeResult{
-					SequenceNum: seq, SourceGID: src, TargetGID: dst, TargetQPN: 100, FlowLabel: label,
-					SourceRdmaDevice: "mlx5_0", SentAt: start.Add(time.Duration(idx)*cfg.Window + time.Second),
-					PinglistType: probe.PinglistServiceTracing, FailureReason: probe.FailureSendError,
-				})
+				send(idx, label, true, probe.FailureSendError)
 			}
-			if w.otherAcked {
-				send(idx, 0x777, false, true)
+			if w.otherLost {
+				send(idx, other, false, probe.FailureTimeout)
 			}
-			pair := e.rnics[src].pairs[dst]
 			if got := e.resolveDue(pair, idx); got != w.want {
 				t.Errorf("window %d: resolveDue = %v, want %v", idx, got, w.want)
 			}
 		}
 	}
 
-	t.Run("silent responder: at once, then with growing gaps", func(t *testing.T) {
-		var windows []window
-		due := map[int64]bool{1: true, 1 + first: true, 1 + 3*first: true, 1 + 7*first: true}
-		for idx := int64(1); idx <= 1+7*first; idx++ {
-			windows = append(windows, window{lost: true, want: due[idx]})
+	// At once, after N + 1 windows, after twice as many, and so on, but not
+	// less often than once per cool-down.
+	t.Run("silent responder: at once, then with growing gaps up to the cool-down", func(t *testing.T) {
+		due := []int{1}
+		for gap := first; due[len(due)-1] < 120; gap = min(2*gap, cooldown) {
+			due = append(due, due[len(due)-1]+int(gap))
 		}
-		run(t, windows)
+		if want := []int{1, 5, 13, 29, 59, 89, 119, 149}; len(due) != len(want) || due[4] != want[4] || due[7] != want[7] {
+			t.Fatalf("the test expects requests in windows %v, want %v", due, want)
+		}
+		run(t, lostFor(140, due[:len(due)-1]...))
 	})
 	t.Run("no timeout, no request", func(t *testing.T) {
 		run(t, []window{{acked: true}, {}, {acked: true}})
@@ -139,16 +178,64 @@ func TestResolveDue(t *testing.T) {
 	t.Run("send errors only, no request", func(t *testing.T) {
 		run(t, []window{{sendError: true}, {sendError: true}, {sendError: true}})
 	})
+	// Only the probes along traced flows ask the question: a candidate
+	// label that answers nothing is a path, and the engine judges it.
+	t.Run("another label loses its probes, no request", func(t *testing.T) {
+		run(t, []window{{acked: true, otherLost: true}, {otherLost: true}, {otherLost: true}, {otherLost: true}})
+	})
 	t.Run("the flow's own probes are answered in part", func(t *testing.T) {
 		run(t, []window{{lost: true, acked: true}, {lost: true, acked: true}})
 	})
 	t.Run("another label is answered by the same queue pair", func(t *testing.T) {
 		run(t, []window{{lost: true, otherAcked: true}, {lost: true, otherAcked: true}})
 	})
-	t.Run("an answer ends the episode", func(t *testing.T) {
-		run(t, []window{
-			{lost: true, want: true}, {lost: true}, {acked: true},
-			{lost: true, want: true}, // a new episode asks at once
-		})
+	// The answer must be newer than the first window in which the flow
+	// got none: within that window, the answer may have come before the
+	// responder went away.
+	t.Run("an answer of another label in the first window without an answer of the flow", func(t *testing.T) {
+		run(t, join([]window{{lost: true, otherAcked: true}}, lostFor(6, 1, 5)))
+	})
+	// The answer in window 20 is known when the windows from 15 on are
+	// evaluated. After it the interval starts anew: the request for the
+	// timeouts from window 21 on is not held back until window 29, and the
+	// one after it follows N + 1 windows later.
+	t.Run("an answer of the flow ends the episode", func(t *testing.T) {
+		run(t, join(lostFor(19, 1, 5, 13), []window{{acked: true}}, lostFor(7, 1, 5)))
+	})
+	// A flow on a failed ECMP member that nobody moves. Its probes time
+	// out for as long as it stays; the candidate labels answer in their
+	// turns, from window 7 on (the first turn begins when window 1 is
+	// evaluated). One request: before the first candidate answered,
+	// nothing told the fault from a silent responder.
+	failedMember := func() []window {
+		candidates := func(w *window) { w.otherAcked = true }
+		return join(lostFor(6, 1), with(lostFor(5), candidates), lostFor(30), with(lostFor(5), candidates), lostFor(15))
+	}
+	t.Run("a flow that stays on a failed member costs one request", func(t *testing.T) {
+		run(t, failedMember())
+	})
+	// The same, and then the responder is replaced: the next candidate
+	// labels are not answered either. That asks again, at once, and then
+	// with the gaps that follow the first one.
+	t.Run("a responder that is replaced during the fault is asked for", func(t *testing.T) {
+		silent := func(w *window) { w.otherLost = true }
+		run(t, join(failedMember(), with(lostFor(10, 1, 9), silent)))
+	})
+	// A flow with a probe in every second window. A window without a probe
+	// of the flow does not start the interval anew.
+	t.Run("a flow that is probed in every second window", func(t *testing.T) {
+		windows := lostFor(31, 1, 5, 13, 29)
+		for i := 1; i < len(windows); i += 2 {
+			windows[i] = window{}
+		}
+		run(t, windows)
+	})
+	// Timeouts that ended without an answer (the flow is gone) are a
+	// closed episode once the rings have turned over: 10 windows.
+	t.Run("timeouts that ended 9 windows ago are the same episode", func(t *testing.T) {
+		run(t, join(lostFor(13, 1, 5, 13), make([]window, 9), lostFor(3)))
+	})
+	t.Run("timeouts that ended 10 windows ago are a closed episode", func(t *testing.T) {
+		run(t, join(lostFor(13, 1, 5, 13), make([]window, 10), lostFor(3, 1)))
 	})
 }

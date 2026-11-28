@@ -981,8 +981,8 @@ programs` at startup and keeps probing without service tracing.
 Path healing (`path_healing_enabled: true`) serves its advisories on a Unix
 socket under `/run/rpingmesh`, which the hardened unit cannot create. The
 drop-in `packaging/systemd/rpingmesh-agent.service.d/40-path-healing.conf`
-adds that directory (`RuntimeDirectory=rpingmesh`, mode 0750) and needs no
-capability. It is shipped as an example like the others. Without it the
+adds that directory (`RuntimeDirectory=rpingmesh`, mode 0750, kept across
+restarts) and needs no capability. It is shipped as an example like the others. Without it the
 agent logs `Path healing is enabled but could not start` and keeps probing.
 See [`docs/path-healing.md`](docs/path-healing.md#access) for who can then
 read the socket.

@@ -286,8 +286,8 @@ most 8192 bytes each per consumer; accepts are spaced 10 ms apart.
   not touched.
 - Default mode `0660`. Under the hardened unit the socket lives in
   `/run/rpingmesh`, created by the example drop-in `40-path-healing.conf`
-  (`RuntimeDirectory=`, mode 0750), so root and the group `rpingmesh` can
-  connect.
+  (`RuntimeDirectory=`, mode 0750, `RuntimeDirectoryPreserve=yes`), so root
+  and the group `rpingmesh` can connect.
 - What a reader learns: the remote RNICs this host's applications talk to
   (GID, address, host name, ToR), their flow labels and the configured
   service names. No PID, cgroup or queue pair number is in an event.

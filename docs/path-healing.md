@@ -344,7 +344,13 @@ the configured service names. Grant access accordingly.
   ```
 
 - For a consumer in a container, bind-mount the directory, not the socket
-  file: the agent creates a new socket file at every start.
+  file: the agent creates a new socket file at every start. The directory
+  must stay the same directory across restarts of the agent. The example
+  drop-in keeps it (`RuntimeDirectoryPreserve=yes`); with `RuntimeDirectory=`
+  alone systemd removes it at every stop and makes a new one, and the
+  container keeps the removed one. A directory from `tmpfiles.d`, as above,
+  stays as well. Start the container when the directory exists: after the
+  first start of the agent, or after `systemd-tmpfiles --create`.
 - The agent refuses a directory that its owner's group or others can write,
   or that belongs to another user than the agent's or root. It checks every
   directory above it in the same way, up to `/`, on the path as configured

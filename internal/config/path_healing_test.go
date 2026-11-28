@@ -222,3 +222,79 @@ func TestPathHealing_ConstantsMatchEngine(t *testing.T) {
 			MaxPathHealingMinHealthyAlternates, pathheal.MaxAlternates)
 	}
 }
+
+// TestPathHealing_EveryKeyIsLoaded sets every path healing key to a value
+// that is not its default, in a file, in the environment and on the command
+// line, and checks that each one arrives: a key that is not read back would
+// leave the agent on its default without any sign.
+func TestPathHealing_EveryKeyIsLoaded(t *testing.T) {
+	// Key, value as written, and the field as loaded.
+	keys := []struct {
+		key, value string
+		got        func(*AgentConfig) any
+		want       any
+	}{
+		{"path_healing_enabled", "true", func(c *AgentConfig) any { return c.PathHealingEnabled }, true},
+		{"path_healing_socket_path", "/run/rpingmesh-events/advice.sock", func(c *AgentConfig) any { return c.PathHealingSocketPath }, "/run/rpingmesh-events/advice.sock"},
+		{"path_healing_socket_mode", "\"0640\"", func(c *AgentConfig) any { return c.PathHealingSocketMode }, "0640"},
+		{"path_healing_window_sec", "20", func(c *AgentConfig) any { return c.PathHealingWindowSec }, uint32(20)},
+		{"path_healing_degraded_windows", "4", func(c *AgentConfig) any { return c.PathHealingDegradedWindows }, 4},
+		{"path_healing_min_probes_per_window", "8", func(c *AgentConfig) any { return c.PathHealingMinProbesPerWindow }, 8},
+		{"path_healing_loss_ratio_threshold", "0.25", func(c *AgentConfig) any { return c.PathHealingLossRatioThreshold }, 0.25},
+		{"path_healing_degraded_rtt_ns", "900000", func(c *AgentConfig) any { return c.PathHealingDegradedRTTNs }, uint64(900_000)},
+		{"path_healing_healthy_rtt_ns", "300000", func(c *AgentConfig) any { return c.PathHealingHealthyRTTNs }, uint64(300_000)},
+		{"path_healing_min_healthy_alternates", "3", func(c *AgentConfig) any { return c.PathHealingMinHealthyAlternates }, 3},
+		{"path_healing_cooldown_sec", "777", func(c *AgentConfig) any { return c.PathHealingCooldownSec }, uint32(777)},
+		{"path_healing_candidate_labels", "6", func(c *AgentConfig) any { return c.PathHealingCandidateLabels }, 6},
+		{"path_healing_candidate_probe_rate_per_second", "48", func(c *AgentConfig) any { return c.PathHealingCandidateProbeRatePerSecond }, 48},
+		{"path_healing_max_paths", "12345", func(c *AgentConfig) any { return c.PathHealingMaxPaths }, 12345},
+	}
+	check := func(t *testing.T, cfg *AgentConfig, err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatalf("LoadAgentConfig: %v", err)
+		}
+		for _, k := range keys {
+			if got := k.got(cfg); got != k.want {
+				t.Errorf("%s = %v, want %v", k.key, got, k.want)
+			}
+		}
+		// What follows from the keys.
+		if got := cfg.PathHealingCandidateInterval(); got != 1250*time.Millisecond {
+			t.Errorf("candidate interval = %v, want 1.25s (20 s window, twice 8 probes)", got)
+		}
+		if got := cfg.PathHealingMaxCandidatePaths(); got != 60 {
+			t.Errorf("max candidate paths = %d, want 60 (48 probes/s for 1.25 s)", got)
+		}
+	}
+
+	t.Run("file", func(t *testing.T) {
+		yaml := "service_tracing_enabled: true\n"
+		for _, k := range keys {
+			yaml += k.key + ": " + k.value + "\n"
+		}
+		cfg, err := LoadAgentConfig(writeYAML(t, "agent.yaml", yaml), nil)
+		check(t, cfg, err)
+	})
+	t.Run("environment", func(t *testing.T) {
+		t.Setenv("RPINGMESH_SERVICE_TRACING_ENABLED", "true")
+		for _, k := range keys {
+			t.Setenv("RPINGMESH_"+strings.ToUpper(k.key), strings.Trim(k.value, "\""))
+		}
+		cfg, err := LoadAgentConfig("", nil)
+		check(t, cfg, err)
+	})
+	t.Run("flags", func(t *testing.T) {
+		flags := pflag.NewFlagSet("agent", pflag.ContinueOnError)
+		BindAgentFlags(flags)
+		args := []string{"--service-tracing-enabled"}
+		for _, k := range keys {
+			args = append(args, "--"+strings.ReplaceAll(k.key, "_", "-")+"="+strings.Trim(k.value, "\""))
+		}
+		if err := flags.Parse(args); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := LoadAgentConfig("", flags)
+		check(t, cfg, err)
+	})
+}

@@ -1,0 +1,408 @@
+package pathheal
+
+// Deterministic tests of single rules of the engine. Each feeds the engine
+// the results of whole windows by hand, so that one rule decides the
+// outcome and a change of that rule fails a test with a readable message.
+
+import (
+	"fmt"
+	"testing"
+	"time"
+
+	"github.com/yuuki/rpingmesh/internal/probe"
+)
+
+// feeder hands an engine the results of one local RNIC, window by window.
+// It numbers the probes in send order, as the prober does, and delivers the
+// answered probes of a window before the lost ones, as they arrive in the
+// agent.
+type feeder struct {
+	t     *testing.T
+	e     *Engine
+	cfg   Config
+	start time.Time
+	seq   uint32
+	// window is the window being filled; pending are its results.
+	window  int64
+	pending []*probe.ProbeResult
+	// skip names sequence numbers whose result is dropped on the way.
+	skip map[uint32]bool
+	advs []Advisory
+	// at is the window after whose evaluation each advisory came.
+	at []int64
+}
+
+func newFeeder(t *testing.T, cfg Config) *feeder {
+	t.Helper()
+	start := time.Unix(1_700_000_000, 0)
+	e, err := New(cfg, start)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &feeder{t: t, e: e, cfg: cfg, start: start, skip: map[uint32]bool{}}
+}
+
+// probes sends n probes with one label in the current window: lost of them
+// time out, the others are answered after rtt.
+func (f *feeder) probes(dst [16]byte, label uint32, kind probeKind, n, lost int, rtt time.Duration) {
+	for i := 0; i < n; i++ {
+		f.seq++
+		r := &probe.ProbeResult{
+			SequenceNum: uint64(f.seq), SourceGID: srcA, TargetGID: dst, TargetQPN: 4242, FlowLabel: label,
+			SourceRdmaDevice: "mlx5_0", SourceTorID: "tor-a", TargetTorID: "tor-b",
+			SentAt:       f.start.Add(time.Duration(f.window)*f.cfg.Window + time.Duration(len(f.pending)+1)*time.Millisecond),
+			PinglistType: probe.PinglistTorMesh,
+		}
+		switch kind {
+		case kindService:
+			r.PinglistType = probe.PinglistServiceTracing
+		case kindCandidate:
+			r.PinglistType, r.HealingCandidate = probe.PinglistServiceTracing, true
+		}
+		if i < lost {
+			r.FailureReason = probe.FailureTimeout
+		} else {
+			r.Success = true
+			r.T1, r.T2, r.T3, r.T4 = 1000, 2000, 10_000, 10_500
+			r.T5 = r.T2 + uint64(rtt) + (r.T4 - r.T3) // the network RTT is rtt
+			r.T6 = r.T5 + 1000
+		}
+		f.pending = append(f.pending, r)
+	}
+}
+
+// service sends ten probes along a traced flow: lost of them time out.
+func (f *feeder) service(dst [16]byte, label uint32, lost int) {
+	f.probes(dst, label, kindService, 10, lost, 20*time.Microsecond)
+}
+
+// next delivers the current window's results, the answered ones first,
+// evaluates every window that has settled by the end of it, and begins the
+// following window.
+func (f *feeder) next() {
+	for _, pass := range []bool{true, false} {
+		for _, r := range f.pending {
+			if r.Success == pass && !f.skip[uint32(r.SequenceNum)] {
+				f.e.Observe(r)
+			}
+		}
+	}
+	f.pending = nil
+	f.window++
+	out := f.e.Advance(f.start.Add(time.Duration(f.window) * f.cfg.Window))
+	for i := range out.Advisories {
+		f.advs = append(f.advs, out.Advisories[i])
+		f.at = append(f.at, f.e.nextEval-1)
+	}
+}
+
+// run fills n windows with fill and delivers each.
+func (f *feeder) run(n int, fill func(window int64)) {
+	for i := 0; i < n; i++ {
+		fill(f.window)
+		f.next()
+	}
+}
+
+func (f *feeder) outcomes() []string {
+	out := make([]string, len(f.advs))
+	for i, a := range f.advs {
+		out[i] = fmt.Sprintf("%s/%s after window %d", a.Advice, a.Reason, f.at[i])
+	}
+	return out
+}
+
+// noCandidates is the default configuration without candidate probing, so
+// that the alternates are exactly the labels a test probes.
+func noCandidates() Config {
+	cfg := testConfig()
+	cfg.CandidateLabels, cfg.MaxCandidatePaths = 0, 0
+	return cfg
+}
+
+// The verdict of one window: unknown without enough probes or without all
+// results; degraded by a pattern of loss (two probes and the configured
+// share) or of delay (half of the probes); healthy only without any blemish.
+func TestVerdict(t *testing.T) {
+	cfg := testConfig() // 5 probes, 10 % loss, 500 us degraded, 250 us healthy
+	quarter := cfg
+	quarter.LossRatio = 0.25
+	noRTT := cfg
+	noRTT.DegradedRTT, noRTT.HealthyRTT = 0, 0
+	for _, tc := range []struct {
+		name     string
+		cfg      Config
+		w        *winStats
+		complete bool
+		want     verdict
+	}{
+		{"no window", cfg, nil, true, vUnknown},
+		{"fewer probes than the minimum", cfg, &winStats{sent: 4, valid: 4}, true, vUnknown},
+		{"results incomplete", cfg, &winStats{sent: 10, valid: 10}, false, vUnknown},
+		{"no blemish", cfg, &winStats{sent: 10, valid: 10}, true, vHealthy},
+		{"exactly the minimum of probes", cfg, &winStats{sent: 5, valid: 5}, true, vHealthy},
+		// Loss needs two lost probes and the configured share.
+		{"2 of 100 lost: below the share", cfg, &winStats{sent: 100, lost: 2, valid: 98}, true, vMixed},
+		{"9 of 100 lost: below the share", cfg, &winStats{sent: 100, lost: 9, valid: 91}, true, vMixed},
+		{"10 of 100 lost: the share", cfg, &winStats{sent: 100, lost: 10, valid: 90}, true, vDegraded},
+		{"1 of 5 lost: the share, but one probe", cfg, &winStats{sent: 5, lost: 1, valid: 4}, true, vMixed},
+		{"2 of 5 lost", cfg, &winStats{sent: 5, lost: 2, valid: 3}, true, vDegraded},
+		{"all lost", cfg, &winStats{sent: 10, lost: 10}, true, vDegraded},
+		{"share of 25%: 2 of 10 lost", quarter, &winStats{sent: 10, lost: 2, valid: 8}, true, vMixed},
+		{"share of 25%: 3 of 10 lost", quarter, &winStats{sent: 10, lost: 3, valid: 7}, true, vDegraded},
+		// Delay needs half of at least the minimum of valid probes.
+		{"half of the probes slow", cfg, &winStats{sent: 10, valid: 10, slow: 5, notFast: 5}, true, vDegraded},
+		{"fewer than half slow", cfg, &winStats{sent: 10, valid: 10, slow: 4, notFast: 4}, true, vMixed},
+		{"all slow, but fewer valid probes than the minimum", cfg, &winStats{sent: 6, lost: 1, invalid: 1, valid: 4, slow: 4, notFast: 4}, true, vMixed},
+		{"the RTT criterion off", noRTT, &winStats{sent: 10, valid: 10, slow: 10}, true, vHealthy},
+		// Healthy is strict.
+		{"one probe above the healthy RTT", cfg, &winStats{sent: 10, valid: 10, notFast: 1}, true, vMixed},
+		{"one lost probe", cfg, &winStats{sent: 10, lost: 1, valid: 9}, true, vMixed},
+		{"one send error", cfg, &winStats{sent: 10, valid: 10, sendErr: 1}, true, vMixed},
+		{"one rejected RTT", cfg, &winStats{sent: 10, valid: 9, invalid: 1}, true, vMixed},
+	} {
+		e, err := New(tc.cfg, time.Unix(1_700_000_000, 0))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := e.verdict(tc.w, tc.complete); got != tc.want {
+			t.Errorf("%s: verdict %d, want %d", tc.name, got, tc.want)
+		}
+	}
+}
+
+// The runs of consecutive windows: an unknown window breaks every run, so a
+// label is never called healthy, or degraded, over a stretch that has a
+// window nobody could judge in it.
+func TestJudge_Runs(t *testing.T) {
+	healthy := winStats{sent: 10, valid: 10}
+	degraded := winStats{sent: 10, lost: 10}
+	mixed := winStats{sent: 10, lost: 1, valid: 9}
+	unknown := winStats{sent: 1, valid: 1}
+	type runs struct{ healthy, degraded, definite int }
+	for _, tc := range []struct {
+		name    string
+		windows []winStats
+		want    runs
+		lastDeg int64
+	}{
+		{"healthy windows", []winStats{healthy, healthy, healthy}, runs{3, 0, 3}, -1},
+		{"degraded windows", []winStats{degraded, degraded}, runs{0, 2, 2}, 1},
+		{"unknown after healthy", []winStats{healthy, healthy, unknown}, runs{0, 0, 0}, -1},
+		{"unknown after degraded", []winStats{degraded, degraded, unknown}, runs{0, 0, 0}, 1},
+		{"healthy, unknown, healthy", []winStats{healthy, healthy, unknown, healthy}, runs{1, 0, 1}, -1},
+		{"degraded, unknown, degraded", []winStats{degraded, unknown, degraded}, runs{0, 1, 1}, 2},
+		{"mixed after healthy", []winStats{healthy, healthy, mixed}, runs{0, 0, 3}, -1},
+		{"mixed after degraded", []winStats{degraded, mixed}, runs{0, 0, 2}, 0},
+		{"healthy after degraded", []winStats{degraded, degraded, healthy}, runs{1, 0, 3}, 1},
+		{"degraded after healthy", []winStats{healthy, healthy, degraded}, runs{0, 1, 3}, 2},
+	} {
+		e, err := New(testConfig(), time.Unix(1_700_000_000, 0))
+		if err != nil {
+			t.Fatal(err)
+		}
+		rn := &rnicState{pairs: make(map[[16]byte]*pairState)}
+		p := e.newPath(e.newPair(rn, dst1), 0x12345, 0)
+		for idx, w := range tc.windows {
+			w.idx = int64(idx)
+			*p.slotForWrite(int64(idx)) = w
+			e.judge(p, int64(idx), true)
+		}
+		if got := (runs{p.healthyStreak, p.degradedStreak, p.definiteStreak}); got != tc.want || p.lastDegraded != tc.lastDeg {
+			t.Errorf("%s: runs %+v, last degraded window %d; want %+v and %d", tc.name, got, p.lastDegraded, tc.want, tc.lastDeg)
+		}
+	}
+}
+
+// Rule 3: when, over all destinations of the RNIC, more paths have scattered
+// loss than are healthy, the loss is on something every path shares (the
+// host's own link, its ToR), and no flow is advised to steer.
+func TestRule3_ScatteredLossOverTheRNIC(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		mixed  int // paths to other destinations that lose one probe per window
+		advice string
+		reason string
+	}{
+		{"as many scattered as healthy paths", 2, AdviceSteer, ReasonHealthyAlternates},
+		{"more scattered than healthy paths", 3, AdviceNone, ReasonNotPathSpecific},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFeeder(t, noCandidates())
+			// A window is judged five windows after it; a "none" comes
+			// after two evidence periods of four windows each.
+			f.run(24, func(int64) {
+				f.service(dst1, 0x111, 10) // the flow: every probe lost
+				f.service(dst1, 0x222, 0)  // two healthy flows to the same destination
+				f.service(dst1, 0x333, 0)
+				for i := 0; i < tc.mixed; i++ { // other destinations: one probe in ten lost
+					d := dst2
+					d[13] = byte(i + 1)
+					f.service(d, uint32(0x500+i), 1)
+				}
+			})
+			if len(f.advs) == 0 {
+				t.Fatal("no advisory")
+			}
+			if a := f.advs[0]; a.Advice != tc.advice || a.Reason != tc.reason || a.Flow.FlowLabel != 0x111 {
+				t.Errorf("advisories: %v; want %s/%s for the flow first", f.outcomes(), tc.advice, tc.reason)
+			}
+		})
+	}
+}
+
+// A result that is missing exactly between two windows could belong to
+// either: the last probe of the one or the first of the other. Both windows
+// are then unknown. Here the missing result is the timeout of a probe on an
+// alternate, so judging either window would call that alternate healthy
+// over a window in which it lost a probe.
+func TestCompleteness_ResultMissingBetweenTwoWindows(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// The dropped result is the last one of window 3 or the first one
+		// of window 4.
+		lastOfWindow3 bool
+	}{
+		{"the last result of a window", true},
+		{"the first result of a window", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFeeder(t, noCandidates())
+			f.run(16, func(w int64) {
+				if w == 4 && !tc.lastOfWindow3 {
+					f.skip[f.seq+1] = true
+					f.probes(dst1, 0x222, kindService, 1, 1, 0) // lost, and its result is dropped
+				}
+				f.service(dst1, 0x111, 10)
+				f.service(dst1, 0x333, 0)
+				f.service(dst1, 0x222, 0)
+				if w == 3 && tc.lastOfWindow3 {
+					f.skip[f.seq+1] = true
+					f.probes(dst1, 0x222, kindService, 1, 1, 0)
+				}
+			})
+			st := f.e.Stats().Devices["mlx5_0"]
+			// Window 0 has no window before it; windows 3 and 4 have the
+			// gap between them.
+			if st.WindowsIncomplete != 3 {
+				t.Errorf("%d incomplete windows, want 3 (the first one and the two around the gap)", st.WindowsIncomplete)
+			}
+			// Without the gap the flow is advised after windows 1 to 3. With
+			// it, the next three windows in a row that can be judged are 5
+			// to 7.
+			if len(f.advs) != 1 || f.advs[0].Advice != AdviceSteer || f.at[0] != 7 {
+				t.Errorf("advisories: %v; want one steer after window 7", f.outcomes())
+			}
+		})
+	}
+}
+
+// The probe counter is 32 bits wide and wraps after months. The engine
+// compares sequence numbers modulo 2^32, also when the results of a window
+// arrive out of order, as they do: lost probes report half a minute late.
+func TestCompleteness_SequenceWrapWithinAWindow(t *testing.T) {
+	f := newFeeder(t, noCandidates())
+	// Window 2 holds the wrap: its first probes are numbered just below
+	// 2^32 and are the lost ones, so they are delivered after the others.
+	f.seq = 1<<32 - 1 - 2*30 - 5
+	f.run(12, func(int64) {
+		f.service(dst1, 0x111, 10)
+		f.service(dst1, 0x222, 0)
+		f.service(dst1, 0x333, 0)
+	})
+	if f.seq > 1000 {
+		t.Fatalf("the sequence counter did not wrap: %d", f.seq)
+	}
+	if st := f.e.Stats().Devices["mlx5_0"]; st.WindowsIncomplete != 1 {
+		t.Errorf("%d incomplete windows, want only the first one", st.WindowsIncomplete)
+	}
+	if len(f.advs) != 1 || f.advs[0].Advice != AdviceSteer || f.at[0] != 3 {
+		t.Errorf("advisories: %v; want one steer after window 3", f.outcomes())
+	}
+}
+
+// One window gives at most 128 advisories; the others follow with the next
+// window. The sequence numbers start at 1 and increase by one.
+func TestAdvisoryBudgetAndSequence(t *testing.T) {
+	const destinations = 200
+	f := newFeeder(t, noCandidates())
+	f.run(14, func(int64) {
+		for d := 0; d < destinations; d++ {
+			dst := dst2
+			dst[12], dst[13] = byte(d>>8), byte(d)
+			f.probes(dst, 0x111, kindService, 5, 5, 0)
+			f.probes(dst, 0x222, kindService, 5, 0, 20*time.Microsecond)
+			f.probes(dst, 0x333, kindService, 5, 0, 20*time.Microsecond)
+		}
+	})
+	if len(f.advs) != destinations {
+		t.Fatalf("%d advisories, want one per destination (%d)", len(f.advs), destinations)
+	}
+	perWindow := map[int64]int{}
+	seen := map[string]bool{}
+	for i, a := range f.advs {
+		perWindow[f.at[i]]++
+		if a.Seq != uint64(i+1) {
+			t.Fatalf("advisory %d has seq %d, want %d", i, a.Seq, i+1)
+		}
+		if a.Advice != AdviceSteer || seen[a.Destination.GID] {
+			t.Fatalf("advisory %d: %s for %s (seen before: %v)", i, a.Advice, a.Destination.GID, seen[a.Destination.GID])
+		}
+		seen[a.Destination.GID] = true
+	}
+	if perWindow[3] != 128 || perWindow[4] != destinations-128 {
+		t.Errorf("advisories per window: %v; want 128 after window 3 and %d after window 4", perWindow, destinations-128)
+	}
+}
+
+// The healthy labels are listed lowest mean RTT first, the lower label
+// first among equals, and a flow is offered up to four of them from a
+// place in that list that depends on its label, going round.
+func TestAlternateOrder(t *testing.T) {
+	f := newFeeder(t, noCandidates())
+	// Six healthy labels with these mean RTTs, and the degraded flow.
+	rtts := map[uint32]time.Duration{
+		0x600: 60 * time.Microsecond, 0x100: 10 * time.Microsecond, 0x300: 30 * time.Microsecond,
+		0x200: 30 * time.Microsecond, 0x500: 50 * time.Microsecond, 0x400: 40 * time.Microsecond,
+	}
+	flows := []uint32{0x9001, 0x9002, 0x9003, 0x9004, 0x9005, 0x9006, 0x9007, 0x9008}
+	f.run(10, func(int64) {
+		for _, label := range flows {
+			f.service(dst1, label, 10)
+		}
+		for _, label := range []uint32{0x600, 0x100, 0x300, 0x200, 0x500, 0x400} {
+			f.probes(dst1, label, kindService, 10, 0, rtts[label])
+		}
+	})
+	sorted := []uint32{0x100, 0x200, 0x300, 0x400, 0x500, 0x600} // by RTT, then by label
+	if len(f.advs) != len(flows) {
+		t.Fatalf("advisories: %v; want one steer per flow", f.outcomes())
+	}
+	firsts := map[uint32]bool{}
+	for _, a := range f.advs {
+		if len(a.Alternates) != MaxAlternates {
+			t.Fatalf("flow %#x: %d alternates, want %d", a.Flow.FlowLabel, len(a.Alternates), MaxAlternates)
+		}
+		start := -1
+		for i, label := range sorted {
+			if label == a.Alternates[0].FlowLabel {
+				start = i
+			}
+		}
+		if want := int((a.Flow.FlowLabel * 2654435761) >> 12 % 6); start != want {
+			t.Errorf("flow %#x: first alternate %#x is place %d of the list, want place %d", a.Flow.FlowLabel, a.Alternates[0].FlowLabel, start, want)
+		}
+		for i, alt := range a.Alternates {
+			if want := sorted[(start+i)%len(sorted)]; alt.FlowLabel != want {
+				t.Errorf("flow %#x: alternate %d is %#x, want %#x (the list in order, going round)", a.Flow.FlowLabel, i, alt.FlowLabel, want)
+			}
+			if got, want := time.Duration(alt.RTTMeanNs), rtts[alt.FlowLabel]; got != want {
+				t.Errorf("alternate %#x: mean RTT %v, want %v", alt.FlowLabel, got, want)
+			}
+		}
+		firsts[a.Alternates[0].FlowLabel] = true
+	}
+	if len(firsts) < 3 {
+		t.Errorf("the %d flows got %d different first alternates, want at least 3", len(flows), len(firsts))
+	}
+}

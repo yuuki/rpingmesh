@@ -622,3 +622,97 @@ func TestMetricsCollectorOptions_PathHealing(t *testing.T) {
 		}
 	}
 }
+
+// TestPathHealing_EveryKeyReachesTheEngineAndTheProber sets every key that
+// shapes the decision to a value that is not its default and checks what
+// the engine, the prober and a consumer are given. A key that is not passed
+// on would leave the agent deciding on a value the operator did not choose.
+func TestPathHealing_EveryKeyReachesTheEngineAndTheProber(t *testing.T) {
+	a, p := healingTestAgent(t)
+	c := a.cfg
+	c.PathHealingEnabled, c.ServiceTracingEnabled = true, true
+	c.PathHealingSocketMode = "0640"
+	c.PathHealingWindowSec = 20
+	c.PathHealingDegradedWindows = 4
+	c.PathHealingMinProbesPerWindow = 8
+	c.PathHealingLossRatioThreshold = 0.25
+	c.PathHealingDegradedRTTNs = 900_000
+	c.PathHealingHealthyRTTNs = 300_000
+	c.PathHealingMinHealthyAlternates = 3
+	c.PathHealingCooldownSec = 777
+	c.PathHealingCandidateLabels = 6
+	c.PathHealingCandidateProbeRatePerSecond = 48
+	c.PathHealingMaxPaths = 12345
+	if err := c.Validate(); err != nil {
+		t.Fatalf("the test's configuration is invalid: %v", err)
+	}
+
+	engineCfg := pathHealingEngineConfig(c)
+	want := pathheal.Config{
+		Window: 20 * time.Second, Settle: 45 * time.Second, DegradedWindows: 4, MinProbes: 8,
+		LossRatio: 0.25, DegradedRTT: 900 * time.Microsecond, HealthyRTT: 300 * time.Microsecond,
+		MinHealthyAlternates: 3, Cooldown: 777 * time.Second, CandidateLabels: 6,
+		MaxCandidatePaths: 60, // 48 probes/s for the pass interval of 1.25 s
+		MaxPaths:          12345,
+	}
+	if engineCfg != want {
+		t.Errorf("engine configuration = %+v\nwant %+v", engineCfg, want)
+	}
+
+	h, err := a.newPathHealing(engineCfg)
+	if err != nil {
+		t.Fatalf("newPathHealing: %v", err)
+	}
+	t.Cleanup(h.stop)
+
+	// The prober: the configured aggregate rate, and a pass interval that
+	// gives every candidate twice the probes a window needs.
+	p.rateMu.Lock()
+	pps := p.healingRate.pps
+	p.rateMu.Unlock()
+	if pps != 48 || p.healingInterval != 1250*time.Millisecond || !p.healingEnabled {
+		t.Errorf("prober: candidate rate %v, interval %v, enabled %v; want 48, 1.25s, true", pps, p.healingInterval, p.healingEnabled)
+	}
+	gid, _ := probe.ParseGID("fe80::a01")
+	if h.probers[gid] != p || h.devices[gid] != "mlx5_0" {
+		t.Errorf("local RNIC %v: prober %v, device %q", gid, h.probers[gid], h.devices[gid])
+	}
+
+	// The socket and the hello a consumer gets.
+	if info, err := os.Lstat(c.PathHealingSocketPath); err != nil || info.Mode().Perm() != 0o640 {
+		t.Errorf("socket: %v, err %v; want mode 0640", info, err)
+	}
+	conn, err := net.Dial("unix", c.PathHealingSocketPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+	line, err := bufio.NewReader(conn).ReadBytes('\n')
+	if err != nil {
+		t.Fatal(err)
+	}
+	msg, err := pathheal.Decode(line)
+	if err != nil || msg.Hello == nil {
+		t.Fatalf("first message %q: %v", line, err)
+	}
+	if hello := msg.Hello; hello.AgentID != "agent-1" || hello.WindowMs != 20_000 || hello.DegradedWindows != 4 || hello.CooldownMs != 777_000 {
+		t.Errorf("hello = %+v", hello)
+	}
+}
+
+// TestPathHealing_NoCandidatePassWithoutCandidates: with
+// path_healing_candidate_labels 0 the prober keeps its three passes.
+func TestPathHealing_NoCandidatePassWithoutCandidates(t *testing.T) {
+	a, p := healingTestAgent(t)
+	a.cfg.PathHealingEnabled, a.cfg.ServiceTracingEnabled = true, true
+	a.cfg.PathHealingCandidateLabels, a.cfg.PathHealingCandidateProbeRatePerSecond = 0, 0
+	h, err := a.newPathHealing(pathHealingEngineConfig(a.cfg))
+	if err != nil {
+		t.Fatalf("newPathHealing: %v", err)
+	}
+	t.Cleanup(h.stop)
+	if p.healingEnabled || len(p.newPasses()) != 3 {
+		t.Errorf("the prober has %d passes, want the usual 3", len(p.newPasses()))
+	}
+}

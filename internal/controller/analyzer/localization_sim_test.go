@@ -486,6 +486,27 @@ func TestLocalization_FewFlowLabels(t *testing.T) {
 	}
 }
 
+// TestLocalization_UnevenSpineLossIsNotSplit pins the dispersion discount
+// of the split on the scenario that showed what it is for (the 400-scenario
+// sweep without it, seed 99, variant "one flow label", scenario 30). One
+// spine loses 14% and every path uses one flow label, so the paths of its
+// spine group are hit fully or not at all. By chance some ToRs of the group
+// are hit more than others, and several components in the group's place
+// (the rail and two ToRs' uplinks) fit the counts better than the group, by
+// more than the prior of the extra components. Without the discount the
+// group was replaced by them, and the rail, which holds no fault, was
+// reported with a confidence of 0.999. With over-dispersed counts more
+// components always fit better; divided by the group's dispersion, the
+// improvement is not worth them, and the group is the one finding.
+func TestLocalization_UnevenSpineLossIsNotSplit(t *testing.T) {
+	f := defaultSimFabric(99<<32 + 8_000_000 + 30)
+	f.flowLabels = 1
+	fault := simFault{element: "spine", rail: 0, group: 0, member: 2, loss: 0.13741088979023497}
+	f.faults = []simFault{fault}
+	run := newSimRun(t, f, LocalizationConfig{Topology: f.topology(t, true, true)})
+	requireLocalized(t, run.after(simWindows), KindLoss, f.truth(fault))
+}
+
 // sweepSize returns how many scenarios a random sweep runs per variant and
 // the seed it starts from. The defaults keep the sweep short and fixed. Set
 // RPINGMESH_SIM_SCENARIOS and RPINGMESH_SIM_SEED to run a larger sweep, or

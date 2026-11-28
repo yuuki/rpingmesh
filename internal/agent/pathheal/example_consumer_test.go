@@ -104,3 +104,63 @@ func TestExampleConsumer(t *testing.T) {
 		t.Error("the example consumer did not exit after --count advisories")
 	}
 }
+
+// TestSocatReadsTheStream runs the command docs/path-healing.md gives for a
+// look at the stream without Python. It is skipped where socat is not
+// installed.
+func TestSocatReadsTheStream(t *testing.T) {
+	socat, err := exec.LookPath("socat")
+	if err != nil {
+		t.Skip("socat is not installed")
+	}
+	p, path := startPublisher(t)
+
+	cmd := exec.Command(socat, "-u", "UNIX-CONNECT:"+path, "-")
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start socat: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+	})
+	lines := make(chan string, 4)
+	go func() {
+		sc := bufio.NewScanner(stdout)
+		for sc.Scan() {
+			lines <- sc.Text()
+		}
+		close(lines)
+	}()
+	next := func() Message {
+		t.Helper()
+		select {
+		case line, ok := <-lines:
+			if !ok {
+				t.Fatal("socat exited: the agent closed the connection")
+			}
+			msg, err := Decode([]byte(line))
+			if err != nil {
+				t.Fatalf("Decode(%q): %v", line, err)
+			}
+			return msg
+		case <-time.After(30 * time.Second):
+			t.Fatal("timed out waiting for socat")
+		}
+		return Message{}
+	}
+	if msg := next(); msg.Type != TypeHello {
+		t.Fatalf("first message = %+v", msg)
+	}
+	waitFor(t, "socat to connect", func() bool { return p.Stats().Consumers == 1 })
+	// The connection must still be open a moment later: socat must not have
+	// done anything the publisher takes for a write.
+	time.Sleep(200 * time.Millisecond)
+	p.Publish(advisoryLine(t, 3))
+	if msg := next(); msg.Type != TypeAdvisory || msg.Advisory.Seq != 3 {
+		t.Fatalf("second message = %+v", msg)
+	}
+}

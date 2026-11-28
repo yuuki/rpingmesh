@@ -134,8 +134,8 @@ connects, the agent writes messages and reads nothing.
   as doubles reads it exactly. Timestamps are in milliseconds for that
   reason.
 - The first message on a connection is `hello`.
-- The stream is one-way. A consumer that writes to the socket is
-  disconnected.
+- The stream is one-way. A consumer that writes to the socket, or shuts
+  down its sending side, is disconnected.
 
 Every message has these three fields:
 
@@ -350,5 +350,6 @@ nor in `rpingmesh.service.*`, and not in the analysis reports.
 | No advisory although a flow loses packets | Fewer than `path_healing_min_probes_per_window` probes per window on the flow (many flows share the service-tracing rate); loss below the threshold; `rpingmesh.agent.service_trace_active` is 0; or the windows are incomplete |
 | `path_healing_windows_total{result="incomplete"}` grows steadily | Probe results are dropped before they reach the engine: check `path_healing_results_dropped_total{reason="queue_full"}`, the agent log for `Result channel full`, and whether the metrics export is blocked. A pinglist target with an unparsable GID has the same effect |
 | Only `none` advisories with `no_alternate_evidence` | Candidate probing is off (`path_healing_candidate_labels: 0`) and the application has one flow per peer, or the candidate rate is too low for the number of degraded destinations |
+| Only `none` advisories with `not_path_specific` | Many paths of the RNIC, or the other labels to that destination, lose a probe now and then or have probes above `path_healing_healthy_rtt_ns`. The loss or delay is not confined to one path, or the healthy RTT is set below what the fabric normally shows |
 | The same `steer` advisory every cool-down | The consumer did not move the flow, or moved it in a way the agent does not see (a UDP source port change) |
 | `events_total{result="unconsumed"}` grows | No consumer is connected |

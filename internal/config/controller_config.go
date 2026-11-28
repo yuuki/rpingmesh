@@ -453,7 +453,17 @@ func (c *ControllerConfig) validateECMP() error {
 // when the analyzer is enabled.
 func (c *ControllerConfig) validateAnalyzer() error {
 	if !c.AnalyzerEnabled {
-		return nil
+		if !c.AnalyzerLocalizationEnabled {
+			return nil
+		}
+		// Fault localization reads the path summaries the analyzer ingests:
+		// without the analyzer it would run on nothing, and say nothing,
+		// while the operator believes it is on. Its own settings are
+		// checked first, so that this error does not hide a second one.
+		if err := c.validateLocalization(); err != nil {
+			return err
+		}
+		return fmt.Errorf("analyzer_localization_enabled requires analyzer_enabled: fault localization reads the path summaries the analyzer ingests")
 	}
 	// A loss ratio is a probability in [0, 1]; outside that range the
 	// threshold is meaningless (a negative ratio flags everything, > 1
@@ -479,9 +489,9 @@ func (c *ControllerConfig) validateAnalyzer() error {
 }
 
 // validateLocalization checks the fault localization settings, which are
-// only enforced when localization (and the analyzer) is enabled. The
-// topology file is only checked to exist here; the controller parses it at
-// startup and exits when it is invalid.
+// only enforced when localization is enabled. The topology file is only
+// checked to exist here; the controller parses it at startup and exits when
+// it is invalid.
 func (c *ControllerConfig) validateLocalization() error {
 	if !c.AnalyzerLocalizationEnabled {
 		return nil

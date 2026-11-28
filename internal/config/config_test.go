@@ -467,10 +467,37 @@ func TestControllerConfig_Validate(t *testing.T) {
 			"",
 		},
 		{
-			"analyzer disabled ignores the localization settings",
+			"localization without the analyzer is rejected",
 			func(c *ControllerConfig) {
 				enableLocalization(c)
 				c.AnalyzerEnabled = false
+			},
+			"analyzer_localization_enabled requires analyzer_enabled",
+		},
+		{
+			"localization without the analyzer: its settings are still checked",
+			func(c *ControllerConfig) {
+				enableLocalization(c)
+				c.AnalyzerEnabled = false
+				c.AnalyzerLocalizationWindows = 0
+			},
+			"analyzer_localization_windows",
+		},
+		{
+			"localization without the analyzer: a missing topology file is still reported",
+			func(c *ControllerConfig) {
+				enableLocalization(c)
+				c.AnalyzerEnabled = false
+				c.AnalyzerLocalizationTopologyFile = "/nonexistent/topology.yaml"
+			},
+			"analyzer_localization_topology_file",
+		},
+		{
+			"both off: the localization settings are not checked",
+			func(c *ControllerConfig) {
+				enableLocalization(c)
+				c.AnalyzerEnabled = false
+				c.AnalyzerLocalizationEnabled = false
 				c.AnalyzerLocalizationWindows = 0
 			},
 			"",

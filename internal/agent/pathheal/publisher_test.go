@@ -15,9 +15,6 @@ import (
 	"syscall"
 	"testing"
 	"time"
-
-	"github.com/rs/zerolog"
-	"github.com/rs/zerolog/log"
 )
 
 // socketDir returns a directory fit for the socket: owned by the test's
@@ -686,16 +683,7 @@ func (w *lockedBuffer) lines() int {
 // A process that connects in a loop does not fill the agent's log: the
 // lines about connections are limited, the counters are not.
 func TestPublisher_ConnectLoopDoesNotFloodTheLog(t *testing.T) {
-	// The package's tests run with logging off (TestMain); this one reads
-	// the log. It does not run in parallel with any other test.
-	out := &lockedBuffer{}
-	saved, savedLevel := log.Logger, zerolog.GlobalLevel()
-	log.Logger = zerolog.New(out)
-	zerolog.SetGlobalLevel(zerolog.InfoLevel)
-	t.Cleanup(func() {
-		log.Logger = saved
-		zerolog.SetGlobalLevel(savedLevel)
-	})
+	out := captureLog(t)
 
 	p, path := startPublisher(t)
 	const n = 60

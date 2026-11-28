@@ -20,7 +20,22 @@ const (
 
 	// advanceInterval is how often the engine checks for settled windows.
 	advanceInterval = time.Second
+
+	// incompleteLogPeriod and incompleteLogWindows pace the warning about
+	// windows without a verdict: at most one line per period and local
+	// RNIC, and only when that many windows were incomplete since the last
+	// line. One incomplete window is normal (the first window after the
+	// start, a single dropped result) and not worth a line.
+	incompleteLogPeriod  = time.Minute
+	incompleteLogWindows = 3
 )
+
+// incompleteReport is what the service last logged about the incomplete
+// windows of one local RNIC.
+type incompleteReport struct {
+	at                    time.Time
+	incomplete, evaluated uint64
+}
 
 // Sink receives the encoded events. Publish must not block.
 type Sink interface {
@@ -50,6 +65,9 @@ type Service struct {
 
 	// dropped counts the offered results dropped because the queue was full.
 	dropped atomic.Uint64
+	// incomplete is the last report per local RDMA device (see
+	// warnIncomplete); only the engine goroutine uses it.
+	incomplete map[string]incompleteReport
 
 	statsMu sync.Mutex
 	stats   Stats
@@ -68,6 +86,7 @@ func NewService(engine *Engine, sink Sink, candidates CandidateSink) *Service {
 		sink:       sink,
 		candidates: candidates,
 		interval:   advanceInterval,
+		incomplete: make(map[string]incompleteReport),
 		logger:     log.With().Str("component", "path_healing").Logger(),
 		stats:      newStats(),
 		stopCh:     make(chan struct{}),
@@ -186,9 +205,35 @@ func (s *Service) advance(now time.Time) {
 		}
 	}
 	stats := s.engine.Stats()
+	s.warnIncomplete(now, &stats)
 	s.statsMu.Lock()
 	s.stats = stats
 	s.statsMu.Unlock()
+}
+
+// warnIncomplete says in the log that windows of a local RNIC got no
+// verdict because probe results were missing. While that lasts, path
+// healing gives no advice for the flows of that RNIC, and without this line
+// only a counter would show it.
+//
+// A result is missing when it was dropped on its way to the engine. The
+// usual cause is a burst: the prober reports the probes that timed out in a
+// sweep every 10 s, and when more of them time out at once than its result
+// queue of 1024 holds (about 100 lost probes per second on one RNIC), it
+// drops the rest.
+func (s *Service) warnIncomplete(now time.Time, stats *Stats) {
+	for device, d := range stats.Devices {
+		last := s.incomplete[device]
+		if d.WindowsIncomplete-last.incomplete < incompleteLogWindows || (!last.at.IsZero() && now.Sub(last.at) < incompleteLogPeriod) {
+			continue
+		}
+		s.logger.Warn().
+			Str("source_rdma_device", device).
+			Uint64("windows_incomplete", d.WindowsIncomplete-last.incomplete).
+			Uint64("windows_evaluated", d.WindowsEvaluated-last.evaluated).
+			Msg("Path healing has no verdict for windows of this RNIC: probe results were missing (dropped before they reached the engine)")
+		s.incomplete[device] = incompleteReport{at: now, incomplete: d.WindowsIncomplete, evaluated: d.WindowsEvaluated}
+	}
 }
 
 // Stats returns the engine statistics as of the last step. Safe for

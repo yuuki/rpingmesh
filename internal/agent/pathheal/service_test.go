@@ -3,11 +3,14 @@
 package pathheal
 
 import (
+	"bytes"
 	"context"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/rs/zerolog"
+	"github.com/rs/zerolog/log"
 	"github.com/yuuki/rpingmesh/internal/probe"
 )
 
@@ -165,5 +168,114 @@ func TestService_StartStop(t *testing.T) {
 	svc.Stop()
 	if st := svc.Stats(); st.Devices == nil {
 		t.Errorf("stats = %+v", st)
+	}
+}
+
+// captureLog routes the package's log output into a buffer for one test.
+// The package's tests run with logging off (TestMain); a test that reads
+// the log must not run in parallel with another one.
+func captureLog(t *testing.T) *lockedBuffer {
+	t.Helper()
+	out := &lockedBuffer{}
+	saved, savedLevel := log.Logger, zerolog.GlobalLevel()
+	log.Logger = zerolog.New(out)
+	zerolog.SetGlobalLevel(zerolog.InfoLevel)
+	t.Cleanup(func() {
+		log.Logger = saved
+		zerolog.SetGlobalLevel(savedLevel)
+	})
+	return out
+}
+
+func (w *lockedBuffer) count(text string) int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return bytes.Count(w.b.Bytes(), []byte(text))
+}
+
+// Windows without a verdict are reported in the log, but one window is not
+// worth a line and a lasting condition gets one line per minute and RNIC.
+func TestService_WarnsAboutIncompleteWindows(t *testing.T) {
+	out := captureLog(t)
+	engine, err := New(testConfig(), time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := NewService(engine, nil, nil)
+	const line = "no verdict for windows of this RNIC"
+	start := time.Unix(1_700_000_000, 0)
+	stats := func(incomplete, evaluated uint64) *Stats {
+		return &Stats{Devices: map[string]*DeviceStats{
+			"mlx5_0": {WindowsIncomplete: incomplete, WindowsEvaluated: evaluated},
+			"mlx5_1": {WindowsEvaluated: evaluated + incomplete},
+		}}
+	}
+	for _, step := range []struct {
+		after                 time.Duration
+		incomplete, evaluated uint64
+		lines                 int
+		what                  string
+	}{
+		{0, 1, 0, 0, "the first window after the start"},
+		{10 * time.Second, 2, 0, 0, "two windows"},
+		{20 * time.Second, 3, 0, 1, "three windows"},
+		{30 * time.Second, 9, 0, 1, "more of them within the minute"},
+		{79 * time.Second, 9, 3, 1, "just before the minute is over"},
+		{80 * time.Second, 9, 3, 2, "a minute after the first line"},
+		{200 * time.Second, 11, 20, 2, "two windows since the last line"},
+		{300 * time.Second, 12, 30, 3, "three windows since the last line"},
+	} {
+		svc.warnIncomplete(start.Add(step.after), stats(step.incomplete, step.evaluated))
+		if got := out.count(line); got != step.lines {
+			t.Fatalf("%s: %d warning lines, want %d", step.what, got, step.lines)
+		}
+	}
+	if out.count(`"source_rdma_device":"mlx5_1"`) != 0 {
+		t.Error("an RNIC whose windows are complete was reported")
+	}
+	// The second line counts what came since the first.
+	if out.count(`"windows_incomplete":6,"windows_evaluated":3`) != 1 {
+		t.Errorf("the second line does not report 6 incomplete and 3 evaluated windows: %s", out.b.String())
+	}
+}
+
+// The warning comes from the running service when results are missing: here
+// every second probe result is dropped before the engine, as a burst of
+// timeouts that overflows the prober's result queue would do.
+func TestService_IncompleteWindowsEndToEnd(t *testing.T) {
+	out := captureLog(t)
+	cfg := Config{
+		Window: 50 * time.Millisecond, Settle: 100 * time.Millisecond,
+		DegradedWindows: 2, MinProbes: 3, LossRatio: 0.1,
+		MinHealthyAlternates: 2, Cooldown: time.Hour, MaxPaths: 64,
+	}
+	engine, err := New(cfg, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := NewService(engine, nil, nil)
+	svc.SetAdvanceInterval(10 * time.Millisecond)
+	svc.Start(context.Background())
+	defer svc.Stop()
+
+	deadline := time.Now().Add(20 * time.Second)
+	for seq := uint64(1); ; seq += 2 { // the even sequence numbers never arrive
+		svc.Offer(&probe.ProbeResult{
+			SequenceNum: seq, SourceGID: srcA, TargetGID: dst1, FlowLabel: 0x12345, SourceRdmaDevice: "mlx5_0",
+			PinglistType: probe.PinglistServiceTracing, SentAt: time.Now(), FailureReason: probe.FailureTimeout,
+		})
+		if d := svc.Stats().Devices["mlx5_0"]; d != nil && d.WindowsIncomplete >= 2*incompleteLogWindows {
+			if d.WindowsEvaluated != 0 {
+				t.Errorf("%d windows were judged although every second result was missing", d.WindowsEvaluated)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("stats = %+v", svc.Stats().Devices["mlx5_0"])
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	if got := out.count("no verdict for windows of this RNIC"); got != 1 {
+		t.Errorf("%d warning lines for windows that stay incomplete, want 1 within the first minute: %s", got, out.b.String())
 	}
 }

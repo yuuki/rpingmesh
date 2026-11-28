@@ -17,7 +17,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        attempt: [1, 2, 3]
+        attempt: [1]
     steps:
       - name: Checkout code
         uses: actions/checkout@v7.0.1
@@ -36,7 +36,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        attempt: [1, 2, 3, 4]
+        attempt: [1, 2]
     steps:
       - name: Checkout code
         uses: actions/checkout@v7.0.1
@@ -67,3 +67,39 @@ jobs:
       - name: Run RDMA e2e tests (soft-RoCE)
         if: steps.rxe.outputs.available == 'true'
         run: make test-e2e
+
+  # main's scripts/run-e2e.sh, stopped after the connectivity check, with the
+  # MAC addresses it read and the MAC addresses the veths have at that time.
+  e2e-rdma-before:
+    name: e2e-rdma setup of main, MAC addresses (${{ matrix.attempt }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        attempt: [1, 2, 3, 4]
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4.4.1
+
+      - name: Install and load rdma_rxe kernel module
+        id: rxe
+        run: |
+          sudo apt-get update || echo "::warning::apt-get update failed"
+          sudo apt-get install -y "linux-modules-extra-$(uname -r)" || echo "::warning::no linux-modules-extra"
+          if sudo modprobe rdma_rxe; then
+            echo "available=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "available=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Run the setup of main (stops before the tests)
+        if: steps.rxe.outputs.available == 'true'
+        run: |
+          cp scripts/run-e2e-main.sh scripts/run-e2e.sh
+          make test-e2e

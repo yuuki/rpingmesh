@@ -11,6 +11,7 @@ import (
 	"github.com/yuuki/rpingmesh/internal/config"
 	"github.com/yuuki/rpingmesh/internal/controller"
 	"github.com/yuuki/rpingmesh/internal/controller/pinglist"
+	"github.com/yuuki/rpingmesh/proto/controller_agent"
 )
 
 // localizationTestConfig is a controller configuration with the analyzer
@@ -41,7 +42,7 @@ func testControllerService() *controller.ControllerService {
 func TestLocalizationConfig(t *testing.T) {
 	cfg := localizationTestConfig()
 	cfg.AnalyzerLocalizationEnabled = false
-	loc, err := localizationConfig(cfg)
+	loc, err := localizationConfig(cfg, nil)
 	if err != nil || loc != nil {
 		t.Fatalf("disabled: got %+v, %v; want nil, nil", loc, err)
 	}
@@ -51,7 +52,7 @@ func TestLocalizationConfig(t *testing.T) {
 	cfg.AnalyzerLocalizationBaselineLossRatio = 0.0005
 	cfg.AnalyzerLocalizationMinConfidence = 0.99
 	cfg.AnalyzerLocalizationMaxPathsPerWindow = 1234
-	loc, err = localizationConfig(cfg)
+	loc, err = localizationConfig(cfg, nil)
 	if err != nil {
 		t.Fatalf("without a topology file: %v", err)
 	}
@@ -68,13 +69,68 @@ func TestLocalizationConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg.AnalyzerLocalizationTopologyFile = path
-	loc, err = localizationConfig(cfg)
+	loc, err = localizationConfig(cfg, nil)
 	if err != nil {
 		t.Fatalf("with a topology file: %v", err)
 	}
 	if loc.Topology.Tors() != 2 || loc.Topology.SpineGroups() != 1 || loc.Topology.Rails() != 1 {
 		t.Errorf("topology = %d ToRs, %d spine groups, %d rails; want 2, 1, 1",
 			loc.Topology.Tors(), loc.Topology.SpineGroups(), loc.Topology.Rails())
+	}
+}
+
+// acceptingRegistry is a registry for a controller service that accepts every
+// registration.
+type acceptingRegistry struct{}
+
+func (acceptingRegistry) GetRNICsByToR(context.Context, string) ([]*controller_agent.RnicInfo, error) {
+	return nil, nil
+}
+
+func (acceptingRegistry) GetActiveRNICsInOtherToRs(context.Context, string) ([]*controller_agent.RnicInfo, error) {
+	return nil, nil
+}
+
+func (acceptingRegistry) GetRNICByGID(context.Context, string) (*controller_agent.RnicInfo, error) {
+	return nil, nil
+}
+
+func (acceptingRegistry) GetRNICsByGIDs(context.Context, []string) (map[string]*controller_agent.RnicInfo, error) {
+	return nil, nil
+}
+
+func (acceptingRegistry) RegisterRNICs(context.Context, string, string, []*controller_agent.RnicInfo) ([]string, error) {
+	return nil, nil
+}
+
+// TestLocalizationConfig_VerifiesSourcesAgainstRegistrations verifies the
+// wiring that lets only the agent that registered an RNIC state localization
+// evidence for it: the settings carry the controller service's record of
+// the registrations it served.
+func TestLocalizationConfig_VerifiesSourcesAgainstRegistrations(t *testing.T) {
+	svc := controller.NewControllerService(acceptingRegistry{}, pinglist.ECMPConfig{
+		PathsAssumed:        config.DefaultEcmpPathsAssumed,
+		CoverageProbability: config.DefaultEcmpCoverageProbability,
+		MaxFlowLabels:       config.DefaultEcmpMaxFlowLabels,
+	}, config.DefaultInterTorSampleSize, config.DefaultUnspecifiedMeshMaxTargets)
+	loc, err := localizationConfig(localizationTestConfig(), svc.HoldsRNIC)
+	if err != nil || loc.VerifySource == nil {
+		t.Fatalf("localizationConfig: %+v, %v; want settings with a source verifier", loc, err)
+	}
+	const gid = "fe80:0000:0000:0000:0000:0000:0000:0001"
+	if loc.VerifySource("agent-1", gid) {
+		t.Error("an RNIC is confirmed before its agent registered")
+	}
+	resp, err := svc.RegisterAgent(context.Background(), &controller_agent.AgentRegistrationRequest{
+		AgentId: "agent-1",
+		TorId:   "leaf-a",
+		Rnics:   []*controller_agent.RnicInfo{{Gid: gid, Qpn: 1}},
+	})
+	if err != nil || !resp.GetSuccess() {
+		t.Fatalf("RegisterAgent: %v, %+v", err, resp)
+	}
+	if !loc.VerifySource("agent-1", gid) || loc.VerifySource("agent-2", gid) {
+		t.Error("after the registration: want the RNIC confirmed for agent-1 and for no other agent")
 	}
 }
 

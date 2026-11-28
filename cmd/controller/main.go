@@ -276,13 +276,11 @@ func setupAnalyzer(cfg *config.ControllerConfig, svc *controller.ControllerServi
 		log.Info().Msg("Analyzer disabled")
 		return nil, nil, nil
 	}
-	localization, err := localizationConfig(cfg)
+	// Only the agent that registered an RNIC with this controller states
+	// localization evidence for it.
+	localization, err := localizationConfig(cfg, svc.HoldsRNIC)
 	if err != nil {
 		return nil, nil, err
-	}
-	if localization != nil {
-		// Only the agent that registered an RNIC states evidence for it.
-		localization.VerifySource = svc.HoldsRNIC
 	}
 
 	var provider *sdkmetric.MeterProvider
@@ -375,8 +373,10 @@ func setupAnalyzer(cfg *config.ControllerConfig, svc *controller.ControllerServi
 
 // localizationConfig returns the fault localization settings, or nil when
 // localization is disabled. It reads the topology file when one is
-// configured.
-func localizationConfig(cfg *config.ControllerConfig) (*analyzer.LocalizationConfig, error) {
+// configured. verifySource reports whether an RNIC is registered to an
+// agent; the localizer takes a path summary as evidence only from the agent
+// that holds the summary's source RNIC.
+func localizationConfig(cfg *config.ControllerConfig, verifySource func(agentID, sourceGID string) bool) (*analyzer.LocalizationConfig, error) {
 	if !cfg.AnalyzerLocalizationEnabled {
 		return nil, nil
 	}
@@ -385,6 +385,7 @@ func localizationConfig(cfg *config.ControllerConfig) (*analyzer.LocalizationCon
 		BaselineLossRatio: cfg.AnalyzerLocalizationBaselineLossRatio,
 		MinConfidence:     cfg.AnalyzerLocalizationMinConfidence,
 		MaxPathsPerWindow: cfg.AnalyzerLocalizationMaxPathsPerWindow,
+		VerifySource:      verifySource,
 	}
 	if path := cfg.AnalyzerLocalizationTopologyFile; path != "" {
 		topo, err := analyzer.LoadTopologyFile(path)

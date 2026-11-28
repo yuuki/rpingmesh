@@ -4,6 +4,30 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- Opt-in ECMP path healing advice for traced service flows (#146). With
+  `path_healing_enabled: true` (and service tracing), the agent judges the
+  path of every traced flow per flow label and, when the path stays
+  degraded for `path_healing_degraded_windows` windows, publishes an
+  advisory on a Unix socket (`path_healing_socket_path`, default
+  `/run/rpingmesh/path-healing.sock`) as newline-delimited JSON: `steer`
+  with flow labels to the same remote RNIC that were healthy over the same
+  windows, or `none` with the reason. To find alternates, the agent probes
+  `path_healing_candidate_labels` extra flow labels toward the remote RNIC
+  of a degraded flow, at up to
+  `path_healing_candidate_probe_rate_per_second` per RNIC. The agent only
+  advises: the owner of the queue pair (an NCCL net plugin, a host daemon)
+  moves the flow. The event stream is a versioned compatibility contract;
+  `docs/path-healing.md` describes every field, the fourteen
+  `path_healing_*` keys, the nine `rpingmesh.agent.path_healing_*` metrics
+  and how to write a consumer, and `docs/examples/path_healing_consumer.py`
+  is a minimal one. The hardened systemd unit needs the example drop-in
+  `40-path-healing.conf` for the socket's directory. The feature is off by
+  default and then changes nothing. It has not been validated on RDMA
+  hardware; `docs/design/ecmp-path-healing.md` lists the limits, among them
+  a delay of 2 to 2.5 minutes between a path failure and the advisory.
+
 ### Removed
 
 - The archived previous implementation under `legacy/` (a separate Go

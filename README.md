@@ -118,6 +118,7 @@ against its own thresholds.
 | `cmd/` | Agent and controller entry points (cobra CLIs) |
 | `internal/agent/` | Prober, Responder, ClusterMonitor, analysis reporter, watchdog, service monitor |
 | `internal/agent/servicetrace/` | eBPF tracer of application queue pairs (program source under `bpf/`, compiled objects committed) and the connection table |
+| `internal/agent/pathheal/` | Opt-in ECMP path healing advice: decision engine, event format and Unix socket publisher |
 | `internal/controller/` | gRPC service, RNIC registry (rqlite or PostgreSQL), pinglist generation, analyzer |
 | `internal/probe/` | Probe results, RTT calculation, per-path aggregation, rate limiting |
 | `internal/rdmabridge/` | Cgo bindings to librdmabridge |
@@ -132,6 +133,7 @@ against its own thresholds.
 | `scripts/topology/` | Read-only tools for multi-rail ToR maps and QoS (`traffic_class`) facts |
 | `e2e/` | End-to-end tests (Docker, soft-RoCE) |
 | `docs/design/` | Design documents |
+| `docs/path-healing.md`, `docs/examples/` | Path healing event stream: user and consumer documentation, example consumer |
 
 The Go module is `github.com/yuuki/rpingmesh`. It was previously
 `github.com/yuuki/rpingmesh/rebuild`; there is no compatibility shim for the
@@ -386,6 +388,28 @@ Besides the regular refresh, the ClusterMonitor refreshes early when a
 pinglist comes back empty or when every probe to a target keeps timing out
 (for example, a restarted peer with a new QPN). Early refreshes back off from
 30 s up to `pinglist_update_interval_sec`.
+
+**Path healing** (opt-in; see [Path healing](#path-healing) and
+[`docs/path-healing.md`](docs/path-healing.md))
+
+| Key | Default | Description |
+|-----|---------|-------------|
+| `path_healing_enabled` | `false` | Publish advisories for traced service flows whose ECMP path is degraded, on a local Unix socket. Requires `service_tracing_enabled` |
+| `path_healing_socket_path` | `/run/rpingmesh/path-healing.sock` | Unix stream socket of the advisories. Its directory must belong to the agent's user or root and be writable by nobody else |
+| `path_healing_socket_mode` | `"0660"` | Permission bits of the socket, as a quoted octal string |
+| `path_healing_window_sec` | `10` | Evaluation window (5–300) |
+| `path_healing_degraded_windows` | `3` | Consecutive windows a flow must be degraded, and its alternates healthy, before an advisory (2–10) |
+| `path_healing_min_probes_per_window` | `5` | Probes a path needs in a window for that window to count (3–1000) |
+| `path_healing_loss_ratio_threshold` | `0.1` | Share of lost probes from which a window is degraded; at least two probes must be lost as well |
+| `path_healing_degraded_rtt_ns` | `500000` | Network RTT that degrades a window when at least half of its probes reach it; `0` disables the RTT criterion |
+| `path_healing_healthy_rtt_ns` | `250000` | Network RTT that no probe of a healthy window exceeds |
+| `path_healing_min_healthy_alternates` | `2` | Healthy alternate flow labels an advisory to steer needs (1–4) |
+| `path_healing_cooldown_sec` | `300` | Least time between two advisories for one flow; a degraded flow label is not offered as an alternate for as long (60–86400) |
+| `path_healing_candidate_labels` | `4` | Extra flow labels probed toward the remote RNIC of a degraded flow (0–16; `0` disables candidate probing) |
+| `path_healing_candidate_probe_rate_per_second` | `100` | Aggregate rate of those probes per RNIC |
+| `path_healing_max_paths` | `4096` | Bound on the tracked paths (local RNIC, remote RNIC, flow label) |
+
+The ranges are checked only with `path_healing_enabled: true`.
 
 **RDMA**
 
@@ -954,6 +978,15 @@ sudo systemctl daemon-reload && sudo systemctl restart rpingmesh-agent.service
 Without the capabilities the agent logs `permission denied loading eBPF
 programs` at startup and keeps probing without service tracing.
 
+Path healing (`path_healing_enabled: true`) serves its advisories on a Unix
+socket under `/run/rpingmesh`, which the hardened unit cannot create. The
+drop-in `packaging/systemd/rpingmesh-agent.service.d/40-path-healing.conf`
+adds that directory (`RuntimeDirectory=rpingmesh`, mode 0750) and needs no
+capability. It is shipped as an example like the others. Without it the
+agent logs `Path healing is enabled but could not start` and keeps probing.
+See [`docs/path-healing.md`](docs/path-healing.md#access) for who can then
+read the socket.
+
 Existing mlx5 connections can also be recovered from the driver's raw QP
 dump when `CAP_NET_ADMIN` is available. The separate optional example
 `packaging/systemd/rpingmesh-agent.service.d/20-qp-recovery.conf` grants that
@@ -1116,6 +1149,15 @@ With `service_tracing_enabled`, the agent also exports:
 | `rpingmesh.agent.service_flows` | Gauge | Distinct traced flows of a local RNIC, by `source_rdma_device`, optional `service`, and `state` (`probed`, or `unresolved` when the remote RNIC has no registered agent) |
 | `rpingmesh.agent.service_trace_events_total` | Counter | Queue pair lifecycle events, by `kind` (`create`, `connect`, `reset`, `destroy`, `context_close`, `unknown_qp`) |
 | `rpingmesh.agent.service_trace_dropped_total` | Counter | Events lost before reaching the connection table, by `reason` (`ring_buffer`, `parse`, `decode`) |
+
+With `path_healing_enabled`, the agent also exports nine
+`rpingmesh.agent.path_healing_*` metrics: whether the event socket is
+listening, the connected consumers, the tracked paths, flows and candidate
+labels per `source_rdma_device`, evaluated and incomplete windows,
+advisories by `source_tor`, `target_tor` and `outcome`, event deliveries and
+unusable probe results. [`docs/path-healing.md`](docs/path-healing.md#metrics)
+lists them. The probes path healing sends to candidate flow labels are
+counted in no probe metric.
 
 Probe metrics carry these attributes:
 
@@ -1514,6 +1556,47 @@ its result is recorded once per distinct service, including send failures
 and timeouts. Consequently, summing over `service` can count a shared flow
 more than once, but does not increase the service probe rate.
 
+### Path healing
+
+Service tracing shows that the ECMP path of an application flow is losing
+packets or is slow, and the flow keeps using it. Path healing (opt-in,
+`path_healing_enabled`) tells the owner of the queue pair which flow labels
+to the same remote RNIC are healthy, so that it can move the flow.
+
+The agent judges every traced flow per (local RNIC, remote RNIC, flow label)
+in windows of `path_healing_window_sec`. When a window of a flow is
+degraded, the agent probes a few extra flow labels toward the same remote
+RNIC. When the flow stayed degraded for `path_healing_degraded_windows`
+windows, it publishes an advisory on a Unix socket as one line of JSON:
+`steer`, with the labels that were healthy over the same windows, or `none`,
+with the reason. A consumer (an NCCL net plugin, a host daemon) reads the
+socket. See [`docs/path-healing.md`](docs/path-healing.md) for the event
+format and how to write a consumer.
+
+Four properties shape it:
+
+- **The agent only advises.** No supported kernel or library interface lets
+  one process change the path of another process's queue pair, so the agent
+  never touches one. The owner reconnects with another flow label or, on
+  mlx5, calls `mlx5dv_modify_qp_udp_sport`.
+- **Unknown is not healthy.** A path has a verdict for a window only with
+  enough probes and when no probe result of the RNIC is missing for that
+  window. A lost probe is reported up to 41 s after it was sent, so windows
+  are placed by send time and evaluated 45 s after they end. An advisory
+  therefore comes 2 to 2.5 minutes after a path failed.
+- **Advice needs a pattern.** Alternates must be healthy in the same windows,
+  between the same two RNICs. When every label is degraded, or loss is
+  scattered over the labels instead of following the ECMP hash, the fault is
+  not one ECMP member and the advisory says `none`.
+- **A consumer cannot slow the agent.** Every hop from the prober to a
+  consumer is a non-blocking send into a bounded queue; a slow consumer
+  misses advisories and is told how many.
+
+The design, the investigation of changing queue pairs from the agent, and
+the limits are in
+[`docs/design/ecmp-path-healing.md`](docs/design/ecmp-path-healing.md). The
+feature has not been validated on RDMA hardware.
+
 ### Staleness in the registry
 
 The `rnics` table records each RNIC's last registration as
@@ -1633,6 +1716,14 @@ acceptable; GIDs and other destination-RNIC identities are not.
   needs a kernel with BTF (`/sys/kernel/btf/vmlinux`), BPF ring buffers
   (Linux 5.8) and `CAP_BPF`/`CAP_PERFMON`; otherwise the agent runs without
   it. See [the design](docs/design/ebpf-service-tracing.md).
+- **Path healing is advice, and unvalidated on hardware.** The agent
+  publishes which flow labels are healthy; it does not move a flow, takes 2
+  to 2.5 minutes to advise at the defaults, does not judge flows with fewer
+  probes per window than the configured minimum, and does not detect
+  low-rate loss on one ECMP member with the default thresholds. It rests on
+  the assumption that a probe with a flow label takes the path of a queue
+  pair with that label. See
+  [the design](docs/design/ecmp-path-healing.md#limits).
 - **No recovery from RNIC failures at runtime.** If a device fails or
   disappears after startup, its Prober and Responder stop working until the
   agent restarts. See [the design](docs/design/rnic-runtime-reinit.md).

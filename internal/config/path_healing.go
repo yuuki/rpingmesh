@@ -69,7 +69,7 @@ const (
 	MaxPathHealingCandidateRate   = 10000
 	MinPathHealingMaxPaths        = 16
 	// The engine's memory and the work of one window grow with the tracked
-	// paths. At this bound they were measured at 95 MiB and under half a
+	// paths. At this bound they were measured at 98 MiB and under half a
 	// second (see docs/design/ecmp-path-healing.md, "Bounds").
 	MaxPathHealingMaxPaths = 65536
 	// MaxPathHealingSocketPathLen is the longest Unix socket path the kernel

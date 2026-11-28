@@ -289,6 +289,7 @@ treat unknown `reason`, `cause` and `origin` values as opaque text.
 
 Fields added since the first version of the format: `truncated` in `hello`
 and `advisory`. A consumer treats a message without it as not truncated.
+Values added since then: `path_table_full` for `reason`.
 
 A change that breaks these rules increments `version`. A consumer must check
 `version` in the `hello` message and disconnect when it is not the one it
@@ -349,7 +350,18 @@ Things an advisory does not promise:
   neither does a flow on one of the labels the steer offered: a consumer
   that followed the advice is not steered again at once when its new path
   degrades too. A flow that was not moved and stays degraded gets another
-  `steer` after the cool-down.
+  `steer` after the cool-down. The price: when the new path fails for
+  another reason within the cool-down, its advisory comes when the
+  cool-down is over (measured: 3 min 50 s to 5 min 50 s after the second
+  fault, instead of about 2 min), and so does the advisory of any other
+  flow on a label that the steer named.
+- A `none` starts no cool-down. A flow that cannot be steered gets a `none`
+  about every six minutes (at the default cool-down) for as long as it
+  stays degraded.
+- While the agent on the remote host restarts again and again, its host
+  gets little or no advice: every restart leaves the windows around it
+  without a verdict. With a restart every minute, no advisory came in an
+  hour of a real fault.
 - An alternate had no lost probe in the evaluated windows; `probes` says
   how many that were, about 28 for a candidate label. That does not rule
   out a path that loses a few percent of its packets.

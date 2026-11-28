@@ -573,8 +573,14 @@ log viewer that shows the event.
 - the service monitor has one more channel in its loop that nothing writes.
 
 What changed for every agent, whatever the setting: `ProbeResult` has two
-more fields, the prober stamps `SentAt` on every result, and the rate
-recomputation sets the (unused) candidate limiter. `path_healing_socket_mode`
+more fields, the prober stamps `SentAt` on every result, the rate
+recomputation sets the (unused) candidate limiter, and the probe scheduler
+checks per pass whether the pass spreads its probes. That check costs
+time: one scheduling decision took 92.8 ns with the change and 88.5 ns on
+`main` (medians of 100 alternating runs each with 64 pinglist targets and
+50 service flows, +4.3 ns or +4.8 %; the difference is real, p = 5e-8 in a
+Mann-Whitney test). It is small against the tens of microseconds that
+sending one probe takes. `path_healing_socket_mode`
 must be a quoted string even when the feature is off, because an unquoted
 `0660` means 432 or 660 depending on the YAML dialect.
 
@@ -629,15 +635,17 @@ as its socket does.
   (`TestNewFaultIsAdvisedAfterHoursOfAnOldOne`).
 - **Memory and time**, measured with one flow per destination and every
   probe lost, which is the worst case for both, on a shared four-core
-  machine:
+  machine (the slowest step of three runs):
 
   | Paths | Heap | Slowest engine step |
   |-------|------|---------------------|
-  | 4096 | 5.9 MiB | 20 ms |
-  | 16384 | 23.8 MiB | 103 ms |
-  | 65536 | 95.3 MiB | 446 ms |
+  | 4096 | 6.1 MiB | 12 ms |
+  | 16384 | 24.6 MiB | 70 ms |
+  | 65536 | 98.3 MiB | 293 ms |
 
-  That is 1.5 KiB per path, and the time grows with the number of paths.
+  That is 1.5 KiB per path, and the time grows with the number of paths
+  and with the load of the machine: an earlier measurement, while other
+  work ran on it, gave 446 ms for 65536 paths.
   With every flow on one destination, the bound of 256 labels keeps a step
   under 1 ms (`TestAdvanceCostAtThePathBound`). The first version compared
   every flow of a destination with every label of it: 2.3 s for 4096 flows
@@ -748,7 +756,9 @@ What follows is not validated, or known not to hold.
   simulated fabric in which the flow's member loses 12 %, another member
   8 % and six are clean, 5 of 136 steers named a label on one of the two
   lossy members among their alternates (`TestAlternateOnAMildlyLossyMember`,
-  20 flow-hours). The counts in the advisory are true
+  20 flow-hours). The review's simulation of one member with 8 % loss
+  found the same share in a larger sample: 111 of 2,083 steers (5.3 %)
+  named a label on that member. The counts in the advisory are true
   (`alternates[].probes`, none lost); they are a small sample.
 - **Partial loss on a member is advised late, sometimes with `none`
   first.** A label on a member that loses 30 % of its packets is degraded
@@ -784,8 +794,23 @@ What follows is not validated, or known not to hold.
 - **The cool-down follows labels, not connections.** The engine cannot see
   that a new flow is the connection it just advised; it puts the offered
   labels into the cool-down instead. A consumer that moves to a label that
-  was not offered gets no such protection, and an unrelated flow on an
-  offered label waits up to one cool-down for its own advice.
+  was not offered gets no such protection.
+- **The handed-on cool-down delays advice that is needed.** When the path a
+  flow moved to fails for another reason, its advisory waits for the end of
+  the cool-down: it came 5 min 50 s after a fault that began 30 s after the
+  move and 3 min 50 s after one that began 2 min 30 s after it, where a
+  flow without a cool-down gets it after about 2 min. Another flow of the
+  host whose label was only named as an alternate waits too: 4 min 30 s and
+  2 min 30 s in the same two cases, where it would get its advisory after
+  1 min 10 s (its alternates are measured already). The length of the
+  cool-down (`path_healing_cooldown_sec`) bounds the delay.
+- **A `none` starts no cool-down.** A flow that cannot be steered (its
+  destination is down) gets a `none` about every six minutes at the
+  default cool-down, for as long
+  as it stays degraded: 10.0 per flow and hour with 1 and with 16 such
+  flows, 8.2 with 180, and at most 23 messages in one engine step.
+  Candidate probing toward such a destination goes on for the whole time,
+  one turn after the other, within the candidate rate.
 - **Flows with few probes are never judged.** A traced flow gets
   `service_tracing_probe_rate_per_second / flows` probes per second. With
   the defaults (100 probes/s, 5 probes per 10 s window) the limit is 200
@@ -797,6 +822,13 @@ What follows is not validated, or known not to hold.
   unknown: usually one to two minutes, at most
   `pinglist_update_interval_sec`. A fault on a path to that destination in
   that time is not advised.
+- **A peer agent that restarts again and again suppresses the advice for
+  its host.** Every restart makes the windows around it unknown. With the
+  flow's ECMP member failed for an hour and the peer's agent restarting
+  every three minutes, the first steer came 3 min 55 s after the fault
+  (2 min 15 s without restarts) and 4 steers came in the hour instead of
+  10. With a restart every minute no advisory came in the hour, although
+  the fault was real.
 - **A destination that the pinglist and service tracing resolve
   differently is not judged at all.** When the two keep different queue
   pair numbers for a destination (a stale record at the controller, two
@@ -820,7 +852,11 @@ What follows is not validated, or known not to hold.
   hole. The prober logs the target at error level.
 - **Evaluation needs the engine goroutine to run about once per window.**
   If it is starved for longer than the rings hold, the affected windows get
-  no verdict.
+  no verdict. After a shorter stall (30 to 50 s) the probe counts of an
+  advisory can be one window short: the slot of its oldest window was
+  given to a new window after the verdict was taken and before the counts
+  were added up. The review found it in 1 of 2,799 steers; the decision of
+  that steer was right.
 - **The systemd drop-in was not run under systemd** in this work.
   `systemd-analyze verify` (systemd 255) accepts the unit with it; that the
   directory stays across a restart with `RuntimeDirectoryPreserve=yes` is
@@ -854,13 +890,15 @@ What follows is not validated, or known not to hold.
   restart of the peer's agent in 252 timings; the delay for 1, 25, 100 and
   190 destinations; the cost and the behaviour at the path bounds; a
   destination that is down for three hours, and a new fault after twenty
-  destinations were down for 1 h 45 min.
+  destinations were down for 1 h 45 min; the requests to resolve for 1 to
+  150 destinations behind a failed member.
 - `rules_test.go`, `responder_test.go`: single rules with results fed by
   hand: the verdict of a window case by case, the runs of windows, rule 3,
   a result missing between two windows, the sequence wrap within a window,
   the budget of 128 advisories and their numbering, the order of the
-  alternates, the comparable responder, the requests to resolve, and what
-  keeps a path in the table and what drops it.
+  alternates, the comparable responder, the requests to resolve case by
+  case, what keeps a path in the table and what drops it, and the count of
+  destinations without a verdict.
 - `event_test.go`, `fuzz_test.go`: golden bytes of every message type
   (`testdata/*.json`), field names, the limits, every string field cleaned
   and cut, the truncation mark, a message of an agent without the mark, the
@@ -870,8 +908,9 @@ What follows is not validated, or known not to hold.
   consumer on the real socket: stalled, slow, absent, disconnecting,
   writing and several consumers; permissions, the directories above the
   socket, symbolic links and existing paths; the spacing of accepts and the
-  limit of the connection log; the warning about incomplete windows; an
-  end-to-end run; the documented Python example and `socat` command.
+  limit of the connection log; the warnings about incomplete windows and
+  about destinations without a verdict; an end-to-end run; the documented
+  Python example and `socat` command.
 - `internal/agent`: the candidate pass and its spread
   (`prober_healing_test.go`), the wiring (`path_healing_test.go`: disabled
   changes nothing, path healing follows the tracer, runs from creation and

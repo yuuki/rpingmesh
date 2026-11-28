@@ -697,6 +697,9 @@ func (e *Engine) decide(rn *rnicState, pair *pairState, p *pathState, idx int64,
 		UntilUnixMs: now.Add(-now.Sub(e.windowEnd(idx))).UnixMilli(),
 	}
 	var alternates []Alternate
+	// ports holds the UDP source ports already taken: the flow's own and
+	// those of the alternates chosen so far.
+	ports := map[uint16]bool{sport: true}
 	for _, q := range pair.sortedPaths() {
 		if q == p || !e.measured(q) {
 			continue
@@ -709,12 +712,17 @@ func (e *Engine) decide(rn *rnicState, pair *pairState, p *pathState, idx int64,
 			ev.MixedLabels++
 		default:
 			ev.HealthyLabels++
-			// Same UDP source port: the same path on a fabric that hashes
-			// the 5-tuple. Degraded within the cool-down: offering it would
-			// send a consumer back to a path it was just told to leave.
-			if UDPSourcePort(q.label) == sport || (q.lastDegraded >= 0 && idx-q.lastDegraded <= e.cooldownWins) {
+			// A label with the UDP source port of the flow, or of an
+			// alternate already chosen, is the same path on a fabric that
+			// hashes the 5-tuple: it is no further alternate. A label that
+			// was degraded within the cool-down is not offered either:
+			// that would send a consumer back to a path it was just told
+			// to leave.
+			port := UDPSourcePort(q.label)
+			if ports[port] || (q.lastDegraded >= 0 && idx-q.lastDegraded <= e.cooldownWins) {
 				continue
 			}
+			ports[port] = true
 			alternates = append(alternates, e.alternate(q, idx))
 		}
 	}

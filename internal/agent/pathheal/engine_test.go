@@ -290,6 +290,50 @@ func TestAlternates_SameWindowsSameEndpoints(t *testing.T) {
 	}
 }
 
+// Two healthy labels that fold to one UDP source port are one path, so they
+// are one alternate. An advisory never lists a port twice.
+func TestAlternates_SameUDPSourcePortCountsOnce(t *testing.T) {
+	bad, good := labelOn(2, 0, 0), labelOn(2, 1, 0)
+	twin := good ^ (1 << 14) ^ 1
+	if UDPSourcePort(twin) != UDPSourcePort(good) || twin == good {
+		t.Fatalf("test labels %#x and %#x do not share a port", good, twin)
+	}
+	for _, tc := range []struct {
+		minHealthy int
+		want       string
+	}{
+		{1, AdviceSteer + "/" + ReasonHealthyAlternates},
+		{2, AdviceNone + "/" + ReasonTooFewHealthyAlternates},
+	} {
+		cfg := testConfig()
+		cfg.CandidateLabels, cfg.MinHealthyAlternates = 0, tc.minHealthy
+		s := newSim(t, cfg)
+		for _, label := range []uint32{bad, good, twin} {
+			s.flow(srcA, dst1, label)
+		}
+		s.fabric = func(p probeInfo) outcome {
+			if p.label == bad && p.window >= 3 {
+				return lost
+			}
+			return ok
+		}
+		s.run(25)
+		if got := reasons(s.advisories); len(got) != 1 || got[0] != tc.want {
+			t.Fatalf("min %d alternates: advisories = %v, want [%s]", tc.minHealthy, got, tc.want)
+		}
+		a := s.advisories[0]
+		if a.Evidence.HealthyLabels != 2 {
+			t.Errorf("healthy labels = %d, want 2 (both labels are healthy)", a.Evidence.HealthyLabels)
+		}
+		if tc.minHealthy == 1 && len(a.Alternates) != 1 {
+			t.Errorf("alternates = %+v, want one for the shared port", a.Alternates)
+		}
+		if _, err := EncodeAdvisory(a); err != nil {
+			t.Errorf("the advisory does not encode: %v", err)
+		}
+	}
+}
+
 // A result that never arrives may be a lost probe. Without every result of a
 // window, no path of that RNIC is judged in it, so a path whose loss reports
 // were dropped is never offered as healthy.

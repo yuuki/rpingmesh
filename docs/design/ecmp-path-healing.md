@@ -154,8 +154,8 @@ verdict in each of those same windows (the *measured* labels) and advises
 
 1. At least `path_healing_min_healthy_alternates` measured labels were
    healthy in each of those windows, have a UDP source port different from
-   the flow's and from each other's, and were not degraded within the
-   cool-down.
+   the flow's and from each other's (labels that share a port count once),
+   and were not degraded within the cool-down.
 2. No measured label to that destination is mixed over those windows.
 3. Over all destinations of the local RNIC, the mixed paths do not outnumber
    the healthy ones.
@@ -310,7 +310,7 @@ most 8192 bytes each per consumer; accepts are spaced 10 ms apart.
 - `telemetry.WithPathHealing(false)` registers no instrument;
 - no prober gets `SetHealingProbeRate`, so the probe loop builds the same
   three passes;
-- the results fan-in does one more nil check per result.
+- the results fan-in does one nil check and one flag check more per result.
 
 What changed for every agent, whatever the setting: `ProbeResult` has two
 more fields, the prober stamps `SentAt` on every result, and the rate

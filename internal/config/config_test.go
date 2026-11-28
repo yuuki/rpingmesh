@@ -1177,6 +1177,77 @@ func TestRedactDatabaseURI(t *testing.T) {
 	}
 }
 
+// TestRedactDatabaseURI_AmbiguousForms checks strings that also read as a
+// keyword/value connection string of libpq and pgx, or whose scheme is not a
+// URI scheme: no reading of them may show a password.
+func TestRedactDatabaseURI_AmbiguousForms(t *testing.T) {
+	for _, tc := range []struct{ in, want, secret string }{
+		// Found by FuzzRedactDatabaseURI: "0=" is not a scheme, and pgx reads
+		// the string as keyword/value with password 0000.
+		{"0=:// password=0000", "(not shown)", "0000"},
+		// Keyword/value strings, with and without a "://" in a value.
+		{"host=db.example password=s3cret dbname=rpingmesh", "(not shown)", "s3cret"},
+		{"host=db.example options=-cx://y password=s3cret", "(not shown)", "s3cret"},
+		{"password=s3cret host=x://y", "(not shown)", "s3cret"},
+		{"password='s3 cret' host=x://y", "(not shown)", "s3 cret"},
+		{`password='a b\'s3cret' host=x://y`, "(not shown)", "s3cret"},
+		{`host=x://y password=a\ s3cret`, "(not shown)", "s3cret"},
+		// A valid scheme, then a second pair after whitespace or a quote.
+		{"x://y password=s3cret", "x://(not shown)", "s3cret"},
+		{"x://y\tpassword=s3cret", "x://(not shown)", "s3cret"},
+		{"x://y\npassword=s3cret", "x://(not shown)", "s3cret"},
+		{"x://y='z'password=s3cret", "x://(not shown)", "s3cret"},
+		{"POSTGRES://db.example password=s3cret", "POSTGRES://(not shown)", "s3cret"},
+		{"postgres://db.example/rpingmesh password=s3cret", "postgres://(not shown)", "s3cret"},
+		{"postgres://db.example/rpingmesh?sslmode=disable password=s3cret", "postgres://(not shown)", "s3cret"},
+		{"http://rq:s3cret@rqlite.example:4001 password=s3cret", "http://(not shown)", "s3cret"},
+		// Malformed URIs: a space or a quote in the user information.
+		{"postgres://rpm:s3 cret@db.example/rpingmesh", "postgres://(not shown)", "s3 cret"},
+		{"postgres://rpm:it's3cret@db.example/rpingmesh", "postgres://(not shown)", "s3cret"},
+		{"postgres://rpm: s3cret@db.example/rpingmesh", "postgres://(not shown)", "s3cret"},
+		// Not a URI scheme before "://".
+		{"://rpm:s3cret@db.example/rpingmesh", "(not shown)", "s3cret"},
+		{"1postgres://rpm:s3cret@db.example/rpingmesh", "(not shown)", "s3cret"},
+		{"post gres://rpm:s3cret@db.example/rpingmesh", "(not shown)", "s3cret"},
+		{"pg=x://rpm:s3cret@db.example/rpingmesh", "(not shown)", "s3cret"},
+		{"", "(not shown)", ""},
+	} {
+		got := RedactDatabaseURI(tc.in)
+		if got != tc.want {
+			t.Errorf("RedactDatabaseURI(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+		if tc.secret != "" && strings.Contains(got, tc.secret) {
+			t.Errorf("RedactDatabaseURI(%q) leaks the password %q: %q", tc.in, tc.secret, got)
+		}
+	}
+}
+
+// TestRedactDatabaseURI_URIForms checks the URI forms the controller accepts:
+// the host, the port, the database and the other parameters stay readable.
+func TestRedactDatabaseURI_URIForms(t *testing.T) {
+	for _, tc := range []struct{ in, want string }{
+		{"postgres://", "postgres://"},
+		{"POSTGRES://rpm:s3cret@db.example/rpingmesh", "POSTGRES://rpm:xxxxx@db.example/rpingmesh"},
+		{"postgresql://rpm:s3cret@db.example:5433/rpingmesh?sslmode=verify-full", "postgresql://rpm:xxxxx@db.example:5433/rpingmesh?sslmode=verify-full"},
+		{"postgres://rpm:@db.example/rpingmesh", "postgres://rpm:xxxxx@db.example/rpingmesh"},
+		{"postgres://:s3cret@db.example/rpingmesh", "postgres://:xxxxx@db.example/rpingmesh"},
+		{"postgres://rpm:s3cret@db.example/rpingmesh?password=s3cret2&sslpassword=s3key", "postgres://rpm:xxxxx@db.example/rpingmesh?password=xxxxx&sslpassword=xxxxx"},
+		{"postgres://db.example/rpingmesh?SSLPASSWORD=s3key&application_name=rpm", "postgres://db.example/rpingmesh?SSLPASSWORD=xxxxx&application_name=rpm"},
+		{"postgres://db.example/rpingmesh?password", "postgres://db.example/rpingmesh?password=xxxxx"},
+		{"postgres://db.example/rpingmesh?password=s3=cret", "postgres://db.example/rpingmesh?password=xxxxx"},
+		{"postgres://db.example?password=s3cret", "postgres://db.example?password=xxxxx"},
+		{"postgres://%2Fvar%2Frun%2Fpostgresql/rpingmesh?user=rpm&password=s3%63ret", "postgres://%2Fvar%2Frun%2Fpostgresql/rpingmesh?user=rpm&password=xxxxx"},
+		{"http://rq@rqlite.example:4001", "http://rq@rqlite.example:4001"},
+		{"https://rq:s3cret@rqlite.example:4001/?level=strong&timeout=5", "https://rq:xxxxx@rqlite.example:4001/?level=strong&timeout=5"},
+		{"http://rq:s3cret@rqlite.example:4001?disableClusterDiscovery=true", "http://rq:xxxxx@rqlite.example:4001?disableClusterDiscovery=true"},
+	} {
+		got := RedactDatabaseURI(tc.in)
+		if got != tc.want {
+			t.Errorf("RedactDatabaseURI(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
 // TestControllerConfig_ValidateRedactsDatabaseURI checks that a rejected
 // database_uri is quoted without its password.
 func TestControllerConfig_ValidateRedactsDatabaseURI(t *testing.T) {
@@ -1185,6 +1256,10 @@ func TestControllerConfig_ValidateRedactsDatabaseURI(t *testing.T) {
 		"http://rq:s3cret@/db",
 		"http://rq:s3%cret@rqlite.example:4001",
 		"mysql://rpm:s3%cret@db.example/rpingmesh",
+		// Keyword/value strings, which the controller does not accept.
+		"host=db.example options=-cx://y password=s3cret",
+		"x://y password=s3cret",
+		"http://rq@rqlite.example:4001 password=s3cret",
 	} {
 		c := validControllerConfig()
 		c.DatabaseURI = uri

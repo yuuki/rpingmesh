@@ -439,6 +439,29 @@ func databaseURIScheme(uri string) string {
 // PostgreSQL's password and the passphrase of its client key.
 var redactedQueryParams = []string{"password", "sslpassword"}
 
+// keywordValueSeparators are the bytes that can end a value of a
+// keyword/value connection string and so start another pair: the whitespace
+// of libpq and pgx, and the single quote that closes a quoted value.
+const keywordValueSeparators = " \t\n\v\f\r'"
+
+// isURIScheme reports whether s is a URI scheme as RFC 3986 defines it: a
+// letter followed by letters, digits, '+', '-' or '.'.
+func isURIScheme(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case 'a' <= c && c <= 'z', 'A' <= c && c <= 'Z':
+		case i > 0 && ('0' <= c && c <= '9' || c == '+' || c == '-' || c == '.'):
+		default:
+			return false
+		}
+	}
+	return true
+}
+
 // RedactDatabaseURI returns uri with its passwords replaced by "xxxxx", for
 // logs and error messages: the password of the user information and the
 // values of the password and sslpassword query parameters.
@@ -450,11 +473,23 @@ var redactedQueryParams = []string{"password", "sslpassword"}
 // '#' remains after the user information, the parsers may disagree on where
 // the password ends (an unescaped '/' in it, say), so only the scheme is
 // shown; of a string without a scheme, nothing is.
+//
+// A string can also read as a keyword/value connection string of libpq and
+// pgx (host=db.example password=s3cret), which has no scheme and in which
+// "://" can appear inside a value. Such a string either has no valid URI
+// scheme before its first "://" (the text there holds a '=' or a space), or
+// it separates its pairs with whitespace or a quoted value. So a string is
+// read as a URI only when the text before "://" is a URI scheme (RFC 3986)
+// and the string has no whitespace and no single quote, which a valid URI
+// does not hold unescaped; otherwise only a valid scheme is shown.
 func RedactDatabaseURI(uri string) string {
 	const mask = "xxxxx"
 	scheme, rest, ok := strings.Cut(uri, "://")
-	if !ok {
+	if !ok || !isURIScheme(scheme) {
 		return "(not shown)"
+	}
+	if strings.ContainsAny(rest, keywordValueSeparators) {
+		return scheme + "://(not shown)"
 	}
 	var b strings.Builder
 	b.WriteString(scheme + "://")

@@ -1211,6 +1211,26 @@ func TestRedactDatabaseURI_AmbiguousForms(t *testing.T) {
 		{"http://?@&password=s3cret", "http://(not shown)", "s3cret"},
 		{"http://?password=s3cret@rqlite.example:4001", "http://(not shown)", "s3cret"},
 		{"postgres://rpm:?x@db.example/rpingmesh?password=s3cret", "postgres://(not shown)", "s3cret"},
+		// "@host" forgotten: the password reads as a port that is not digits.
+		{"postgres://rpm:s3cret", "postgres://(not shown)", "s3cret"},
+		{"postgres://rpm:s3cret/rp", "postgres://(not shown)", "s3cret"},
+		{"postgres://rpm:s3cret?sslmode=disable", "postgres://(not shown)", "s3cret"},
+		{"http://rq:s3cret", "http://(not shown)", "s3cret"},
+		{"postgres://db1.example:5432,rpm:s3cret/rp", "postgres://(not shown)", "s3cret"},
+		{"postgres://rpm:s3:5432/rp", "postgres://(not shown)", "rpm:s3"},
+		{"postgres://[2001:db8::1]:s3cret/rp", "postgres://(not shown)", "s3cret"},
+		{"postgres://[2001:db8::1]s3cret/rp", "postgres://(not shown)", "s3cret"},
+		{"postgres://[2001:db8::s3cret/rp", "postgres://(not shown)", "s3cret"},
+		{"postgres://rpm:pw@db.example:s3cret/rp", "postgres://(not shown)", "s3cret"},
+		// A password= outside the query parameters.
+		{"postgres://rpm:s3cret@db.example/rp;password=s3cret", "postgres://(not shown)", "s3cret"},
+		{"postgres://db.example/rp&password=s3cret", "postgres://(not shown)", "s3cret"},
+		{"postgres://db.example/password=s3cret", "postgres://(not shown)", "s3cret"},
+		{"postgres://db.example/rp?options=x;PASSWORD=s3cret", "postgres://(not shown)", "s3cret"},
+		{"postgres://db.example/rp?sslmode=disable;sslpassword=s3cret", "postgres://(not shown)", "s3cret"},
+		{"postgres://password=s3cret@db.example/rp", "postgres://(not shown)", "s3cret"},
+		{"postgres://db.example/rp?application_name=password=s3cret", "postgres://(not shown)", "s3cret"},
+		{"postgres://db.example/rp?password=xxxxxs3cret", "postgres://db.example/rp?password=xxxxx", "s3cret"},
 		// Not a URI scheme before "://".
 		{"://rpm:s3cret@db.example/rpingmesh", "(not shown)", "s3cret"},
 		{"1postgres://rpm:s3cret@db.example/rpingmesh", "(not shown)", "s3cret"},
@@ -1246,6 +1266,17 @@ func TestRedactDatabaseURI_URIForms(t *testing.T) {
 		{"http://rq@rqlite.example:4001", "http://rq@rqlite.example:4001"},
 		{"https://rq:s3cret@rqlite.example:4001/?level=strong&timeout=5", "https://rq:xxxxx@rqlite.example:4001/?level=strong&timeout=5"},
 		{"http://rq:s3cret@rqlite.example:4001?disableClusterDiscovery=true", "http://rq:xxxxx@rqlite.example:4001?disableClusterDiscovery=true"},
+		// Ports that are decimal digits or empty, in every host form.
+		{"postgres://db.example:5432/rpingmesh", "postgres://db.example:5432/rpingmesh"},
+		{"postgres://db.example:/rpingmesh", "postgres://db.example:/rpingmesh"},
+		{"postgres://db1.example:5432,db2.example:5433,db3.example/rpingmesh", "postgres://db1.example:5432,db2.example:5433,db3.example/rpingmesh"},
+		{"postgres://rpm:s3cret@db1.example:5432,db2.example:5433/rpingmesh", "postgres://rpm:xxxxx@db1.example:5432,db2.example:5433/rpingmesh"},
+		{"postgres://[2001:db8::1]/rpingmesh", "postgres://[2001:db8::1]/rpingmesh"},
+		{"postgres://[2001:db8::1]:5432,[2001:db8::2]/rpingmesh?sslmode=verify-full", "postgres://[2001:db8::1]:5432,[2001:db8::2]/rpingmesh?sslmode=verify-full"},
+		{"postgres://192.0.2.10:5432?dbname=rpingmesh", "postgres://192.0.2.10:5432?dbname=rpingmesh"},
+		{"postgres:///rpingmesh?host=%2Fvar%2Frun%2Fpostgresql", "postgres:///rpingmesh?host=%2Fvar%2Frun%2Fpostgresql"},
+		{"postgres://db.example/rpingmesh?password=s3cret&sslpassword=s3key&sslmode=verify-full", "postgres://db.example/rpingmesh?password=xxxxx&sslpassword=xxxxx&sslmode=verify-full"},
+		{"http://localhost:4001/", "http://localhost:4001/"},
 	} {
 		got := RedactDatabaseURI(tc.in)
 		if got != tc.want {
@@ -1266,6 +1297,9 @@ func TestControllerConfig_ValidateRedactsDatabaseURI(t *testing.T) {
 		"host=db.example options=-cx://y password=s3cret",
 		"x://y password=s3cret",
 		"http://rq@rqlite.example:4001 password=s3cret",
+		// "@host" forgotten.
+		"http://rq:s3cret",
+		"http://rq:s3cret/db",
 	} {
 		c := validControllerConfig()
 		c.DatabaseURI = uri

@@ -252,4 +252,16 @@ func TestParseTopology_ShippedFiles(t *testing.T) {
 	if topo.Tors() != 2 {
 		t.Errorf("generated topology lists %d ToRs, want 2", topo.Tors())
 	}
+
+	// A group name outside the Basic Multilingual Plane: the script writes
+	// the character itself (as two \u escapes it would not be read as one).
+	topo, err = LoadTopologyFile(filepath.Join(root, "scripts", "topology", "testdata", "topology-unicode.yaml"))
+	if err != nil {
+		t.Fatalf("scripts/topology/testdata/topology-unicode.yaml: %v", err)
+	}
+	for tor, rail := range map[string]string{"pod-\U0001F6F0-mlx5_0": "mlx5_0", "pod-\U0001F6F0-mlx5_1": "mlx5_1"} {
+		if facts, known := topo.Lookup(tor); !known || facts != (TorFacts{Rail: rail}) {
+			t.Errorf("generated topology with a non-BMP name: %q = %+v, %v; want rail %s", tor, facts, known, rail)
+		}
+	}
 }

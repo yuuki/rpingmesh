@@ -44,6 +44,7 @@ import csv
 import ipaddress
 import json
 import sys
+import unicodedata
 
 
 def ipv4_of(port):
@@ -173,17 +174,55 @@ def write_mapping(mapping, fmt):
             sys.stdout.write(f'  {dev}: "{tor}"\n')
 
 
+# The limits the controller puts on the names of a topology file
+# (internal/controller/analyzer/topology.go).
+MAX_TOPOLOGY_NAME_BYTES = 255
+RESERVED_TOR_ID = "unspecified"
+
+
+def topology_name_error(name):
+    """Why the controller would reject name in a topology file, or None."""
+    if len(name.encode("utf-8", "surrogatepass")) > MAX_TOPOLOGY_NAME_BYTES:
+        return f"is longer than {MAX_TOPOLOGY_NAME_BYTES} bytes"
+    if name != name.strip():
+        return "has leading or trailing whitespace"
+    if any(unicodedata.category(c) in ("Cc", "Cs") for c in name):
+        return "holds a control character or an unpaired surrogate"
+    return None
+
+
+def yaml_string(name):
+    """name as a double-quoted YAML string. A JSON string is one, except
+    that json.dumps writes a character outside the Basic Multilingual Plane
+    as two \\u escapes, which YAML does not read as one character: such
+    characters are written as they are. The Unicode line breaks are
+    escaped, because YAML folds them inside a quoted string."""
+    text = json.dumps(name, ensure_ascii=False)
+    for c in ("\u0085", "\u2028", "\u2029"):
+        text = text.replace(c, f"\\u{ord(c):04x}")
+    return text
+
+
 def write_topology(rails):
     """The controller's topology file (version 1): each ToR with its rail.
-    Names are written as JSON strings, which are YAML strings too, so a
-    subnet or a name that YAML would read as a number stays text."""
+    Names are written as quoted strings, so a subnet or a name that YAML
+    would read as a number stays text. A name the controller would reject
+    stops the script before anything is written: a file that the controller
+    refuses at startup is worse than none."""
+    for tor in sorted(rails):
+        for what, name in (("ToR ID", tor), ("rail", rails[tor])):
+            reason = topology_name_error(name)
+            if reason is None and what == "ToR ID" and name == RESERVED_TOR_ID:
+                reason = "is reserved for RNICs without a ToR"
+            if reason:
+                sys.exit(f"ERROR: {what} {name!r} {reason}: the controller rejects it in a topology file")
     sys.stdout.write(
         "# Topology facts for the controller (analyzer_localization_topology_file).\n"
         "# The ToR IDs are those of device_tor_ids. Where a rail has more than one\n"
         "# spine group, add spine_group to each ToR: the facts do not show it.\n"
         "version: 1\ntors:\n")
     for tor in sorted(rails):
-        sys.stdout.write(f"  {json.dumps(tor)}: {{rail: {json.dumps(rails[tor])}}}\n")
+        sys.stdout.write(f"  {yaml_string(tor)}: {{rail: {yaml_string(rails[tor])}}}\n")
 
 
 def write_summary(mapping, members, warnings):
@@ -226,6 +265,10 @@ def main():
     mapping, members, rails = map_rnics(args, allowed, groups, warnings)
     warnings.extend(consistency_warnings(members))
     if args.format == "topology":
+        # Names are written as they are, not as \u escapes: the file is UTF-8
+        # whatever the locale.
+        if hasattr(sys.stdout, "reconfigure"):
+            sys.stdout.reconfigure(encoding="utf-8")
         write_topology(rails)
     else:
         write_mapping(mapping, args.format)

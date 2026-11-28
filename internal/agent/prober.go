@@ -433,8 +433,10 @@ func (p *Prober) UpdateServiceTargets(targets []*controller_agent.PingTarget, se
 // SetHealingProbeRate enables the pass over the path-healing candidate
 // labels, capped at an aggregate of pps probes per second for this prober
 // and with passes at least interval apart. Like the service-tracing rate it
-// is an aggregate cap, and the self-protection multiplier scales it. Call it
-// before Start; without it the probe loop has no candidate pass.
+// is an aggregate cap, and the self-protection multiplier scales it. The
+// probes of a pass are spread over the interval with random gaps (see
+// sendPass.spaceOut). Call it before Start; without it the probe loop has
+// no candidate pass.
 func (p *Prober) SetHealingProbeRate(pps float64, interval time.Duration) {
 	p.rateMu.Lock()
 	p.healingRate.pps = pps
@@ -713,9 +715,35 @@ type sendPass struct {
 	next      int
 	notBefore time.Time
 	services  map[*controller_agent.PingTarget][]string
+	// gap and due spread the probes of a pass over the pass interval; only
+	// the path-healing candidate pass uses them (see spaceOut). gap is the
+	// mean time between two probes of the pass, 0 for a pass that its
+	// limiter alone paces, and due the earliest time of its next probe.
+	gap time.Duration
+	due time.Time
 }
 
 func (ps *sendPass) active() bool { return ps.next < len(ps.targets) }
+
+// spaceOut is called when the pass has sent a probe at now. For a pass with
+// a gap it draws the time until the pass's next probe between half the gap
+// and one and a half times the gap.
+//
+// Path healing compares the candidate labels of a destination with each
+// other and with the traced flow. Sent back to back once per interval, they
+// would all sample the network at the same instants: a burst of loss would
+// hit all of them or none, and loss that repeats with the pass interval
+// would hit them always or never, while the flow's own probes meet it at
+// its true rate. Random gaps spread the probes of a pass, which are already
+// in a random order, over the interval, and let their phase drift, so every
+// label samples the network at times of its own.
+func (ps *sendPass) spaceOut(now time.Time) {
+	if ps.gap <= 0 {
+		return
+	}
+	jitter := time.Duration(rand.Int63n(int64(ps.gap))) //nolint:gosec // G404: probe spacing, not security
+	ps.due = now.Add(ps.gap/2 + jitter)
+}
 
 // probeLoop sends one probe to every target per pass, with one pass per
 // pinglist type, and periodically expires pending probes whose ACKs never
@@ -775,6 +803,7 @@ func (p *Prober) probeLoop(ctx context.Context) {
 		target := pass.targets[pass.next]
 		pass.next++
 		p.reserveSend(pass.ptype, now)
+		pass.spaceOut(now)
 		if target == nil {
 			continue
 		}
@@ -840,6 +869,10 @@ func (p *Prober) nextSend(passes []sendPass, seen *seenGens, now time.Time) (*se
 			}
 			ps.next = 0
 			ps.notBefore = now.Add(p.passInterval(ps.ptype))
+			ps.gap = 0
+			if ps.ptype == pinglistHealingCandidate && len(ps.targets) > 0 {
+				ps.gap = p.passInterval(ps.ptype) / time.Duration(len(ps.targets))
+			}
 		}
 	}
 	seen.targets, seen.service, seen.healing = p.targetsGen, p.serviceGen, p.healingGen
@@ -870,7 +903,7 @@ func (p *Prober) nextSend(passes []sendPass, seen *seenGens, now time.Time) (*se
 			}
 			continue
 		}
-		w := p.sendDelay(ps.ptype, now)
+		w := max(p.sendDelay(ps.ptype, now), ps.due.Sub(now))
 		if best == nil || w < bestWait {
 			best, bestWait = ps, w
 		}

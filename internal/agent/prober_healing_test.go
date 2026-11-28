@@ -5,6 +5,7 @@ package agent
 
 import (
 	"fmt"
+	"sort"
 	"testing"
 	"time"
 
@@ -80,11 +81,12 @@ func TestHealingPass_RateAndInterval(t *testing.T) {
 		p.SetHealingProbeRate(20, time.Second)
 		p.UpdateHealingTargets(cand)
 		sends := simSchedule(t, p, dur, nil)
-		// One pass per second in a new random order: one probe per second
-		// and candidate, not evenly spaced.
+		// One pass per second in a new random order and with random gaps:
+		// about one probe per second and candidate (see
+		// TestHealingPass_SpreadsTheProbesOfAPass).
 		for _, tg := range cand {
-			if n := len(sends[tg.GetTargetGid()]); n < 19 || n > 21 {
-				t.Errorf("candidate %s: %d probes in %v, want ~20", tg.GetTargetGid(), n, dur)
+			if n := len(sends[tg.GetTargetGid()]); n < 16 || n > 21 {
+				t.Errorf("candidate %s: %d probes in %v, want 16 to 21", tg.GetTargetGid(), n, dur)
 			}
 		}
 		assertServiceRate(t, sends, svc, dur, 100)
@@ -113,6 +115,67 @@ func TestHealingPass_RateAndInterval(t *testing.T) {
 		sends := simSchedule(t, p, dur, nil)
 		assertServiceRate(t, sends, cand, dur, 10)
 	})
+}
+
+// TestHealingPass_SpreadsTheProbesOfAPass verifies that the candidate labels
+// are not probed back to back: the probes of a pass are at least half the
+// mean gap apart, every label is still probed about once per interval, and
+// the instants at which one label is probed drift over the whole interval
+// instead of repeating at one phase of it. Path healing compares the labels
+// of a destination, so they must not all sample the network at the same
+// instants, nor at instants that repeat with the interval.
+func TestHealingPass_SpreadsTheProbesOfAPass(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		candidates int
+		pps        float64
+	}{
+		{"4 candidates", 4, 100},
+		{"100 candidates", 100, 200},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const interval = time.Second
+			const dur = 400 * time.Second
+			cand := healingTargets(tc.candidates)
+			p := newSimProber(500*time.Millisecond, nil, nil)
+			p.SetHealingProbeRate(tc.pps, interval)
+			p.UpdateHealingTargets(cand)
+			sends := simSchedule(t, p, dur, nil)
+
+			var all []time.Time
+			for _, tg := range cand {
+				got := sends[tg.GetTargetGid()]
+				all = append(all, got...)
+				// About one probe per interval: a pass whose random gaps
+				// add up to less than the interval waits for it, one whose
+				// gaps add up to more is not made up for.
+				if rate := float64(len(got)) / dur.Seconds(); rate < 0.85 || rate > 1.0 {
+					t.Errorf("candidate %s: %.2f probes per interval, want 0.85 to 1", tg.GetTargetGid(), rate)
+				}
+				// The phase of the label's probes within the interval.
+				var buckets [10]int
+				for _, at := range got {
+					buckets[at.UnixNano()%int64(interval)*10/int64(interval)]++
+				}
+				for i, n := range buckets {
+					if share := float64(n) / float64(len(got)); share < 0.04 || share > 0.2 {
+						t.Errorf("candidate %s: %.0f%% of its probes fall into tenth %d of the interval, want about 10%%: %v",
+							tg.GetTargetGid(), 100*share, i, buckets)
+						break
+					}
+				}
+			}
+			sort.Slice(all, func(i, j int) bool { return all[i].Before(all[j]) })
+			gap := interval / time.Duration(tc.candidates)
+			closest := time.Hour
+			for i := 1; i < len(all); i++ {
+				closest = min(closest, all[i].Sub(all[i-1]))
+			}
+			if closest < gap/2 {
+				t.Errorf("two candidate probes were sent %v apart, want at least half the mean gap of %v", closest, gap)
+			}
+		})
+	}
 }
 
 // TestHealingPass_ChurnDoesNotStarveOtherPasses verifies that replacing the

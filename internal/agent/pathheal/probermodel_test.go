@@ -9,7 +9,9 @@ package pathheal_test
 //   - a service pass: one probe every 1/serviceRate, round-robin over the
 //     traced flows in a shuffled order, a pass at most every serviceInterval;
 //   - a candidate pass: a pass over the engine's candidate labels at most
-//     every candInterval, probes spaced 1/candRate apart;
+//     every candInterval, in a random order, with a random gap between two
+//     probes of half to one and a half times candInterval divided by the
+//     number of labels, and at least 1/candRate;
 //   - optional pinglist targets with a per-target rate and a label set;
 //   - a success is reported at once, a timeout at the first sweep (every 10 s)
 //     after the probe is older than 30 s.
@@ -88,6 +90,7 @@ type sim struct {
 	serviceInterval, candInterval time.Duration
 	svcNext, svcPassNotBefore     time.Duration
 	candNext, candPassNotBefore   time.Duration
+	candGap, candDue              time.Duration
 	svcPass                       []*simFlow
 	candPass                      []pathheal.Candidate
 	sweepPhase                    time.Duration
@@ -244,11 +247,13 @@ func (s *sim) step() {
 		s.candPass = append([]pathheal.Candidate(nil), s.candidates...)
 		s.rng.Shuffle(len(s.candPass), func(i, j int) { s.candPass[i], s.candPass[j] = s.candPass[j], s.candPass[i] })
 		s.candPassNotBefore = s.now + s.candInterval
+		s.candGap = s.candInterval / time.Duration(len(s.candPass))
 	}
-	if len(s.candPass) > 0 && s.now >= s.candNext {
+	if len(s.candPass) > 0 && s.now >= s.candNext && s.now >= s.candDue {
 		c := s.candPass[0]
 		s.candPass = s.candPass[1:]
 		s.candNext = s.now + time.Duration(float64(time.Second)/s.candRate)
+		s.candDue = s.now + s.candGap/2 + time.Duration(s.rng.Int63n(int64(s.candGap)))
 		s.send(simProbe{kind: kindCandidate, dst: c.TargetGID, qpn: c.TargetQPN, label: c.FlowLabel})
 	}
 	// Pinglist targets.

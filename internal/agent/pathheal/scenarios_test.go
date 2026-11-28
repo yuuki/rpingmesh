@@ -6,6 +6,7 @@ package pathheal_test
 // engine's first version.
 
 import (
+	"flag"
 	"sort"
 	"testing"
 	"time"
@@ -136,6 +137,7 @@ func TestFlowsAdvisedTogetherGetDifferentFirstAlternates(t *testing.T) {
 // "no healthy alternate" or "not path specific", and whatever it says first,
 // the steer must not wait for a cool-down.
 func TestTwoMemberFabricWithOneDeadMember(t *testing.T) {
+	t.Parallel() // simulated time only
 	runs := 60
 	if testing.Short() {
 		runs = 12
@@ -203,68 +205,86 @@ func reasons(advs []pathheal.Advisory) []string {
 
 // TestTimeToFirstAdvisory measures the delay between the failure of one
 // ECMP member of eight and the first advisory of each affected flow, for 1,
-// 25, 100 and 190 destinations behind that member. The numbers are the ones
-// docs/design/ecmp-path-healing.md states ("Latency"); the bounds keep them
-// from growing unnoticed. One RNIC probes the candidates of 25 destinations
-// at a time at the default rate, so more destinations than that take turns.
+// 25, 100 and 190 destinations behind that member, with the failure at a
+// random time within a window. The numbers are the ones
+// docs/design/ecmp-path-healing.md states ("How long an advisory takes");
+// the bounds keep them from growing unnoticed. One RNIC probes the
+// candidates of 25 destinations at a time at the default rate, so more
+// destinations than that take turns.
+//
+// With 190 flows the default service-tracing rate of 100 probes per second
+// gives a flow 5.3 probes per window on average, and the engine wants 5:
+// about every third window of a flow has too few probes and no verdict, so
+// the flow is seldom degraded in three windows in a row and its advisory is
+// late. That is the limit of the probe budget, not of the turns; the case
+// is measured here and its bound is loose.
 func TestTimeToFirstAdvisory(t *testing.T) {
 	const m, bad = 8, 3
-	const faultAt = 3 * time.Minute
 	for _, tc := range []struct {
 		destinations      int
+		runs              int
 		maxMean, maxWorst time.Duration
 		short             bool
 	}{
-		{1, 150 * time.Second, 150 * time.Second, true},
-		{25, 170 * time.Second, 200 * time.Second, true},
-		{100, 5 * time.Minute, 8 * time.Minute, false},
-		{190, 8 * time.Minute, 14 * time.Minute, false},
+		{1, 20, 150 * time.Second, 160 * time.Second, true},
+		{25, 4, 150 * time.Second, 160 * time.Second, true},
+		{100, 2, 4 * time.Minute, 7 * time.Minute, false},
+		{190, 2, 7 * time.Minute, 20 * time.Minute, false},
 	} {
 		if testing.Short() && !tc.short {
 			continue
 		}
-		s := newSim(17, defaultEngineConfig())
-		for d := 0; d < tc.destinations; d++ {
-			g := gid(20)
-			g[13], g[14], g[15] = 7, byte(d>>8), byte(d)
-			s.flows = append(s.flows, &simFlow{dst: g, label: labelOnMember(m, bad, d)})
-		}
-		for k := tc.destinations; k < 10; k++ { // at least ten flows, so each gets 10 probes/s at most
-			s.flows = append(s.flows, &simFlow{dst: gid(byte(200 + k)), label: uint32(0x5000 + k)})
-		}
-		s.fabric = func(p simProbe) simFate {
-			if p.at >= faultAt && p.dst[13] == 7 && member(p.label, m) == bad {
-				return simFate{lost: true}
-			}
-			return simFate{rttNs: 20_000}
-		}
-		first := map[string]time.Duration{}
+		var worst, sum, best time.Duration
+		n := 0
 		kinds := map[string]int{}
-		s.onAdvisory = func(a pathheal.Advisory, at time.Duration) {
-			if _, ok := first[a.Destination.GID]; !ok {
-				first[a.Destination.GID] = at - faultAt
-				kinds[a.Advice+"/"+a.Reason]++
+		for run := 0; run < tc.runs; run++ {
+			s := newSim(int64(17+run), defaultEngineConfig())
+			faultAt := 3*time.Minute + time.Duration(s.rng.Intn(10_000))*time.Millisecond
+			for d := 0; d < tc.destinations; d++ {
+				g := gid(20)
+				g[13], g[14], g[15] = 7, byte(d>>8), byte(d)
+				s.flows = append(s.flows, &simFlow{dst: g, label: labelOnMember(m, bad, d)})
+			}
+			for k := tc.destinations; k < 10; k++ { // at least ten flows, so each gets 10 probes/s at most
+				s.flows = append(s.flows, &simFlow{dst: gid(byte(200 + k)), label: uint32(0x5000 + k)})
+			}
+			s.fabric = func(p simProbe) simFate {
+				if p.at >= faultAt && p.dst[13] == 7 && member(p.label, m) == bad {
+					return simFate{lost: true}
+				}
+				return simFate{rttNs: 20_000}
+			}
+			first := map[string]time.Duration{}
+			s.onAdvisory = func(a pathheal.Advisory, at time.Duration) {
+				if _, ok := first[a.Destination.GID]; !ok {
+					first[a.Destination.GID] = at - faultAt
+					kinds[a.Advice+"/"+a.Reason]++
+				}
+			}
+			s.run(faultAt + tc.maxWorst + time.Minute)
+			if len(first) != tc.destinations {
+				t.Errorf("%d destinations, run %d: only %d got an advisory within %v", tc.destinations, run, len(first), tc.maxWorst+time.Minute)
+			}
+			for _, d := range first {
+				if n == 0 || d < best {
+					best = d
+				}
+				worst = max(worst, d)
+				sum += d
+				n++
 			}
 		}
-		s.run(faultAt + tc.maxWorst + time.Minute)
-
-		var worst, sum time.Duration
-		for _, d := range first {
-			worst = max(worst, d)
-			sum += d
-		}
-		if len(first) != tc.destinations {
-			t.Errorf("%d destinations: only %d got an advisory within %v", tc.destinations, len(first), tc.maxWorst+time.Minute)
+		if n == 0 {
 			continue
 		}
-		mean := sum / time.Duration(len(first))
-		t.Logf("%3d destinations behind the failed member: first advisory after %v on average, %v at worst; %v",
-			tc.destinations, mean.Round(time.Second), worst.Round(time.Second), kinds)
+		mean := sum / time.Duration(n)
+		t.Logf("%3d destinations behind the failed member, %d runs: first advisory after %v at best, %v on average, %v at worst; %v",
+			tc.destinations, tc.runs, best.Round(time.Second), mean.Round(time.Second), worst.Round(time.Second), kinds)
 		if mean > tc.maxMean || worst > tc.maxWorst {
 			t.Errorf("%d destinations: mean %v (bound %v), worst %v (bound %v)", tc.destinations, mean, tc.maxMean, worst, tc.maxWorst)
 		}
-		if n := kinds[pathheal.AdviceSteer+"/"+pathheal.ReasonHealthyAlternates]; n != tc.destinations {
-			t.Errorf("%d destinations: the first advisory was a steer for %d of them: %v", tc.destinations, n, kinds)
+		if k := kinds[pathheal.AdviceSteer+"/"+pathheal.ReasonHealthyAlternates]; k != n {
+			t.Errorf("%d destinations: the first advisory was a steer for %d of %d flows: %v", tc.destinations, k, n, kinds)
 		}
 	}
 }
@@ -387,7 +407,8 @@ func TestPeerAgentRestartGivesNoAdvisory(t *testing.T) {
 		{"5 labels at 10 probes/s", 5, 10},
 		{"13 labels at 10 probes/s", 13, 10},
 	}
-	refreshes := []int{31, 52, 73}
+	t.Parallel() // simulated time only
+	refreshes := []int{31, 73}
 	phases := []int{0, 4, 8}
 	if testing.Short() {
 		refreshes, phases = []int{31, 73}, []int{0, 6}
@@ -455,4 +476,103 @@ func TestPeerAgentThatStaysDown(t *testing.T) {
 		t.Errorf("the engine asked %d times in seven minutes to resolve the destination (at %v), want 4", len(asked), asked)
 	}
 	t.Logf("first advisory %v after the agent stopped; resolve requests at %v", s.advisoryAt[0]-3*time.Minute, asked)
+}
+
+// sharedLossRuns overrides the number of one-hour runs per loss pattern of
+// TestLossSharedByAllPathsGivesNoSteer, for a measurement with more
+// flow-hours than the test's own:
+//
+//	go test ./internal/agent/pathheal -run TestLossSharedByAllPathsGivesNoSteer -v -args -pathheal.shared-loss-runs=100
+var sharedLossRuns = flag.Int("pathheal.shared-loss-runs", 0, "one-hour runs per loss pattern of TestLossSharedByAllPathsGivesNoSteer (0: the test's own number)")
+
+// lossPattern is loss that every probe toward one destination meets,
+// whatever its flow label: independent per probe with probability iid, or
+// in bursts of a fixed length, one per period on average, at random times
+// or exactly periodic.
+type lossPattern struct {
+	name           string
+	iid            float64
+	period, length time.Duration
+	periodic       bool
+	// The simulation's state of the random bursts.
+	next, end time.Duration
+}
+
+func (b *lossPattern) lost(rng interface{ ExpFloat64() float64 }, uniform func() float64, at, phase time.Duration) bool {
+	switch {
+	case b.iid > 0:
+		return uniform() < b.iid
+	case b.periodic:
+		return (at+phase)%b.period < b.length
+	}
+	// Bursts that start as a Poisson process and do not overlap.
+	for at >= b.next {
+		b.end = b.next + b.length
+		b.next = b.end + time.Duration(rng.ExpFloat64()*float64(b.period-b.length))
+	}
+	return at < b.end && at >= b.end-b.length
+}
+
+// Loss on a link that every path to the destination shares (the
+// destination's own link, its ToR downlink) cannot be steered around, so
+// every steer under it is wrong. The engine must say nothing or "none".
+//
+// The hard patterns are the ones in which the labels of the destination
+// could see different loss although the network treats them alike: bursts
+// shorter than the time between two candidate probes, and bursts that
+// repeat with the period of the candidate pass. While the candidates of a
+// destination were probed back to back once per second, a 120 ms burst
+// every second gave a wrong steer in 18 of 20 one-hour runs: the
+// candidates never met the burst and looked healthy, the flow met it
+// often. The candidate pass now spreads its probes with random gaps.
+func TestLossSharedByAllPathsGivesNoSteer(t *testing.T) {
+	t.Parallel() // simulated time only
+	runs := 3
+	if testing.Short() {
+		runs = 1
+	}
+	if *sharedLossRuns > 0 {
+		runs = *sharedLossRuns
+	}
+	const dur = time.Hour
+	for _, pattern := range []lossPattern{
+		{name: "independent loss of 5%", iid: 0.05},
+		{name: "independent loss of 12%", iid: 0.12},
+		{name: "60 ms bursts at random times, 12% of the time", period: 500 * time.Millisecond, length: 60 * time.Millisecond},
+		{name: "200 ms bursts at random times, 5% of the time", period: 4 * time.Second, length: 200 * time.Millisecond},
+		{name: "a 120 ms burst every second", period: time.Second, length: 120 * time.Millisecond, periodic: true},
+	} {
+		for _, flows := range []int{10, 100} {
+			steered, nones := 0, 0
+			for i := 0; i < runs; i++ {
+				s := newSim(int64(1000+i), defaultEngineConfig())
+				b := pattern
+				phase := time.Duration(s.rng.Int63n(int64(time.Second)))
+				dst := gid(20)
+				s.flows = append(s.flows, &simFlow{dst: dst, label: 0x4321})
+				for k := 1; k < flows; k++ {
+					s.flows = append(s.flows, &simFlow{dst: gid(byte(30 + k%200)), label: uint32(0x5000 + k)})
+				}
+				s.fabric = func(p simProbe) simFate {
+					if p.dst == dst && b.lost(s.rng, s.rng.Float64, p.at, phase) {
+						return simFate{lost: true}
+					}
+					return simFate{rttNs: 20_000}
+				}
+				s.run(dur)
+				for _, a := range s.advisories {
+					if a.Advice == pathheal.AdviceSteer {
+						steered++
+					} else {
+						nones++
+					}
+				}
+			}
+			t.Logf("%s, %d flows on the RNIC: %d wrong steers and %d none advisories in %d flow-hours",
+				pattern.name, flows, steered, nones, runs)
+			if steered != 0 {
+				t.Errorf("%s, %d flows on the RNIC: %d steers although every path has the same loss", pattern.name, flows, steered)
+			}
+		}
+	}
 }

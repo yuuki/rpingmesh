@@ -296,6 +296,7 @@ func runGroundTruthScenario(seed int64, o *propertyOutcome) {
 // the alternates and of the flow are the real ones. Whether a probe counts
 // must never depend on when its result arrives.
 func TestAdvisoriesMatchGroundTruth(t *testing.T) {
+	t.Parallel() // simulated time only
 	runs := 60
 	if testing.Short() {
 		runs = 12

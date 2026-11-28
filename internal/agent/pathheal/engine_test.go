@@ -320,7 +320,7 @@ func TestIncompleteResults_NoVerdict(t *testing.T) {
 		s := newSim(t, cfg)
 		lossyAlternate(s)
 		s.deliver = func(p probeInfo, o outcome) (time.Duration, bool) {
-			return 0, !(p.label == alt && o.fate == fateLost)
+			return 0, p.label != alt || o.fate != fateLost
 		}
 		s.run(40)
 		if len(s.steers()) != 0 {

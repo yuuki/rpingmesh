@@ -180,11 +180,6 @@ func (s *sim) removeFlow(src, dst [16]byte, label uint32) {
 	s.paths = kept
 }
 
-// window is the index of the window that contains the current time.
-func (s *sim) window() int64 {
-	return int64(s.now / s.cfg.Window)
-}
-
 // run advances the simulation by n windows in one-second steps.
 func (s *sim) run(n int) {
 	s.t.Helper()

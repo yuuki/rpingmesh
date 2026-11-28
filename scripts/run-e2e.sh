@@ -93,9 +93,34 @@ sysctl -w net.ipv4.conf.all.rp_filter=0 2>/dev/null || true
 
 # ---------------------------------------------------------------------------
 # Create veth pair (both ends in main namespace)
+#
+# Both ends get a fixed, locally administered MAC address. The container
+# shares the network namespace of the host (network_mode: host), so udev on
+# the host sees the new devices. With the default link file of systemd
+# (MACAddressPolicy=persistent) udev replaces a MAC address that the kernel
+# chose at random, some milliseconds after the device appears. When this
+# script read the addresses before that, the permanent ARP entries below
+# named addresses that no device had any more: each veth then dropped every
+# frame as "for another host", so neither a ping nor a RoCE packet arrived
+# (rxe_udp_encap_recv was never called). udev does not replace an address
+# that was set at creation.
 # ---------------------------------------------------------------------------
+VETH0_MAC=02:00:0a:c8:00:02
+VETH1_MAC=02:00:0a:c8:00:01
+
+# check_veth_macs dies when a veth does not have the MAC address it was
+# created with: the permanent ARP entries would then be wrong.
+check_veth_macs() {
+    local dev want have
+    for dev in veth0 veth1; do
+        if [ "${dev}" = veth0 ]; then want="${VETH0_MAC}"; else want="${VETH1_MAC}"; fi
+        have=$(cat "/sys/class/net/${dev}/address")
+        [ "${have}" = "${want}" ] || die "${dev} has MAC address ${have}, not ${want}: something on the host (udev?) changed it after creation, so the permanent ARP entries are wrong."
+    done
+}
+
 log "Creating veth pair (veth0 <-> veth1), both in main namespace..."
-ip link add veth0 type veth peer name veth1
+ip link add veth0 address "${VETH0_MAC}" type veth peer name veth1 address "${VETH1_MAC}"
 
 # Configure veth0 (prober)
 ip addr add 10.200.0.2/24 dev veth0
@@ -111,8 +136,6 @@ sysctl -w net.ipv4.conf.veth1.rp_filter=0 2>/dev/null || true
 # Pre-populate ARP entries so ibv_create_ah() can resolve MAC addresses.
 # ---------------------------------------------------------------------------
 log "Pre-populating ARP entries (permanent, never expire)..."
-VETH0_MAC=$(cat /sys/class/net/veth0/address)
-VETH1_MAC=$(cat /sys/class/net/veth1/address)
 ip neigh replace 10.200.0.1 lladdr "${VETH1_MAC}" dev veth0 nud permanent
 ip neigh replace 10.200.0.2 lladdr "${VETH0_MAC}" dev veth1 nud permanent
 log "ARP: veth0->10.200.0.1 (${VETH1_MAC}), veth1->10.200.0.2 (${VETH0_MAC})"
@@ -303,6 +326,11 @@ log "  veth1 RX: $(cat /sys/class/net/veth1/statistics/rx_packets 2>/dev/null ||
 # ---------------------------------------------------------------------------
 # Verify IP connectivity via veth pair
 # ---------------------------------------------------------------------------
+# More than two seconds after creation: udev on the host has handled the new
+# devices by now.
+check_veth_macs
+log "veth MAC addresses are unchanged (veth0 ${VETH0_MAC}, veth1 ${VETH1_MAC})."
+
 log "Verifying IP connectivity: 10.200.0.1 from veth0..."
 if ping -c 3 -W 2 -I veth0 10.200.0.1 >/dev/null 2>&1; then
     log "Ping from veth0 to 10.200.0.1 succeeded."

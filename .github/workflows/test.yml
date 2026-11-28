@@ -1,7 +1,8 @@
 name: Tests
 
 # TEMPORARY on the scratch branch ci/e2e-rdma-diagnose: only the diagnosis of
-# the soft-RoCE end-to-end network, started by hand. Never merge this file.
+# the soft-RoCE end-to-end network and the e2e-rdma job with the candidate
+# fix, each on several runners, started by hand. Never merge this file.
 on:
   workflow_dispatch:
 
@@ -10,9 +11,13 @@ permissions:
 
 jobs:
   e2e-rdma-diagnose:
-    name: e2e-rdma diagnose
+    name: e2e-rdma diagnose (${{ matrix.attempt }})
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        attempt: [1, 2, 3]
     steps:
       - name: Checkout code
         uses: actions/checkout@v7.0.1
@@ -21,3 +26,44 @@ jobs:
 
       - name: Diagnose the veth pair on the runner
         run: sudo bash scripts/e2e-diagnose.sh
+
+  # The e2e-rdma job of main, unchanged, with scripts/run-e2e.sh of this
+  # branch (the candidate fix).
+  e2e-rdma:
+    name: e2e-rdma (soft-RoCE) with the fix (${{ matrix.attempt }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        attempt: [1, 2, 3, 4]
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4.4.1
+
+      - name: Install and load rdma_rxe kernel module
+        id: rxe
+        run: |
+          echo "Installing linux-modules-extra-$(uname -r) (provides rdma_rxe)..."
+          sudo apt-get update || echo "::warning::apt-get update failed"
+          if ! sudo apt-get install -y "linux-modules-extra-$(uname -r)"; then
+            echo "::warning::Failed to install linux-modules-extra-$(uname -r); rdma_rxe may be unavailable on this runner kernel"
+          fi
+
+          echo "Loading rdma_rxe module on host..."
+          if sudo modprobe rdma_rxe; then
+            echo "rdma_rxe module loaded successfully"
+            echo "available=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::modprobe rdma_rxe failed; skipping soft-RoCE e2e on this runner"
+            echo "available=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Run RDMA e2e tests (soft-RoCE)
+        if: steps.rxe.outputs.available == 'true'
+        run: make test-e2e

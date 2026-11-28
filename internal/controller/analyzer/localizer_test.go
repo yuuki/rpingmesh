@@ -1214,10 +1214,16 @@ func TestLocalizer_LogsUnansweringRNICs(t *testing.T) {
 // localizer does with a changed responder: the probes to that RNIC are not
 // evidence in the windows from the agent's last registration with the old
 // queue pair to staleAfterRestartNs after its registration with the new
-// one, whatever spelling of the GID the registration used; they count again
-// afterwards; and the change alone makes the next evaluation run.
+// one, whatever spelling of the GID the summaries and the registration use;
+// they count again afterwards; and the change alone makes the next
+// evaluation run.
 func TestLocalizer_LeavesOutProbesToRestartedResponders(t *testing.T) {
-	const target = "fd00:0000:0000:0000:0000:0000:0000:0001"
+	// The probers write the target's GID in its short form, the
+	// registration in its long form.
+	const (
+		target     = "fd00::1"
+		registered = "fd00:0000:0000:0000:0000:0000:0000:0001"
+	)
 	// Twelve RNICs of three ToRs probe each other, and all probe the
 	// target, which sends nothing itself. lost: the probes to the target
 	// are all lost in this window.
@@ -1244,6 +1250,7 @@ func TestLocalizer_LeavesOutProbesToRestartedResponders(t *testing.T) {
 		az.loc.evaluate(ctx)
 		return az.loc.currentFindings()
 	}
+	start := func(w int) time.Time { return time.Unix(0, int64(testBaseStartNs+uint64(w)*testWindowNs)) }
 
 	// Without a registration the RNIC is named once three windows show it
 	// (it sends nothing, so the direction of the loss tells nothing).
@@ -1253,27 +1260,26 @@ func TestLocalizer_LeavesOutProbesToRestartedResponders(t *testing.T) {
 	}
 	requireLocalized(t, az.loc.currentFindings(), KindLoss, "rnic/"+target)
 
-	// Its agent registers a new queue pair during window 1: it last
-	// registered the old one at the start of that window.
-	since := time.Unix(0, int64(testBaseStartNs+testWindowNs))
-	az.ResponderChanged([]string{"fd00::1"}, since, since.Add(5*time.Second))
+	// Its agent registers a new queue pair 5 s into window 4. It last
+	// registered the old one at the start of window 1: the windows since
+	// then are left out, although the registration came after them.
+	az.ResponderChanged([]string{registered}, start(1), start(4).Add(5*time.Second))
 	if !az.loc.evaluate(ctx) {
 		t.Fatal("a changed responder did not cause a new evaluation of the same windows")
 	}
 	requireNone(t, az.loc.currentFindings())
 
 	// The loss goes on. The change wears off 150 s after the registration,
-	// at 185 s: windows 4 to 6 start before that and are left out; window 7
-	// starts at 210 s.
-	for w := 4; w <= 6; w++ {
+	// which is 5 s into window 9: the windows up to 9 are left out.
+	untilNs := uint64(start(4).Add(5*time.Second).UnixNano()) + staleAfterRestartNs
+	if untilNs <= uint64(start(9).UnixNano()) || untilNs >= uint64(start(10).UnixNano()) {
+		t.Fatalf("the change wears off at %d: the test needs that within window 9", untilNs)
+	}
+	for w := 4; w <= 9; w++ {
 		requireNone(t, step(w, true))
 	}
-	untilNs := uint64(since.Add(5*time.Second).UnixNano()) + staleAfterRestartNs
-	if start := testBaseStartNs + 7*testWindowNs; start < untilNs || start-testWindowNs >= untilNs {
-		t.Fatalf("the change wears off at %d: the test needs that within window 6, which ends at %d", untilNs, start)
-	}
-	for w := 7; w <= 8; w++ {
+	for w := 10; w <= 11; w++ {
 		requireNone(t, step(w, true)) // one and two windows of evidence
 	}
-	requireLocalized(t, step(9, true), KindLoss, "rnic/"+target)
+	requireLocalized(t, step(12, true), KindLoss, "rnic/"+target)
 }

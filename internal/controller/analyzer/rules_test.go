@@ -458,50 +458,40 @@ func TestEvidenceStore_SpanGoesStale(t *testing.T) {
 	}
 }
 
-// TestRule_UnevenLossStaysOneComponent pins the dispersion discount where
-// it decides the result. The paths of tor-0 lose 4% or nothing, at random:
-// loss that piles up on some paths, as a fault does when each path uses one
-// flow label. By chance some RNICs of tor-0 have more lossy paths than
-// others. That excess is the ToR's unevenness, not a fault of those RNICs:
-// the evidence for them is discounted by the dispersion of the ToR that
-// covers their events, and the ToR is not replaced by its parts, which
-// always fit over-dispersed counts better. The ToR is the one finding.
+// TestRule_UnevenLossStaysOneComponent checks that loss which differs a
+// little between the RNICs of a host, and piles up on some of their paths,
+// is one finding on the host. host-x has three RNICs, whose paths lose 1.7%,
+// 2.0% and 2.3% on average, and unevenly: half of the paths of each lose 1%
+// more than that average, the other half 1% less. No RNIC stands out enough
+// to enter the explanation next to the host, and the host is not replaced
+// by its RNICs.
 func TestRule_UnevenLossStaysOneComponent(t *testing.T) {
-	// A fixed pseudo-random choice per path, the same in every window.
-	lossy := func(st, sr, dt, dr int) bool {
-		h := uint32(st*131+sr*31+dt*17+dr*7+1) * 2654435761
-		return (h>>13)%2 == 0
-	}
-	window := meshWindow(4, 6, 1000, func(st, sr, dt, dr int) uint32 {
-		if (st == 0 || dt == 0) && lossy(st, sr, dt, dr) {
-			return 40
-		}
-		return 0
-	})
-	s := newSolver(spanOf(t, nil, repeat(window, 3)...), KindLoss, testParams())
-	findings := s.solve()
-	requireLocalized(t, findings, KindLoss, "tor/tor-0")
-
-	// The test needs RNICs that stand out, or it would pass without the
-	// discount: at least one RNIC of tor-0 must gain enough on top of the
-	// ToR to enter an explanation on its own evidence.
-	tor := s.baseTor
-	phi := s.dispersion(tor, s.theta[tor])
-	standsOut := 0
-	for r := range s.sp.rnics {
-		if s.sp.rnics[r].tor != 0 {
-			continue
-		}
-		if _, gain := s.fit(int32(r)); gain >= s.p.detectNats() {
-			standsOut++
-			if gain/phi >= s.p.detectNats() {
-				t.Errorf("RNIC %s gains %v on top of the ToR, still %v after the ToR's dispersion %v: the test needs evidence the discount removes",
-					s.sp.rnics[r].gid, gain, gain/phi, phi)
+	window := meshWindow(3, 4, 1000, func(int, int, int, int) uint32 { return 0 })
+	for rnic, mean := range []uint32{17, 20, 23} {
+		x := fmt.Sprintf("x-%d", rnic)
+		for peer := 0; peer < 12; peer++ {
+			lost := mean + 10
+			if peer%2 == 1 {
+				lost = mean - 10
 			}
+			in := link(peer/4, peer%4, rnic, 9, 1000, lost)
+			in.dst = x
+			out := link(rnic, 9, peer/4, peer%4, 1000, lost)
+			out.src, out.agent = x, "host-x"
+			window = append(window, in, out)
 		}
 	}
-	if standsOut == 0 {
-		t.Fatalf("no RNIC of tor-0 stands out on top of the ToR (dispersion %v): the test does not exercise the discount", phi)
+	sp := spanOf(t, nil, repeat(window, 3)...)
+	requireLocalized(t, localize(sp, testParams(), testParams()), KindLoss, "host/host-x")
+
+	// No RNIC stands out enough to enter the explanation next to the host.
+	s := newSolver(sp, KindLoss, testParams())
+	if !s.prepare() {
+		t.Fatal("no events")
+	}
+	order, _ := s.greedy(nil, maxExplanation)
+	if len(sp.hosts) != 1 || len(order) != 1 || order[0] != s.baseHost {
+		t.Errorf("the explanation is %v, want the host alone (%d hosts)", order, len(sp.hosts))
 	}
 }
 

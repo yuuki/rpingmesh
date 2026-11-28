@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"github.com/yuuki/rpingmesh/internal/probe"
@@ -227,6 +228,16 @@ func FuzzLocalizerIngest(f *testing.F) {
 			}
 		}
 		az.Ingest(context.Background(), &rep)
+		// Responders change at arbitrary times, also "before" they last
+		// registered: the targets of the report, in whatever spelling.
+		var changed []string
+		for i, s := range rep.GetSummaries() {
+			if s != nil && i%2 == 0 {
+				changed = append(changed, s.GetTargetGid())
+			}
+		}
+		at := time.Unix(0, int64(testBaseStartNs)+int64(span)*int64(testWindowNs)/7)
+		az.ResponderChanged(changed, at.Add(time.Duration(int8(span))*time.Second), at)
 
 		store := az.loc.store
 		if len(store.windows) > windows+extraRetainedWindows {

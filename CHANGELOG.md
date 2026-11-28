@@ -17,6 +17,13 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- The controller no longer shows a database password in the error for a
+  rejected `database_uri` that libpq and pgx would read as a keyword/value
+  connection string (`host=db.example options=-cx://y password=...`), or in
+  which net/url starts the query in the user information
+  (`http://?@&password=...`). Of such a string the error now shows at most
+  the scheme. Well-formed URIs are shown as before, with their passwords
+  masked.
 - `PATENTS.md` no longer says that eBPF-based service tracing is not
   implemented; it shipped in 0.9.0. Only topology-aware fault localization
   remains unimplemented.

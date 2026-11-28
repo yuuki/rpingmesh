@@ -694,7 +694,7 @@ func (e *Engine) decide(rn *rnicState, pair *pairState, p *pathState, idx int64,
 		// The windows are counted on the monotonic clock; subtracting the
 		// window's age from the wall clock of now keeps the timestamp right
 		// when the wall clock was stepped since the engine started.
-		UntilUnixNs: now.Add(-now.Sub(e.windowEnd(idx))).UnixNano(),
+		UntilUnixMs: now.Add(-now.Sub(e.windowEnd(idx))).UnixMilli(),
 	}
 	var alternates []Alternate
 	for _, q := range pair.sortedPaths() {
@@ -721,7 +721,7 @@ func (e *Engine) decide(rn *rnicState, pair *pairState, p *pathState, idx int64,
 
 	adv := Advisory{
 		Seq:        e.seq + 1,
-		TimeUnixNs: now.UnixNano(),
+		TimeUnixMs: now.UnixMilli(),
 		Source:     Source{RdmaDevice: rn.device, GID: probe.FormatGID(rn.gid), Tor: probe.TorMetricLabel(rn.tor)},
 		Destination: Destination{
 			GID: probe.FormatGID(pair.dst), IP: pair.ip, Hostname: pair.hostname, Tor: probe.TorMetricLabel(pair.tor),

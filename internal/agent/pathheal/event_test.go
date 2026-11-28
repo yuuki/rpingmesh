@@ -20,7 +20,7 @@ var update = flag.Bool("update", false, "rewrite the golden files of the event f
 // Golden messages. Every identifier is synthetic.
 func goldenSteer() Advisory {
 	return Advisory{
-		Seq: 7, TimeUnixNs: 1764324045000000000,
+		Seq: 7, TimeUnixMs: 1764324045000,
 		Advice: AdviceSteer, Reason: ReasonHealthyAlternates,
 		Source: Source{RdmaDevice: "mlx5_0", GID: "fe80:0000:0000:0000:0000:0000:0000:0a01", Tor: "tor-a"},
 		Destination: Destination{
@@ -35,7 +35,7 @@ func goldenSteer() Advisory {
 			{FlowLabel: 0x0beef, UDPSport: UDPSourcePort(0x0beef), Origin: OriginServiceFlow, Probes: 41, RTTMeanNs: 8100, RTTMaxNs: 15000},
 		},
 		Evidence: Evidence{
-			WindowMs: 10000, Windows: 3, UntilUnixNs: 1764324000000000000,
+			WindowMs: 10000, Windows: 3, UntilUnixMs: 1764324000000,
 			MeasuredLabels: 5, HealthyLabels: 3, DegradedLabels: 2, MixedLabels: 0,
 		},
 	}
@@ -51,11 +51,11 @@ func goldenNone() Advisory {
 }
 
 func goldenHello() Hello {
-	return Hello{TimeUnixNs: 1764324000000000000, AgentID: "node-a001", WindowMs: 10000, DegradedWindows: 3, CooldownMs: 300000}
+	return Hello{TimeUnixMs: 1764324000000, AgentID: "node-a001", WindowMs: 10000, DegradedWindows: 3, CooldownMs: 300000}
 }
 
 func goldenDropped() Dropped {
-	return Dropped{TimeUnixNs: 1764324046000000000, Count: 3}
+	return Dropped{TimeUnixMs: 1764324046000, Count: 3}
 }
 
 // TestGoldenBytes pins the bytes of every message type. A diff here is a
@@ -175,16 +175,56 @@ func TestFieldNames(t *testing.T) {
 		got  []string
 		want string
 	}{
-		{"advisory", keys(m), "advice alternates destination evidence flow reason schema seq source time_unix_ns type version"},
+		{"advisory", keys(m), "advice alternates destination evidence flow reason schema seq source time_unix_ms type version"},
 		{"source", keys(m["source"]), "gid rdma_device tor"},
 		{"destination", keys(m["destination"]), "gid hostname ip tor"},
 		{"flow", keys(m["flow"]), "cause flow_label lost probes rtt_max_ns rtt_mean_ns services udp_sport"},
 		{"alternate", keys(m["alternates"].([]any)[0]), "flow_label origin probes rtt_max_ns rtt_mean_ns udp_sport"},
-		{"evidence", keys(m["evidence"]), "degraded_labels healthy_labels measured_labels mixed_labels until_unix_ns window_ms windows"},
+		{"evidence", keys(m["evidence"]), "degraded_labels healthy_labels measured_labels mixed_labels until_unix_ms window_ms windows"},
 	} {
 		if got := strings.Join(tc.got, " "); got != tc.want {
 			t.Errorf("%s keys = %q, want %q", tc.name, got, tc.want)
 		}
+	}
+}
+
+// TestNumbersAreExactInDoubles: every number of a message is an integer
+// below 2^53, so a consumer whose JSON parser reads numbers as doubles gets
+// them exactly.
+func TestNumbersAreExactInDoubles(t *testing.T) {
+	a := goldenSteer()
+	a.Flow.RTTMeanNs, a.Flow.RTTMaxNs = 10_000_000_000, 10_000_000_000 // the largest valid RTT
+	a.Flow.Probes, a.Flow.Lost = 1<<32-1, 1<<32-1
+	a.TimeUnixMs = 253402300799999 // the last millisecond of the year 9999
+	steer, err := EncodeAdvisory(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hello, _ := EncodeHello(goldenHello())
+	dropped, _ := EncodeDropped(goldenDropped())
+	var walk func(path string, v any)
+	walk = func(path string, v any) {
+		switch x := v.(type) {
+		case map[string]any:
+			for k, e := range x {
+				walk(path+"."+k, e)
+			}
+		case []any:
+			for _, e := range x {
+				walk(path+"[]", e)
+			}
+		case float64:
+			if x != float64(int64(x)) || x < 0 || x >= 1<<53 {
+				t.Errorf("%s = %v is not an integer below 2^53", path, x)
+			}
+		}
+	}
+	for _, line := range [][]byte{steer, hello, dropped} {
+		var m map[string]any
+		if err := json.Unmarshal(line, &m); err != nil {
+			t.Fatal(err)
+		}
+		walk("", m)
 	}
 }
 
@@ -237,7 +277,7 @@ func TestEncodeBounds(t *testing.T) {
 	for i := uint32(1); i <= 9; i++ {
 		a.Alternates = append(a.Alternates, Alternate{FlowLabel: i, UDPSport: UDPSourcePort(i), Origin: long, Probes: 1 << 31, RTTMeanNs: 1 << 62, RTTMaxNs: 1 << 62})
 	}
-	a.Seq, a.TimeUnixNs = 1<<63, 1<<62
+	a.Seq, a.TimeUnixMs = 1<<53, 1<<53
 	a.Flow.Probes, a.Flow.Lost, a.Flow.RTTMeanNs, a.Flow.RTTMaxNs = 1<<32-1, 1<<32-1, 1<<63, 1<<63
 	before := len(a.Alternates)
 

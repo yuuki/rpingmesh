@@ -130,6 +130,9 @@ connects, the agent writes messages and reads nothing.
 - Every message is one JSON object on one line, ended by `\n`, in UTF-8. A
   string never contains a raw newline.
 - A line is at most 8192 bytes, the newline included.
+- Every number is an integer below 2^53, so a parser that reads JSON numbers
+  as doubles reads it exactly. Timestamps are in milliseconds for that
+  reason.
 - The first message on a connection is `hello`.
 - The stream is one-way. A consumer that writes to the socket is
   disconnected.
@@ -145,12 +148,12 @@ Every message has these three fields:
 ### `hello`
 
 ```json
-{"schema":"rpingmesh.path_healing","version":1,"type":"hello","time_unix_ns":1764324000000000000,"agent_id":"node-a001","window_ms":10000,"degraded_windows":3,"cooldown_ms":300000}
+{"schema":"rpingmesh.path_healing","version":1,"type":"hello","time_unix_ms":1764324000000,"agent_id":"node-a001","window_ms":10000,"degraded_windows":3,"cooldown_ms":300000}
 ```
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `time_unix_ns` | integer | Wall-clock time the connection was accepted, in nanoseconds since the Unix epoch |
+| `time_unix_ms` | integer | Wall-clock time the connection was accepted, in milliseconds since the Unix epoch |
 | `agent_id` | string | The agent's `agent_id` |
 | `window_ms` | integer | `path_healing_window_sec` in milliseconds |
 | `degraded_windows` | integer | `path_healing_degraded_windows` |
@@ -161,13 +164,13 @@ Every message has these three fields:
 One traced flow whose path is degraded.
 
 ```json
-{"schema":"rpingmesh.path_healing","version":1,"type":"advisory","seq":7,"time_unix_ns":1764324045000000000,"advice":"steer","reason":"healthy_alternates","source":{"rdma_device":"mlx5_0","gid":"fe80:0000:0000:0000:0000:0000:0000:0a01","tor":"tor-a"},"destination":{"gid":"fe80:0000:0000:0000:0000:0000:0000:0b01","ip":"192.0.2.10","hostname":"node-b001","tor":"tor-b"},"flow":{"flow_label":74565,"udp_sport":58177,"services":["training"],"cause":"loss","probes":30,"lost":30,"rtt_mean_ns":0,"rtt_max_ns":0},"alternates":[{"flow_label":172033,"udp_sport":57355,"origin":"candidate","probes":30,"rtt_mean_ns":7800,"rtt_max_ns":12100},{"flow_label":48879,"udp_sport":65261,"origin":"service_flow","probes":41,"rtt_mean_ns":8100,"rtt_max_ns":15000}],"evidence":{"window_ms":10000,"windows":3,"until_unix_ns":1764324000000000000,"measured_labels":5,"healthy_labels":3,"degraded_labels":2,"mixed_labels":0}}
+{"schema":"rpingmesh.path_healing","version":1,"type":"advisory","seq":7,"time_unix_ms":1764324045000,"advice":"steer","reason":"healthy_alternates","source":{"rdma_device":"mlx5_0","gid":"fe80:0000:0000:0000:0000:0000:0000:0a01","tor":"tor-a"},"destination":{"gid":"fe80:0000:0000:0000:0000:0000:0000:0b01","ip":"192.0.2.10","hostname":"node-b001","tor":"tor-b"},"flow":{"flow_label":74565,"udp_sport":58177,"services":["training"],"cause":"loss","probes":30,"lost":30,"rtt_mean_ns":0,"rtt_max_ns":0},"alternates":[{"flow_label":172033,"udp_sport":57355,"origin":"candidate","probes":30,"rtt_mean_ns":7800,"rtt_max_ns":12100},{"flow_label":48879,"udp_sport":65261,"origin":"service_flow","probes":41,"rtt_mean_ns":8100,"rtt_max_ns":15000}],"evidence":{"window_ms":10000,"windows":3,"until_unix_ms":1764324000000,"measured_labels":5,"healthy_labels":3,"degraded_labels":2,"mixed_labels":0}}
 ```
 
 | Field | Type | Description |
 |-------|------|-------------|
 | `seq` | integer | Sequence number of the advisory. It starts at 1 when the agent starts and increases by one per advisory, whoever is connected. A gap means the consumer missed advisories |
-| `time_unix_ns` | integer | Wall-clock time the advisory was made |
+| `time_unix_ms` | integer | Wall-clock time the advisory was made, in milliseconds since the Unix epoch |
 | `advice` | string | `steer`: `alternates` lists healthy flow labels. `none`: moving the flow is not advised; `alternates` is empty |
 | `reason` | string | Why; see the table below |
 | `source.rdma_device` | string | Local RDMA device of the flow, for example `mlx5_0` |
@@ -189,7 +192,7 @@ One traced flow whose path is degraded.
 | `alternates[].origin` | string | What the label was probed for: `service_flow` (another traced flow uses it), `candidate` (the agent probed it to find an alternate) or `pinglist` (a cluster-monitoring probe) |
 | `alternates[].probes`, `.rtt_mean_ns`, `.rtt_max_ns` | integer | Its probes in the evaluated windows, none of them lost |
 | `evidence.window_ms`, `evidence.windows` | integer | The verdict rests on `windows` consecutive windows of `window_ms` |
-| `evidence.until_unix_ns` | integer | End of the newest of those windows. It is at least 45 s before `time_unix_ns` |
+| `evidence.until_unix_ms` | integer | End of the newest of those windows, in milliseconds since the Unix epoch. It is at least 45 s before `time_unix_ms` |
 | `evidence.measured_labels` | integer | Other flow labels to the same remote RNIC with enough probes in every evaluated window |
 | `evidence.healthy_labels`, `.degraded_labels`, `.mixed_labels` | integer | How the measured labels divide. They add up to `measured_labels` |
 
@@ -206,7 +209,7 @@ Values of `reason`:
 ### `dropped`
 
 ```json
-{"schema":"rpingmesh.path_healing","version":1,"type":"dropped","time_unix_ns":1764324046000000000,"count":3}
+{"schema":"rpingmesh.path_healing","version":1,"type":"dropped","time_unix_ms":1764324046000,"count":3}
 ```
 
 The consumer read too slowly and its queue of 256 messages was full: `count`
@@ -263,7 +266,7 @@ a short, complete consumer that prints the advisories. A consumer should:
 
 Things an advisory does not promise:
 
-- It rests on probes sent 45 s to about 75 s before `time_unix_ns`. The
+- It rests on probes sent 45 s to about 75 s before `time_unix_ms`. The
   path may have changed since.
 - The agent assumes that its probe with a flow label takes the path of a
   queue pair with that label. That holds when both use the same source GID

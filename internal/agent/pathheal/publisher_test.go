@@ -72,7 +72,7 @@ func (c *testConsumer) next(timeout time.Duration) Message {
 func (c *testConsumer) hello() {
 	c.t.Helper()
 	msg := c.next(5 * time.Second)
-	if msg.Type != TypeHello || msg.Hello.AgentID != "node-a001" || msg.Hello.Version != Version || msg.Hello.TimeUnixNs == goldenHello().TimeUnixNs {
+	if msg.Type != TypeHello || msg.Hello.AgentID != "node-a001" || msg.Hello.Version != Version || msg.Hello.TimeUnixMs == goldenHello().TimeUnixMs {
 		c.t.Fatalf("first message = %+v, want a hello with the connection's time", msg.Hello)
 	}
 }

@@ -485,7 +485,7 @@ func TestCooldown(t *testing.T) {
 			t.Fatalf("%d advisories in 1500 s with a 300 s cool-down: %v", n, reasons(s.advisories))
 		}
 		for i := 1; i < len(s.advisories); i++ {
-			gap := time.Duration(s.advisories[i].TimeUnixNs - s.advisories[i-1].TimeUnixNs)
+			gap := time.Duration(s.advisories[i].TimeUnixMs-s.advisories[i-1].TimeUnixMs) * time.Millisecond
 			if gap < s.cfg.Cooldown {
 				t.Errorf("advisories %d and %d are %v apart, want at least the cool-down %v", i-1, i, gap, s.cfg.Cooldown)
 			}
@@ -779,11 +779,11 @@ func TestRandomScenarios(t *testing.T) {
 			}
 			// One advisory per flow and cool-down.
 			key := a.Flow.FlowLabel ^ uint32(mustParseGID(t, a.Destination.GID)[15])<<24
-			if prev, ok := last[key]; ok && time.Duration(a.TimeUnixNs-prev) < cfg.Cooldown {
+			if prev, ok := last[key]; ok && time.Duration(a.TimeUnixMs-prev)*time.Millisecond < cfg.Cooldown {
 				t.Errorf("seed %d: flow %#x got two advisories %v apart (cool-down %v)",
-					seed, a.Flow.FlowLabel, time.Duration(a.TimeUnixNs-prev), cfg.Cooldown)
+					seed, a.Flow.FlowLabel, time.Duration(a.TimeUnixMs-prev)*time.Millisecond, cfg.Cooldown)
 			}
-			last[key] = a.TimeUnixNs
+			last[key] = a.TimeUnixMs
 			if _, err := EncodeAdvisory(a); err != nil {
 				t.Errorf("seed %d: advisory does not encode: %v", seed, err)
 			}

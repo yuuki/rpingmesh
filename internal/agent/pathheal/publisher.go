@@ -200,7 +200,7 @@ func (p *Publisher) write(c *consumer) {
 	defer p.remove(c)
 
 	hello := p.hello
-	hello.TimeUnixNs = time.Now().UnixNano()
+	hello.TimeUnixMs = time.Now().UnixMilli()
 	line, err := EncodeHello(hello)
 	if err != nil || c.send(line) != nil {
 		return
@@ -228,7 +228,7 @@ func (p *Publisher) notifyDropped(c *consumer) bool {
 	if n == 0 {
 		return true
 	}
-	line, err := EncodeDropped(Dropped{TimeUnixNs: time.Now().UnixNano(), Count: n})
+	line, err := EncodeDropped(Dropped{TimeUnixMs: time.Now().UnixMilli(), Count: n})
 	return err == nil && c.send(line) == nil
 }
 

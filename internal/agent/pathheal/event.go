@@ -12,6 +12,10 @@ import (
 // The event stream is a compatibility contract (AGENTS.md, "Compatibility
 // contracts"): other software parses it. Within one Version, fields are only
 // added and enumerations only gain values; see docs/path-healing.md.
+//
+// Every number in a message is an integer below 2^53, so a parser that
+// reads JSON numbers as doubles (JavaScript, jq) reads it exactly. That is
+// why the timestamps are in milliseconds and not in nanoseconds.
 const (
 	// Schema names the stream; every message carries it.
 	Schema = "rpingmesh.path_healing"
@@ -88,10 +92,12 @@ const (
 
 // Hello is the first message on every connection.
 type Hello struct {
-	Schema     string `json:"schema"`
-	Version    int    `json:"version"`
-	Type       string `json:"type"`
-	TimeUnixNs int64  `json:"time_unix_ns"`
+	Schema  string `json:"schema"`
+	Version int    `json:"version"`
+	Type    string `json:"type"`
+	// TimeUnixMs is the wall-clock time in milliseconds since the Unix
+	// epoch, here and in the other messages.
+	TimeUnixMs int64  `json:"time_unix_ms"`
 	AgentID    string `json:"agent_id"`
 	// WindowMs, DegradedWindows and CooldownMs are the engine's settings: an
 	// advisory rests on DegradedWindows consecutive windows of WindowMs, and
@@ -107,7 +113,7 @@ type Dropped struct {
 	Schema     string `json:"schema"`
 	Version    int    `json:"version"`
 	Type       string `json:"type"`
-	TimeUnixNs int64  `json:"time_unix_ns"`
+	TimeUnixMs int64  `json:"time_unix_ms"`
 	Count      uint64 `json:"count"`
 }
 
@@ -119,7 +125,7 @@ type Advisory struct {
 	// Seq increases by one per advisory of an agent process, whoever is
 	// connected.
 	Seq        uint64 `json:"seq"`
-	TimeUnixNs int64  `json:"time_unix_ns"`
+	TimeUnixMs int64  `json:"time_unix_ms"`
 	Advice     string `json:"advice"`
 	Reason     string `json:"reason"`
 
@@ -178,9 +184,9 @@ type Alternate struct {
 type Evidence struct {
 	WindowMs int64 `json:"window_ms"`
 	Windows  int   `json:"windows"`
-	// UntilUnixNs is the end of the newest evaluated window. It is earlier
-	// than TimeUnixNs by the time a lost probe takes to be reported.
-	UntilUnixNs int64 `json:"until_unix_ns"`
+	// UntilUnixMs is the end of the newest evaluated window. It is earlier
+	// than TimeUnixMs by the time a lost probe takes to be reported.
+	UntilUnixMs int64 `json:"until_unix_ms"`
 	// MeasuredLabels counts the other flow labels to the destination with
 	// enough probes in every evaluated window; Healthy, Degraded and Mixed
 	// partition them. A mixed label had loss or slow probes without being

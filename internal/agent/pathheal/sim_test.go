@@ -328,7 +328,7 @@ func (s *sim) send(p simPath, at time.Duration) {
 
 // windowOfAdvisory returns the newest window an advisory's evidence covers.
 func (s *sim) windowOfAdvisory(a Advisory) int64 {
-	until := time.Duration(a.Evidence.UntilUnixNs - s.start.UnixNano())
+	until := time.Duration(a.Evidence.UntilUnixMs-s.start.UnixMilli()) * time.Millisecond
 	return int64((until+s.cfg.Window/2)/s.cfg.Window) - 1
 }
 

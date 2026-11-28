@@ -89,7 +89,7 @@ func FuzzEncodeAdvisory(f *testing.F) {
 
 	f.Fuzz(func(t *testing.T, device, host, tor, service string, label, altLabel, probes, lost uint32, steer bool) {
 		a := Advisory{
-			Seq: 1, TimeUnixNs: 1, Advice: AdviceNone, Reason: host,
+			Seq: 1, TimeUnixMs: 1, Advice: AdviceNone, Reason: host,
 			Source:      Source{RdmaDevice: device, GID: host, Tor: tor},
 			Destination: Destination{GID: device, IP: tor, Hostname: host, Tor: tor},
 			Flow: Flow{

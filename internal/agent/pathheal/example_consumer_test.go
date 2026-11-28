@@ -83,7 +83,7 @@ func TestExampleConsumer(t *testing.T) {
 		t.Fatal(err)
 	}
 	// A message type of a later revision in between must be ignored.
-	p.Publish([]byte(`{"schema":"rpingmesh.path_healing","version":1,"type":"heartbeat","time_unix_ns":1}` + "\n"))
+	p.Publish([]byte(`{"schema":"rpingmesh.path_healing","version":1,"type":"heartbeat","time_unix_ms":1}` + "\n"))
 	p.Publish(steer)
 	p.Publish(none)
 

@@ -890,16 +890,15 @@ func (e *Engine) evaluatePair(rn *rnicState, pair *pairState, idx, running int64
 		if p.roundAt < 0 {
 			p.roundAt = running
 		}
-		need = true
 		if !e.degraded(p) || *budget == 0 {
+			need = true
 			continue
 		}
 		if summary == nil {
 			summary = e.summarize(paths, idx)
 		}
 		adv := e.advisory(rn, pair, p, summary, idx, now, noisy)
-		switch {
-		case adv.Advice == AdviceSteer:
+		if adv.Advice == AdviceSteer {
 			e.emit(rn, &adv, out, budget)
 			// The cool-down holds for the flow and for the labels it was
 			// pointed to. A consumer that follows the advice reconnects on
@@ -912,6 +911,12 @@ func (e *Engine) evaluatePair(rn *rnicState, pair *pairState, idx, running int64
 					q.decidedAt = now
 				}
 			}
+			// The flow has its answer: it needs no further candidates.
+			p.roundAt = -1
+			continue
+		}
+		need = true
+		switch {
 		case e.awaitsEvidence(pair, p, idx):
 			// Evidence that began when the flow was found degraded is not
 			// complete yet, or the destination waits for its turn.

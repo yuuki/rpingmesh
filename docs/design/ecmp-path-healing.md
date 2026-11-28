@@ -680,7 +680,7 @@ What follows is not validated, or known not to hold.
   path that loses 3 % with 43 %. Other labels on the same member usually
   show the loss and block the steer (rule 2), but not always. In a
   simulated fabric in which the flow's member loses 12 %, another member
-  8 % and six are clean, 8 of 139 steers named a label on one of the two
+  8 % and six are clean, 5 of 136 steers named a label on one of the two
   lossy members among their alternates (`TestAlternateOnAMildlyLossyMember`,
   20 flow-hours). The counts in the advisory are true
   (`alternates[].probes`, none lost); they are a small sample.
@@ -770,7 +770,7 @@ What follows is not validated, or known not to hold.
   rates and stale sweep modelled in milliseconds. It found what the first
   simulation could not. On it: every alternate of every steer compared with
   what the fabric really did to its probes
-  (`TestAdvisoriesMatchGroundTruth`: 60 random scenarios, 136 steers, no
+  (`TestAdvisoriesMatchGroundTruth`: 60 random scenarios, 135 steers, no
   alternate with a lost probe, no wrong count); a consumer that follows
   every steer; flows advised together; a two-member fabric; partial loss; a
   mildly lossy member; loss that every path shares, in five patterns; a

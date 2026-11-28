@@ -30,6 +30,10 @@ type feeder struct {
 	advs []Advisory
 	// at is the window after whose evaluation each advisory came.
 	at []int64
+	// cands is the candidate set the engine last asked for, and candSets
+	// the number of times it asked for a set that was not empty.
+	cands    []Candidate
+	candSets int
 }
 
 func newFeeder(t *testing.T, cfg Config) *feeder {
@@ -93,6 +97,20 @@ func (f *feeder) next() {
 	for i := range out.Advisories {
 		f.advs = append(f.advs, out.Advisories[i])
 		f.at = append(f.at, f.e.nextEval-1)
+	}
+	if list, ok := out.Candidates[srcA]; ok {
+		f.cands = list
+		if len(list) > 0 {
+			f.candSets++
+		}
+	}
+}
+
+// candidates sends ten probes to every candidate label the engine asked
+// for: lost of them time out.
+func (f *feeder) candidates(lost int) {
+	for _, c := range f.cands {
+		f.probes(c.TargetGID, c.FlowLabel, kindCandidate, 10, lost, 20*time.Microsecond)
 	}
 }
 
@@ -404,5 +422,149 @@ func TestAlternateOrder(t *testing.T) {
 	}
 	if len(firsts) < 3 {
 		t.Errorf("the %d flows got %d different first alternates, want at least 3", len(flows), len(firsts))
+	}
+}
+
+// A result names a path only with a local RNIC and a flow label of 20 bits
+// that is not zero. A result without a source is ignored, and the bits
+// above the label are not part of it.
+func TestObserve_WhatNamesAPath(t *testing.T) {
+	f := newFeeder(t, noCandidates())
+	f.run(10, func(int64) {
+		f.service(dst1, 0x111, 10)
+		// The same label with bits set above the 20 the flow label has.
+		f.probes(dst1, 0x222|0x7<<20, kindService, 5, 0, 20*time.Microsecond)
+		f.probes(dst1, 0x222, kindService, 5, 0, 20*time.Microsecond)
+		f.service(dst1, 0x333, 0)
+		// A result without a source RNIC. It is none of this RNIC's
+		// probes, so it has no place in its sequence.
+		f.pending = append(f.pending, &probe.ProbeResult{
+			SequenceNum: 7, TargetGID: dst2, FlowLabel: 0x444, Success: true,
+			PinglistType: probe.PinglistServiceTracing,
+			SentAt:       f.start.Add(time.Duration(f.window)*f.cfg.Window + time.Second),
+		})
+	})
+	if n := len(f.e.rnics); n != 1 {
+		t.Errorf("%d local RNICs, want 1: a result without a source GID was taken", n)
+	}
+	if d := f.e.Stats().Devices["mlx5_0"]; d == nil || d.Paths != 3 {
+		t.Errorf("paths = %+v, want 3: labels that differ only above bit 19 are one path", d)
+	}
+	if len(f.advs) != 1 || f.advs[0].Advice != AdviceSteer {
+		t.Fatalf("advisories: %v; want one steer", f.outcomes())
+	}
+	for _, alt := range f.advs[0].Alternates {
+		if alt.FlowLabel > flowLabelMask || (alt.FlowLabel == 0x222 && alt.Probes != 30) {
+			t.Errorf("alternate %+v: want a 20-bit label, and 30 probes in three windows for 0x222", alt)
+		}
+	}
+}
+
+// A result marked as a candidate probe never starts a path: a candidate's
+// path exists from the moment the engine asks for the label. A candidate
+// result without a path belongs to a label that was withdrawn and whose
+// path was dropped, and of such a label the late results are the timeouts.
+func TestCandidateResultCannotStartAPath(t *testing.T) {
+	f := newFeeder(t, noCandidates()) // the engine asks for no candidate at all
+	f.run(30, func(int64) {
+		f.service(dst1, 0x111, 10)
+		f.probes(dst1, 0x222, kindCandidate, 10, 0, 20*time.Microsecond)
+		f.probes(dst1, 0x333, kindCandidate, 10, 0, 20*time.Microsecond)
+	})
+	if d := f.e.Stats().Devices["mlx5_0"]; d.Paths != 1 {
+		t.Errorf("%d paths, want only the flow's", d.Paths)
+	}
+	if len(f.advs) == 0 {
+		t.Fatal("no advisory")
+	}
+	for i, a := range f.advs {
+		if a.Advice != AdviceNone || a.Reason != ReasonNoAlternateEvidence {
+			t.Errorf("advisory %d: %s/%s with alternates %+v; want none/%s", i, a.Advice, a.Reason, a.Alternates, ReasonNoAlternateEvidence)
+		}
+	}
+}
+
+// The two RTT thresholds, at their exact values: a probe at the degraded
+// RTT is slow, and a probe at the healthy RTT is still fast.
+func TestAccount_RTTThresholds(t *testing.T) {
+	cfg := testConfig()
+	e, err := New(cfg, time.Unix(1_700_000_000, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		rtt           time.Duration
+		slow, notFast uint32
+	}{
+		{cfg.HealthyRTT - time.Nanosecond, 0, 0},
+		{cfg.HealthyRTT, 0, 0},
+		{cfg.HealthyRTT + time.Nanosecond, 0, 1},
+		{cfg.DegradedRTT - time.Nanosecond, 0, 1},
+		{cfg.DegradedRTT, 1, 1},
+		{cfg.DegradedRTT + time.Nanosecond, 1, 1},
+	} {
+		var w winStats
+		r := &probe.ProbeResult{Success: true, T1: 1000, T2: 2000, T3: 10_000, T4: 10_500}
+		r.T5 = r.T2 + uint64(tc.rtt) + (r.T4 - r.T3)
+		r.T6 = r.T5 + 1000
+		e.account(&w, r)
+		if w.valid != 1 || w.slow != tc.slow || w.notFast != tc.notFast || time.Duration(w.rttSum) != tc.rtt {
+			t.Errorf("RTT %v: %+v; want slow %d, not fast %d", tc.rtt, w, tc.slow, tc.notFast)
+		}
+	}
+}
+
+// A label counts only when it has a verdict in each of the evaluated
+// windows. A label that was probed in the last of them only is neither an
+// alternate nor a sign of scattered loss: nothing is known about it in the
+// other windows.
+func TestMeasuredNeedsEveryWindow(t *testing.T) {
+	f := newFeeder(t, noCandidates())
+	f.run(10, func(w int64) {
+		f.service(dst1, 0x111, 10)
+		f.service(dst1, 0x222, 0)
+		f.service(dst1, 0x333, 0)
+		if w == 3 {
+			f.service(dst1, 0x444, 0) // probed in the third window only
+		}
+	})
+	if len(f.advs) != 1 || f.advs[0].Advice != AdviceSteer || f.at[0] != 3 {
+		t.Fatalf("advisories: %v; want one steer after window 3", f.outcomes())
+	}
+	a := f.advs[0]
+	if a.Evidence.MeasuredLabels != 2 || a.Evidence.HealthyLabels != 2 || a.Evidence.MixedLabels != 0 || len(a.Alternates) != 2 {
+		t.Errorf("evidence %+v with %d alternates; want the two labels that were probed in every window", a.Evidence, len(a.Alternates))
+	}
+}
+
+// A destination keeps its turn at candidate probing through one window in
+// which no flow needs it, for example a window in which the flow has too
+// few probes for a verdict. The evidence of the turn stays, the steer comes
+// with the next three windows, and the engine does not ask the prober for
+// a second set of labels.
+func TestTurnSurvivesOneWindowWithoutAVerdict(t *testing.T) {
+	f := newFeeder(t, testConfig())
+	f.run(20, func(w int64) {
+		if w == 8 {
+			f.probes(dst1, 0x111, kindService, 2, 2, 0) // too few probes: no verdict
+		} else {
+			f.service(dst1, 0x111, 10)
+		}
+		f.candidates(0)
+	})
+	// The flow is degraded from window 1; the candidates are asked for
+	// when that window is judged and count from window 8. Window 8 gives
+	// the flow no verdict, so its three degraded windows in a row are 9 to
+	// 11, in which the candidates are healthy.
+	if len(f.advs) != 1 || f.advs[0].Advice != AdviceSteer || f.at[0] != 11 {
+		t.Fatalf("advisories: %v; want one steer after window 11", f.outcomes())
+	}
+	for _, alt := range f.advs[0].Alternates {
+		if alt.Origin != OriginCandidate || alt.Probes != 30 {
+			t.Errorf("alternate %+v, want a candidate with 30 probes", alt)
+		}
+	}
+	if f.candSets != 1 {
+		t.Errorf("the engine asked for %d candidate sets, want 1: the window without a verdict must not start a new turn", f.candSets)
 	}
 }

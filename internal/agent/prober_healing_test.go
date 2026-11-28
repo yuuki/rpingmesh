@@ -260,3 +260,90 @@ func TestHealingResults_Marked(t *testing.T) {
 		}
 	}
 }
+
+// TestHealingResults_SuccessLeavesTheStaleStreak: a candidate probe that is
+// answered does not reset the streak of timeouts of the pinglist target
+// with the same remote RNIC. With path healing off there are no candidate
+// probes, so the early pinglist refresh must come exactly as without them.
+func TestHealingResults_SuccessLeavesTheStaleStreak(t *testing.T) {
+	target := healingTargets(1)[0]
+	sent := time.Now().Add(-2 * stalePendingTimeout)
+	for _, candidate := range []bool{true, false} {
+		p := fakeProber(8)
+		p.UpdateTargets([]*controller_agent.PingTarget{target})
+		timeOut := func(seq uint64) {
+			p.pending[seq] = &pendingProbe{target: target, meas: probe.NewPendingMeasurement(), createdAt: sent}
+			p.cleanupStalePending()
+			<-p.resultChan
+		}
+		for seq := uint64(1); seq < staleTargetTimeoutStreak; seq++ {
+			timeOut(seq) // one timeout short of the refresh
+		}
+		// A probe to the same remote RNIC is answered.
+		p.deliverResult(100, target, &probe.ProbeResult{Success: true, HealingCandidate: candidate})
+		<-p.resultChan
+		timeOut(101)
+
+		select {
+		case <-p.RefreshHint():
+			if !candidate {
+				t.Error("an answered pinglist probe did not reset the streak (the control case)")
+			}
+		default:
+			if candidate {
+				t.Error("an answered candidate probe reset the streak of pinglist timeouts: the early refresh did not come")
+			}
+		}
+	}
+}
+
+// TestHealingPass_NewCandidatesReplaceTheRunningPass: when the engine hands
+// over a new candidate set, the pass over the old one stops at once. The
+// old labels may belong to a destination the engine no longer records, and
+// a probe whose result cannot be recorded is wasted.
+func TestHealingPass_NewCandidatesReplaceTheRunningPass(t *testing.T) {
+	const interval = time.Second
+	old := healingTargets(100)
+	fresh := make([]*controller_agent.PingTarget, 0, 100)
+	for i := 0; i < 100; i++ {
+		fresh = append(fresh, &controller_agent.PingTarget{
+			TargetGid: fmt.Sprintf("fe80::d%02x", i), TargetQpn: 1, FlowLabel: uint32(0x2000 + i), FlowLabelCount: 1,
+			PinglistType: controller_agent.PinglistType_SERVICE_TRACING,
+		})
+	}
+	p := newSimProber(500*time.Millisecond, nil, nil)
+	p.SetHealingProbeRate(100, interval)
+	p.UpdateHealingTargets(old)
+
+	var start, replacedAt time.Time
+	sends := simSchedule(t, p, 3*time.Second, func(now time.Time) {
+		if start.IsZero() {
+			start = now
+		}
+		// In the middle of the first pass, which takes about a second.
+		if replacedAt.IsZero() && now.Sub(start) >= 300*time.Millisecond {
+			p.UpdateHealingTargets(fresh)
+			replacedAt = now
+		}
+	})
+	sentOld, late := 0, 0
+	for _, tg := range old {
+		for _, at := range sends[tg.GetTargetGid()] {
+			sentOld++
+			if at.After(replacedAt) {
+				late++
+			}
+		}
+	}
+	if sentOld == 0 || sentOld >= len(old) {
+		t.Fatalf("%d probes went to the first set before it was replaced: the test did not replace it in the middle of a pass", sentOld)
+	}
+	if late != 0 {
+		t.Errorf("%d probes went to the old candidates after they were replaced", late)
+	}
+	for _, tg := range fresh {
+		if len(sends[tg.GetTargetGid()]) == 0 {
+			t.Fatalf("the new candidate %s was never probed", tg.GetTargetGid())
+		}
+	}
+}

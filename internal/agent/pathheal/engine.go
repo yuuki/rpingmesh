@@ -113,6 +113,16 @@ func (c Config) Validate() error {
 	return nil
 }
 
+// ResolveRequest asks the agent to resolve the responder of a destination
+// RNIC again now, instead of at the next periodic refresh: the probes along
+// the traced flows toward it time out and the queue pair they are sent to
+// answers nothing, which is what a restart of the destination's agent looks
+// like (see comparable).
+type ResolveRequest struct {
+	SourceGID [16]byte
+	TargetGID [16]byte
+}
+
 // Candidate is one flow label the engine asks the agent to probe toward a
 // destination RNIC, next to the service flows, to learn whether it is a
 // healthy alternate.
@@ -134,6 +144,9 @@ type Output struct {
 	// Candidates holds, for every local RNIC (by GID) whose candidate set
 	// changed, the complete new set; an empty slice clears it.
 	Candidates map[[16]byte][]Candidate
+	// Resolve lists the destinations whose responder should be resolved
+	// again now (see ResolveRequest).
+	Resolve []ResolveRequest
 }
 
 // verdict is the judgement of one path in one window.
@@ -231,7 +244,9 @@ type pairState struct {
 	dst   [16]byte
 	paths map[uint32]*pathState
 
-	// Identity of the destination, from the newest service probe result.
+	// Identity of the destination, from the service probe that was sent
+	// last (at identityAt).
+	identityAt time.Time
 	qpn        uint32
 	ip         string
 	hostname   string
@@ -260,6 +275,20 @@ type pairState struct {
 	lastTurnAt  int64
 	idleWindows int
 	noRoom      bool
+	// resp records, per window, the responder queue pair the probes toward
+	// the destination were sent to. acked, ackQPN and ackAt describe the
+	// newest probe the destination answered: the queue pair that answered
+	// it is the destination's responder as far as the engine knows (see
+	// comparable). resolveAt is the window after which the engine last
+	// asked for the destination to be resolved again and resolveGap the
+	// number of windows it waits before it asks once more (0: it has no
+	// request open).
+	resp       []respWindow
+	acked      bool
+	ackQPN     uint32
+	ackAt      time.Time
+	resolveAt  int64
+	resolveGap int64
 	// suspect is set while a flow of the pair awaits a decision. Only then
 	// does a cluster-monitoring probe toward the destination start a path;
 	// lastSuspect is the newest evaluated window in which it was set (-1
@@ -276,6 +305,53 @@ func (p *pairState) isCandidate(label uint32) bool {
 		}
 	}
 	return false
+}
+
+// respWindow records which responder queue pair the probes of one window
+// toward one destination were sent to.
+type respWindow struct {
+	idx   int64
+	qpn   uint32
+	mixed bool // probes of the window went to more than one queue pair
+}
+
+// observeResponder notes the responder queue pair that probe r, sent in
+// window idx, went to, and, when the probe was answered, that this queue
+// pair is the destination's responder.
+func (p *pairState) observeResponder(idx int64, r *probe.ProbeResult) {
+	w := &p.resp[idx%int64(len(p.resp))]
+	switch {
+	case w.idx != idx:
+		*w = respWindow{idx: idx, qpn: r.TargetQPN}
+	case w.qpn != r.TargetQPN:
+		w.mixed = true
+	}
+	if r.Success && (!p.acked || r.SentAt.After(p.ackAt)) {
+		p.acked, p.ackQPN, p.ackAt = true, r.TargetQPN, r.SentAt
+	}
+}
+
+// comparable reports whether the results of window idx toward the
+// destination can be compared with each other and judged.
+//
+// The agent on the destination host owns the responder queue pair. When
+// that agent restarts, the responder gets a new queue pair number, and
+// probes sent to the old number are not answered until their target is
+// resolved again. The traced flows, the candidate labels and the
+// cluster-monitoring targets are resolved at different times. In between, a
+// label probed on the old number loses every probe and a label probed on
+// the new number loses none, whatever the network does: that difference
+// says nothing about paths. So a window counts only when all its probes
+// went to one queue pair and that queue pair is the one that answered last.
+// A window is judged Settle after it ended, so the windows shortly before
+// the first answer of a new responder are unknown as well; the old
+// responder may already have been gone in them.
+func (p *pairState) comparable(idx int64) bool {
+	w := &p.resp[idx%int64(len(p.resp))]
+	if w.idx != idx {
+		return true // no probe was reported, so there is nothing to judge
+	}
+	return !w.mixed && (!p.acked || p.ackQPN == w.qpn)
 }
 
 // seqWindow records the probe sequence numbers reported for one window of
@@ -391,6 +467,10 @@ func (e *Engine) Observe(r *probe.ProbeResult) {
 	service := r.IsServiceTracing() && !r.HealingCandidate
 	var path *pathState
 	if pair != nil {
+		// Every probe toward a tracked destination tells which queue pair
+		// it was sent to and whether that queue pair answered, also a
+		// cluster-monitoring probe whose label is not tracked.
+		pair.observeResponder(idx, r)
 		path = pair.paths[label]
 	}
 	if path == nil {
@@ -412,6 +492,7 @@ func (e *Engine) Observe(r *probe.ProbeResult) {
 					return
 				}
 				pair = e.newPair(rn, r.TargetGID)
+				pair.observeResponder(idx, r)
 			}
 		default:
 			// A cluster-monitoring probe is evidence only toward a
@@ -437,12 +518,18 @@ func (e *Engine) Observe(r *probe.ProbeResult) {
 	if service {
 		w.service = true
 		path.services = r.Services
-		if pair.qpn != r.TargetQPN && len(pair.candidates) > 0 {
-			rn.candidatesDirty = true // the candidates must follow the new responder
+		// The newest probe by send time, not by arrival: the timeout of a
+		// probe sent to a responder that is gone arrives half a minute
+		// after the answers of the probes sent to its successor.
+		if !r.SentAt.Before(pair.identityAt) {
+			if pair.qpn != r.TargetQPN && pair.probing {
+				rn.candidatesDirty = true // the candidates must follow the new responder
+			}
+			pair.identityAt = r.SentAt
+			pair.qpn = r.TargetQPN
+			pair.ip, pair.hostname, pair.tor = r.TargetIP, r.TargetHostname, r.TargetTorID
+			pair.rdmaDevice, pair.netdev = r.TargetRdmaDevice, r.TargetNetdev
 		}
-		pair.qpn = r.TargetQPN
-		pair.ip, pair.hostname, pair.tor = r.TargetIP, r.TargetHostname, r.TargetTorID
-		pair.rdmaDevice, pair.netdev = r.TargetRdmaDevice, r.TargetNetdev
 	} else if r.HealingCandidate {
 		w.candidate = true
 	}
@@ -450,7 +537,13 @@ func (e *Engine) Observe(r *probe.ProbeResult) {
 }
 
 func (e *Engine) newPair(rn *rnicState, dst [16]byte) *pairState {
-	pair := &pairState{dst: dst, paths: make(map[uint32]*pathState), admittedAt: -1, lastTurnAt: -1, lastSuspect: -1}
+	pair := &pairState{
+		dst: dst, paths: make(map[uint32]*pathState), resp: make([]respWindow, e.ringLen),
+		admittedAt: -1, lastTurnAt: -1, lastSuspect: -1, resolveAt: -1,
+	}
+	for i := range pair.resp {
+		pair.resp[i].idx = -1
+	}
 	rn.pairs[dst] = pair
 	return pair
 }
@@ -634,13 +727,17 @@ func (e *Engine) evaluate(idx int64, now time.Time, out *Output) {
 			}
 		}
 		for _, pair := range rn.pairs {
+			judgeable := complete && pair.comparable(idx)
 			for _, p := range pair.paths {
-				e.judge(p, idx, complete)
+				e.judge(p, idx, judgeable)
 			}
 		}
 		noisy := e.rnicNoisy(rn)
 		var waiting []*pairState
 		for _, pair := range rn.sortedPairs() {
+			if e.resolveDue(pair, idx) {
+				out.Resolve = append(out.Resolve, ResolveRequest{SourceGID: rn.gid, TargetGID: pair.dst})
+			}
 			if e.evaluatePair(rn, pair, idx, running, now, noisy, &budget, out) {
 				waiting = append(waiting, pair)
 			}
@@ -648,6 +745,39 @@ func (e *Engine) evaluate(idx int64, now time.Time, out *Output) {
 		e.admitCandidates(rn, waiting, idx, running)
 		e.expire(rn, idx, now)
 	}
+}
+
+// resolveDue reports whether the destination's responder should be resolved
+// again after window idx: a probe along a traced flow timed out in the
+// window, and the queue pair those probes are sent to has answered no probe
+// that was sent in the window or later. A responder that answers any label
+// in the window is alive, and the timeouts are the network's.
+//
+// The first request goes out with the first such window. While the
+// responder stays silent the request is repeated after DegradedWindows+1
+// windows, then after twice as many, up to the cool-down, so a destination
+// that is down costs the controller little.
+func (e *Engine) resolveDue(pair *pairState, idx int64) bool {
+	silent := false
+	if !pair.acked || pair.ackQPN != pair.qpn || e.windowOf(pair.ackAt) < idx {
+		for _, p := range pair.paths {
+			if w := p.slot(idx); w != nil && w.service && w.lost > 0 {
+				silent = true
+				break
+			}
+		}
+	}
+	if !silent {
+		pair.resolveGap = 0
+		return false
+	}
+	if pair.resolveGap > 0 && idx < pair.resolveAt+pair.resolveGap {
+		return false
+	}
+	first := int64(e.cfg.DegradedWindows) + 1
+	pair.resolveAt = idx
+	pair.resolveGap = min(max(2*pair.resolveGap, first), max(e.cooldownWins, first))
+	return true
 }
 
 // judge sets p's streaks from its verdict in window idx.

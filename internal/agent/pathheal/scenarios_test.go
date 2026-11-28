@@ -6,6 +6,7 @@ package pathheal_test
 // engine's first version.
 
 import (
+	"sort"
 	"testing"
 	"time"
 
@@ -266,4 +267,192 @@ func TestTimeToFirstAdvisory(t *testing.T) {
 			t.Errorf("%d destinations: the first advisory was a steer for %d of them: %v", tc.destinations, n, kinds)
 		}
 	}
+}
+
+// restartScenario is a network without any fault in which the agent on the
+// destination host restarts: its responder gets a new queue pair number, and
+// the probes that still go to the old number are not answered.
+type restartScenario struct {
+	cooldown time.Duration
+	// The cluster-monitoring pinglist toward the destination: its labels,
+	// its probe rate, and how long after the restart it carries the new
+	// queue pair number. No labels: the destination is not on the pinglist.
+	pinglistLabels  int
+	pinglistPPS     float64
+	pinglistRefresh time.Duration
+	// phase shifts the restart within a window, downFor is how long the
+	// peer's responder is away, and honourResolve says whether a request of
+	// the engine to resolve the destination again is served (two seconds
+	// later, with the queue pair number the controller has by then).
+	// Without it the service flows keep the old number until the periodic
+	// refresh, 290 s after the restart.
+	phase, downFor time.Duration
+	honourResolve  bool
+}
+
+// run plays the scenario, three minutes before the restart and seven after
+// it, and returns the simulation and the times, relative to the restart, at
+// which the engine asked to resolve the destination again.
+func (sc restartScenario) run(seed int64) (*sim, []time.Duration) {
+	cfg := defaultEngineConfig()
+	cfg.Cooldown = sc.cooldown
+	s := newSim(seed, cfg)
+	dst := gid(20)
+	restartAt := 3*time.Minute + sc.phase
+	backAt := restartAt + sc.downFor
+	live := func(at time.Duration) uint32 { // the queue pair that answers at a time; 0: none
+		switch {
+		case at < restartAt:
+			return 100
+		case at < backAt:
+			return 0
+		}
+		return 200
+	}
+	registered := func(at time.Duration) uint32 { // what the controller answers
+		if at >= backAt {
+			return 200
+		}
+		return 100
+	}
+	serviceQPN, resolves := uint32(100), []time.Duration{restartAt + 290*time.Second}
+	s.qpnOf = func(_ [16]byte, at time.Duration) uint32 {
+		for len(resolves) > 0 && resolves[0] <= at {
+			serviceQPN = registered(resolves[0])
+			resolves = resolves[1:]
+		}
+		return serviceQPN
+	}
+	var asked []time.Duration
+	s.onResolve = func(r pathheal.ResolveRequest, at time.Duration) {
+		if r.TargetGID != dst {
+			return
+		}
+		asked = append(asked, at-restartAt)
+		if sc.honourResolve {
+			resolves = append(resolves, at+2*time.Second)
+			sort.Slice(resolves, func(i, j int) bool { return resolves[i] < resolves[j] })
+		}
+	}
+	s.pinglistQPN = func(_ [16]byte, at time.Duration) uint32 {
+		if at >= max(backAt, restartAt+sc.pinglistRefresh) {
+			return 200
+		}
+		return 100
+	}
+	for i := 0; i < 4; i++ { // an application with four queue pairs to the peer
+		s.flows = append(s.flows, &simFlow{dst: dst, label: uint32(0x4321 + 0x1111*i)})
+	}
+	for k := 0; k < 6; k++ {
+		s.flows = append(s.flows, &simFlow{dst: gid(byte(30 + k)), label: uint32(0x5000 + k)})
+	}
+	if sc.pinglistLabels > 0 {
+		pt := &simPingTarget{dst: dst, pps: sc.pinglistPPS}
+		for i := 0; i < sc.pinglistLabels; i++ {
+			pt.labels = append(pt.labels, uint32(0x70000+977*i))
+		}
+		s.pingTargets = append(s.pingTargets, pt)
+	}
+	s.fabric = func(p simProbe) simFate {
+		if p.dst == dst && p.qpn != live(p.at) {
+			return simFate{lost: true} // sent to a queue pair that does not exist
+		}
+		return simFate{rttNs: 20_000}
+	}
+	s.run(10 * time.Minute)
+	return s, asked
+}
+
+// A restart of the peer's agent is no path fault. After it, the probes
+// along the traced flows go to the responder's old queue pair number until
+// the destination is resolved again, and time out, while the pinglist
+// carries the new number earlier or later and its labels look healthy. The
+// first version advised to steer onto those pinglist labels, or said "none"
+// for every flow of the peer.
+//
+// With the destination on the pinglist there is no advisory at all, also
+// when the engine's request to resolve again is not served. Without the
+// pinglist there is none when the request is served and the peer's agent is
+// back within two and a half minutes (measured: none up to 170 s, "none"
+// advisories from 200 s on; see TestPeerAgentThatStaysDown).
+func TestPeerAgentRestartGivesNoAdvisory(t *testing.T) {
+	type pinglist struct {
+		name   string
+		labels int
+		pps    float64
+	}
+	lists := []pinglist{
+		{"not on the pinglist", 0, 0},
+		{"64 labels at 2 probes/s", 64, 2},
+		{"5 labels at 10 probes/s", 5, 10},
+		{"13 labels at 10 probes/s", 13, 10},
+	}
+	refreshes := []int{31, 52, 73}
+	phases := []int{0, 4, 8}
+	if testing.Short() {
+		refreshes, phases = []int{31, 73}, []int{0, 6}
+	}
+	for _, pl := range lists {
+		for _, cooldown := range []time.Duration{300 * time.Second, 60 * time.Second} {
+			for _, honour := range []bool{true, false} {
+				if pl.labels == 0 && !honour {
+					continue // see TestPeerAgentThatStaysDown
+				}
+				for _, downFor := range []time.Duration{2 * time.Second, 45 * time.Second, 150 * time.Second} {
+					runs, firstAsk := 0, time.Duration(0)
+					for _, refresh := range refreshes {
+						for _, phase := range phases {
+							sc := restartScenario{
+								cooldown: cooldown, pinglistLabels: pl.labels, pinglistPPS: pl.pps,
+								pinglistRefresh: time.Duration(refresh) * time.Second,
+								phase:           time.Duration(phase) * time.Second, downFor: downFor, honourResolve: honour,
+							}
+							s, asked := sc.run(int64(100 + refresh*10 + phase))
+							runs++
+							if len(s.advisories) != 0 {
+								t.Errorf("%s, cool-down %v, resolve served %v, peer away %v, pinglist refreshed after %ds, phase %ds: advisories %v at %v",
+									pl.name, cooldown, honour, downFor, refresh, phase, reasons(s.advisories), s.advisoryAt)
+							}
+							if len(asked) == 0 {
+								t.Errorf("%s, peer away %v, pinglist refreshed after %ds, phase %ds: the engine never asked to resolve the destination again",
+									pl.name, downFor, refresh, phase)
+								continue
+							}
+							firstAsk = max(firstAsk, asked[0])
+						}
+					}
+					if firstAsk > 70*time.Second {
+						t.Errorf("%s, peer away %v: the first request to resolve came %v after the restart", pl.name, downFor, firstAsk)
+					}
+					if testing.Verbose() {
+						t.Logf("%s, cool-down %v, resolve served %v, peer away %v: no advisory in %d runs; first request at most %v after the restart",
+							pl.name, cooldown, honour, downFor, runs, firstAsk.Round(time.Second))
+					}
+				}
+			}
+		}
+	}
+}
+
+// A peer whose agent stays down is not told apart from a destination that
+// no path reaches: every label loses every probe. The engine never advises
+// to steer; after two turns of candidates it says "none" because no label
+// is healthy, and it keeps asking for the destination to be resolved.
+func TestPeerAgentThatStaysDown(t *testing.T) {
+	sc := restartScenario{cooldown: 300 * time.Second, downFor: 30 * time.Minute, honourResolve: true}
+	s, asked := sc.run(7)
+	if len(s.advisories) == 0 {
+		t.Fatal("no advisory for flows whose destination answers nothing for seven minutes")
+	}
+	for i, a := range s.advisories {
+		if a.Advice != pathheal.AdviceNone || a.Reason != pathheal.ReasonNoHealthyAlternate {
+			t.Errorf("advisory %d at %v is %s/%s, want none/%s", i, s.advisoryAt[i], a.Advice, a.Reason, pathheal.ReasonNoHealthyAlternate)
+		}
+	}
+	// Requests about 1, 1.7, 3 and 5.7 minutes after the agent stopped, then
+	// one per cool-down.
+	if len(asked) != 4 {
+		t.Errorf("the engine asked %d times in seven minutes to resolve the destination (at %v), want 4", len(asked), asked)
+	}
+	t.Logf("first advisory %v after the agent stopped; resolve requests at %v", s.advisoryAt[0]-3*time.Minute, asked)
 }

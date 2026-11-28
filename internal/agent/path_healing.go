@@ -27,11 +27,22 @@ type pathHealing struct {
 	service   *pathheal.Service
 	publisher *pathheal.Publisher
 	// probers maps the GID of each local RNIC to its prober, which probes
-	// the candidate labels the engine asks for.
+	// the candidate labels the engine asks for, and devices maps it to the
+	// RDMA device name, by which the service monitor knows the RNIC.
 	probers map[[16]byte]*Prober
+	devices map[[16]byte]string
+	// resolver resolves a destination again when the engine asks for it;
+	// the service monitor in the agent.
+	resolver serviceResolveRequester
 	// active is true from creation to stop; it feeds
 	// rpingmesh.agent.path_healing_active.
 	active atomic.Bool
+}
+
+// serviceResolveRequester is the part of the service monitor path healing
+// uses: a non-blocking request to resolve a remote RNIC's responder again.
+type serviceResolveRequester interface {
+	RequestResolve(device string, remoteGID [16]byte)
 }
 
 // pathHealingEngineConfig maps the path_healing_* keys onto the engine's
@@ -111,7 +122,11 @@ func (a *Agent) newPathHealing(engineCfg pathheal.Config) (*pathHealing, error) 
 		return nil, err
 	}
 
-	h := &pathHealing{publisher: publisher, probers: make(map[[16]byte]*Prober, len(a.rnics))}
+	h := &pathHealing{
+		publisher: publisher,
+		probers:   make(map[[16]byte]*Prober, len(a.rnics)),
+		devices:   make(map[[16]byte]string, len(a.rnics)),
+	}
 	for _, r := range a.rnics {
 		if r.prober == nil || r.dev == nil {
 			continue
@@ -123,13 +138,29 @@ func (a *Agent) newPathHealing(engineCfg pathheal.Config) (*pathHealing, error) 
 			continue
 		}
 		h.probers[gid] = r.prober
+		h.devices[gid] = r.dev.Info.DeviceName
 		if engineCfg.CandidateLabels > 0 {
 			r.prober.SetHealingProbeRate(float64(a.cfg.PathHealingCandidateProbeRatePerSecond), a.cfg.PathHealingCandidateInterval())
 		}
 	}
 	h.service = pathheal.NewService(engine, publisher, h.setCandidates)
+	h.service.SetResolveSink(h.requestResolve)
 	h.active.Store(true)
 	return h, nil
+}
+
+// requestResolve passes the engine's requests to resolve a destination
+// again on to the service monitor. It runs on the engine goroutine and does
+// not block.
+func (h *pathHealing) requestResolve(requests []pathheal.ResolveRequest) {
+	if h.resolver == nil {
+		return
+	}
+	for _, r := range requests {
+		if device, ok := h.devices[r.SourceGID]; ok {
+			h.resolver.RequestResolve(device, r.TargetGID)
+		}
+	}
 }
 
 // setCandidates hands the candidate labels of one local RNIC to its prober.

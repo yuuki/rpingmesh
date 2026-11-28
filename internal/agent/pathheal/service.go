@@ -31,6 +31,10 @@ type Sink interface {
 // whenever it changes.
 type CandidateSink func(sourceGID [16]byte, candidates []Candidate)
 
+// ResolveSink receives the destinations whose responder the engine wants
+// resolved again. It must not block.
+type ResolveSink func(requests []ResolveRequest)
+
 // Service runs an Engine on one goroutine: it feeds it the probe results the
 // agent offers, advances it on a ticker, publishes its advisories and hands
 // its candidate labels to the probers.
@@ -39,6 +43,7 @@ type Service struct {
 	in         chan *probe.ProbeResult
 	sink       Sink
 	candidates CandidateSink
+	resolve    ResolveSink
 	// interval is how often the engine is advanced (see SetAdvanceInterval).
 	interval time.Duration
 	logger   zerolog.Logger
@@ -78,6 +83,14 @@ func NewService(engine *Engine, sink Sink, candidates CandidateSink) *Service {
 // Call it before Start.
 func (s *Service) SetAdvanceInterval(d time.Duration) {
 	s.interval = d
+}
+
+// SetResolveSink sets the receiver of the engine's requests to resolve a
+// destination again (see ResolveRequest). Without one the requests are
+// dropped and a destination whose agent restarted is resolved at the
+// agent's periodic refresh only. Call it before Start.
+func (s *Service) SetResolveSink(sink ResolveSink) {
+	s.resolve = sink
 }
 
 // Offer hands one probe result to the engine without blocking; it reports
@@ -159,6 +172,17 @@ func (s *Service) advance(now time.Time) {
 	if s.candidates != nil {
 		for gid, list := range out.Candidates {
 			s.candidates(gid, list)
+		}
+	}
+	if len(out.Resolve) > 0 {
+		// At most one line per engine step, and the engine asks for a
+		// destination again only after a growing number of windows.
+		s.logger.Info().
+			Int("destinations", len(out.Resolve)).
+			Bool("forwarded", s.resolve != nil).
+			Msg("Probes along traced flows are not answered by the responder they are sent to; resolving the destinations again")
+		if s.resolve != nil {
+			s.resolve(out.Resolve)
 		}
 	}
 	stats := s.engine.Stats()

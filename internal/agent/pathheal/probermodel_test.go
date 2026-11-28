@@ -97,6 +97,7 @@ type sim struct {
 	advisoryAt                    []time.Duration
 	sent                          map[simKind]int
 	onAdvisory                    func(a pathheal.Advisory, at time.Duration)
+	onResolve                     func(r pathheal.ResolveRequest, at time.Duration)
 	dropResult                    func(r *probe.ProbeResult) bool // result lost between prober and engine
 	candSendTimes                 map[uint32][]time.Duration
 	recordCandTimes               bool
@@ -308,6 +309,11 @@ func (s *sim) step() {
 			s.candidates = list
 			s.candPass = nil // UpdateHealingTargets abandons the running pass
 		}
+		for _, r := range out.Resolve {
+			if s.onResolve != nil {
+				s.onResolve(r, s.now)
+			}
+		}
 		for _, a := range out.Advisories {
 			s.advisories = append(s.advisories, a)
 			s.advisoryAt = append(s.advisoryAt, s.now)
@@ -326,8 +332,8 @@ func (s *sim) run(d time.Duration) {
 }
 
 // member is the ECMP member a label takes on a fabric that hashes the UDP
-// source port over m members. A multiplicative hash, unrelated to the
-// author's.
+// source port over m members. A multiplicative hash, unrelated to the one
+// of sim_test.go.
 func member(label uint32, m int) int {
 	h := uint32(pathheal.UDPSourcePort(label)) * 2654435761
 	return int((h >> 16) % uint32(m))

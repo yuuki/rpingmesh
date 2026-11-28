@@ -360,3 +360,71 @@ func TestPathHealing_EndToEnd(t *testing.T) {
 	}
 	_ = candidateTargets.Load()
 }
+
+// recordingResolver records the requests to resolve a remote again.
+type recordingResolver struct {
+	mu       sync.Mutex
+	requests []string
+}
+
+func (r *recordingResolver) RequestResolve(device string, remoteGID [16]byte) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.requests = append(r.requests, device+" "+probe.FormatGID(remoteGID))
+}
+
+func (r *recordingResolver) snapshot() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]string(nil), r.requests...)
+}
+
+// TestPathHealing_AsksToResolveASilentDestination: when no probe toward the
+// destination of a traced flow is answered, which is what a restart of the
+// peer's agent looks like, the engine's request to resolve the destination
+// again reaches the service monitor with the name of the local device.
+func TestPathHealing_AsksToResolveASilentDestination(t *testing.T) {
+	a, p := healingTestAgent(t)
+	a.cfg.PathHealingEnabled, a.cfg.ServiceTracingEnabled = true, true
+	h, err := a.newPathHealing(pathheal.Config{
+		Window: 200 * time.Millisecond, Settle: 300 * time.Millisecond,
+		DegradedWindows: 2, MinProbes: 3, LossRatio: 0.1,
+		MinHealthyAlternates: 2, Cooldown: time.Hour,
+		CandidateLabels: 3, MaxCandidatePaths: 3, MaxPaths: 64,
+	})
+	if err != nil {
+		t.Fatalf("newPathHealing: %v", err)
+	}
+	a.healing = h
+	t.Cleanup(h.stop)
+	resolver := &recordingResolver{}
+	h.resolver = resolver
+
+	a.createResultsFanIn()
+	stopFanInAtCleanup(t, a, []*Prober{p})
+	h.service.SetAdvanceInterval(20 * time.Millisecond)
+	h.service.Start(context.Background())
+
+	flow := &controller_agent.PingTarget{
+		TargetGid: "fe80::b01", TargetQpn: 777, TargetTorId: "tor-b",
+		FlowLabel: 0x12345, FlowLabelCount: 1, PinglistType: controller_agent.PinglistType_SERVICE_TRACING,
+	}
+	dstGID, _ := probe.ParseGID("fe80::b01")
+	want := "mlx5_0 " + probe.FormatGID(dstGID)
+	deadline := time.Now().Add(30 * time.Second)
+	for seq := uint64(1); ; seq++ {
+		r := &probe.ProbeResult{SentAt: time.Now(), FailureReason: probe.FailureTimeout}
+		fillTargetMetadata(r, seq, flow.GetFlowLabel(), flow)
+		p.emitResult(r)
+		if got := resolver.snapshot(); len(got) > 0 {
+			if got[0] != want {
+				t.Errorf("request = %q, want %q", got[0], want)
+			}
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the engine did not ask to resolve a destination that answers nothing")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}

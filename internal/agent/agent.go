@@ -1045,6 +1045,12 @@ func (a *Agent) Start(ctx context.Context) error {
 		}
 	}
 	if a.healing != nil {
+		if a.serviceMonitor != nil {
+			// The engine asks the service monitor to resolve a destination
+			// again when its responder stops answering (a peer agent that
+			// restarted).
+			a.healing.resolver = a.serviceMonitor
+		}
 		a.healing.service.Start(ctx)
 	}
 

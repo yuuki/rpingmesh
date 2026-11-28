@@ -456,3 +456,188 @@ func TestEvidenceStore_SpanGoesStale(t *testing.T) {
 		t.Errorf("span holds %d windows one nanosecond later, want none", len(span))
 	}
 }
+
+// TestRule_UnevenLossStaysOneComponent pins the dispersion discount where
+// it decides the result. The paths of tor-0 lose 4% or nothing, at random:
+// loss that piles up on some paths, as a fault does when each path uses one
+// flow label. By chance some RNICs of tor-0 have more lossy paths than
+// others. That excess is the ToR's unevenness, not a fault of those RNICs:
+// the evidence for them is discounted by the dispersion of the ToR that
+// covers their events, and the ToR is not replaced by its parts, which
+// always fit over-dispersed counts better. The ToR is the one finding.
+func TestRule_UnevenLossStaysOneComponent(t *testing.T) {
+	// A fixed pseudo-random choice per path, the same in every window.
+	lossy := func(st, sr, dt, dr int) bool {
+		h := uint32(st*131+sr*31+dt*17+dr*7+1) * 2654435761
+		return (h>>13)%2 == 0
+	}
+	window := meshWindow(4, 6, 1000, func(st, sr, dt, dr int) uint32 {
+		if (st == 0 || dt == 0) && lossy(st, sr, dt, dr) {
+			return 40
+		}
+		return 0
+	})
+	s := newSolver(spanOf(t, nil, repeat(window, 3)...), KindLoss, testParams())
+	findings := s.solve()
+	requireLocalized(t, findings, KindLoss, "tor/tor-0")
+
+	// The test needs RNICs that stand out, or it would pass without the
+	// discount: at least one RNIC of tor-0 must gain enough on top of the
+	// ToR to enter an explanation on its own evidence.
+	tor := s.baseTor
+	phi := s.dispersion(tor, s.theta[tor])
+	standsOut := 0
+	for r := range s.sp.rnics {
+		if s.sp.rnics[r].tor != 0 {
+			continue
+		}
+		if _, gain := s.fit(int32(r)); gain >= s.p.detectNats() {
+			standsOut++
+			if gain/phi >= s.p.detectNats() {
+				t.Errorf("RNIC %s gains %v on top of the ToR, still %v after the ToR's dispersion %v: the test needs evidence the discount removes",
+					s.sp.rnics[r].gid, gain, gain/phi, phi)
+			}
+		}
+	}
+	if standsOut == 0 {
+		t.Fatalf("no RNIC of tor-0 stands out on top of the ToR (dispersion %v): the test does not exercise the discount", phi)
+	}
+}
+
+// TestRule_DirectionIsJudgedPerPathClass pins that the direction rule
+// compares probes of the same kind. The uplinks of tor-0 are dead: every
+// path between tor-0 and the other ToRs fails, in both directions, and the
+// paths under tor-0 are fine. One RNIC of tor-0, gid-0-3, is probed only
+// from under its ToR. The probes of gid-0-0 to it are delivered, which says
+// nothing about the paths that leave the ToR: the RNICs of tor-0 are not
+// taken as "not answering", and the uplinks are reported.
+func TestRule_DirectionIsJudgedPerPathClass(t *testing.T) {
+	var window []obs
+	for _, o := range meshWindow(4, 4, 1000, func(st, sr, dt, dr int) uint32 {
+		if (st == 0) != (dt == 0) {
+			return 1000
+		}
+		return 0
+	}) {
+		// Nobody outside tor-0 probes gid-0-3, and it probes nobody outside.
+		if (o.dst == "gid-0-3" && o.srcTor != "tor-0") || (o.src == "gid-0-3" && o.dstTor != "tor-0") {
+			continue
+		}
+		window = append(window, o)
+	}
+	sp := spanOf(t, nil, repeat(window, 3)...)
+	findings := localize(sp, testParams(), testParams())
+	if sp.unanswering != 0 {
+		t.Errorf("%d RNICs marked as not answering: the probes under the ToR do not vouch for the paths that leave it", sp.unanswering)
+	}
+	requireLocalized(t, findings, KindLoss, "tor_uplink/tor-0")
+}
+
+// TestRule_RTTTrialsArePerProbe pins the normalization of the RTT signal.
+// Every probe of a healthy fabric is slow with the same small probability.
+// A window's p99 over fewer than 100 probes is their maximum, so a path
+// with 90 probes per window is over the threshold three times as often as
+// one with 30. tor-0 is a large rack whose paths are probed 90 times, all
+// other paths 30 times. Per probe, tor-0 is like the rest and nothing is
+// reported; counted per window, its paths would violate three times as
+// often as the others'.
+func TestRule_RTTTrialsArePerProbe(t *testing.T) {
+	const slow = 2 * simRTTThresholdNs
+	// One window over the threshold per 3000 probes: at the baseline.
+	violates := func(pathIndex, window int, probes uint32) bool {
+		every := int(3000 / probes) // 100 windows at 30 probes, 33 at 90
+		return (pathIndex*7+window*13)%every == 0
+	}
+	var windows [][]obs
+	for w := 0; w < 4; w++ {
+		var window []obs
+		for i, o := range meshWindow(6, 6, 30, func(int, int, int, int) uint32 { return 0 }) {
+			if o.srcTor == "tor-0" || o.dstTor == "tor-0" {
+				o.total = 90
+			}
+			if violates(i, w, o.total) {
+				o.p99 = slow
+			}
+			window = append(window, o)
+		}
+		windows = append(windows, window)
+	}
+	sp := spanOf(t, nil, windows...)
+	rtt := testParams()
+	rtt.baseline = baselineRTTViolationRatio
+	requireNone(t, localize(sp, testParams(), rtt))
+
+	// The evidence is what the test says it is: tor-0's paths violate about
+	// three times as often per window, and as often per probe.
+	var torWindows, torBad, torProbes, restWindows, restBad, restProbes float64
+	for _, p := range sp.paths {
+		windowsSeen := float64(len(windows))
+		if sp.tors[sp.rnics[p.src].tor].name == "tor-0" || sp.tors[sp.rnics[p.dst].tor].name == "tor-0" {
+			torWindows, torBad, torProbes = torWindows+windowsSeen, torBad+float64(p.rttBad), torProbes+float64(p.rttTrials)
+		} else {
+			restWindows, restBad, restProbes = restWindows+windowsSeen, restBad+float64(p.rttBad), restProbes+float64(p.rttTrials)
+		}
+	}
+	perWindow := (torBad / torWindows) / (restBad / restWindows)
+	perProbe := (torBad / torProbes) / (restBad / restProbes)
+	if perWindow < 2.5 || perProbe < 0.8 || perProbe > 1.25 {
+		t.Fatalf("tor-0 violates %.2f times as often per window and %.2f times per probe; the test needs about 3 and 1", perWindow, perProbe)
+	}
+}
+
+// TestRule_CatchAllCompetesWithALargeRack pins that the background is an
+// alternative to a component the facts describe. tor-0 holds 12 of 18
+// RNICs, so nine paths in ten are tor-0's. All paths lose more than the
+// baseline: tor-0's 0.15%, the others 0.12% (a baseline set too low for
+// this fabric, with the small difference chance produces). "tor-0" explains
+// the evidence two nats better than "every path", which is no reason to
+// name the ToR: the finding lists both. With the other paths at the
+// baseline, the ToR stands out and is named.
+func TestRule_CatchAllCompetesWithALargeRack(t *testing.T) {
+	sizes := []int{12, 2, 2, 2}
+	window := func(otherLost func(i int) uint32) []obs {
+		var out []obs
+		i := 0
+		for st, sn := range sizes {
+			for sr := 0; sr < sn; sr++ {
+				for dt, dn := range sizes {
+					for dr := 0; dr < dn; dr++ {
+						if st == dt && sr == dr {
+							continue
+						}
+						lost := uint32(3)
+						if st != 0 && dt != 0 {
+							lost = otherLost(i)
+							i++
+						}
+						out = append(out, link(st, sr, dt, dr, 2000, lost))
+					}
+				}
+			}
+		}
+		return out
+	}
+
+	// 12 of the 30 other paths lose 3 of 2000 probes, 18 lose 2.
+	above := window(func(i int) uint32 {
+		if i%5 < 2 {
+			return 3
+		}
+		return 2
+	})
+	findings := solveLoss(t, nil, repeat(above, 3)...)
+	if len(findings) != 1 || findings[0].State == StateLocalized {
+		t.Fatalf("want one finding that is not localized, got:%s", describeFindings(findings))
+	}
+	var kinds []string
+	for _, sus := range findings[0].Suspects {
+		kinds = append(kinds, sus.Component.identity())
+	}
+	if got := strings.Join(kinds, ","); !strings.Contains(got, "tor/tor-0") || !strings.Contains(got, ComponentBackground) {
+		t.Errorf("candidates = %s, want the ToR and the background among them", got)
+	}
+
+	// The other paths at the baseline (2 of 2000): the ToR is the place.
+	atBaseline := window(func(int) uint32 { return 2 })
+	requireLocalized(t, solveLoss(t, nil, repeat(atBaseline, 3)...), KindLoss, "tor/tor-0")
+}

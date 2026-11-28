@@ -1185,13 +1185,13 @@ func (s *solver) alternatives(c int32) []candidate {
 			if (s.selected[other] && other != c) || s.catchAll[other] || !s.isEligible(other) {
 				continue
 			}
-			// The fabric and the background stand for what the facts do
-			// not describe. They are no alternative to a component the
-			// facts do describe: in a fabric of one spine group, the
-			// fabric has that group's very paths.
-			if other >= s.fabric && c < s.fabric {
-				continue
-			}
+			// The fabric and the background are alternatives like any
+			// other. Fitted in the place of a faulty component they gain
+			// little: their other paths are clean and speak against them.
+			// They gain as much as the component when every path is
+			// degraded alike (a baseline set too low for this fabric) and
+			// the component merely holds most of the paths, as a rack does
+			// that is much larger than the others.
 			if theta, gain := s.fit(other); gain > 0 {
 				cands = append(cands, candidate{comp: other, theta: theta, gain: gain / phi})
 			}

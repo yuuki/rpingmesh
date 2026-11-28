@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -362,6 +363,34 @@ func TestListen_ModeAndDirectory(t *testing.T) {
 		_, err := Listen(filepath.Join(dir, "s.sock"), 0o660, goldenHello())
 		if err == nil || !strings.Contains(err.Error(), "belongs to uid") {
 			t.Errorf("Listen error = %v", err)
+		}
+	})
+
+	// docs/path-healing.md, "Access": a directory with the setgid bit gives
+	// the socket a group of its own without the agent calling chown.
+	t.Run("setgid directory gives the socket its group", func(t *testing.T) {
+		if os.Geteuid() != 0 {
+			t.Skip("needs root to give a directory another group")
+		}
+		dir := socketDir(t)
+		if err := os.Chown(dir, os.Geteuid(), 23456); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(dir, 0o750|os.ModeSetgid); err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(dir, "s.sock")
+		p, err := Listen(path, 0o660, goldenHello())
+		if err != nil {
+			t.Fatalf("Listen in a setgid directory: %v", err)
+		}
+		defer p.Close()
+		info, err := os.Lstat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st, ok := info.Sys().(*syscall.Stat_t); !ok || st.Gid != 23456 || info.Mode().Perm() != 0o660 {
+			t.Errorf("socket has gid %v and mode %v, want gid 23456 and mode 0660", st, info.Mode())
 		}
 	})
 

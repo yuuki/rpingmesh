@@ -310,7 +310,10 @@ controller takes it as evidence only from the agent that holds *a*:
   registration; agents register again every 60 s). A summary whose source
   RNIC is not registered to the report's `agent_id` is refused
   (`reason="foreign"`). It still reaches the per-path SLO detection, which
-  is unchanged.
+  is unchanged. The record exists only with fault localization enabled:
+  without it `RegisterAgent` keeps nothing in the controller process, as
+  before. The record is bounded; see [Bounds](#bounds) for what happens
+  when it is full.
 - **One agent per source RNIC.** The evidence store keeps an RNIC with the
   agent that reports it, and refuses another reporter for that RNIC until
   the agent has been silent for 15 minutes. This holds when the analyzer is
@@ -334,6 +337,22 @@ above stop the cheaper mistakes and abuses: a report that names another
 agent's RNICs, counts that outweigh the fleet, a reporter that fills the
 windows. Whoever can register is trusted like an agent. Restrict the port
 to the agents (`tls_mode: mtls`, network policy).
+
+What such a client can do was tried in the review of this design, through
+`RegisterAgent` and `ReportProbeAnalysis` only:
+
+- **Name a healthy ToR with full confidence.** Fake agents that each
+  register one fake RNIC under the victim's ToR ID and then report
+  ordinary-looking loss on their paths get that ToR reported as `localized`
+  with a confidence of 1.00. It worked with 12, 24 and 64 fake agents; with
+  4, the result was four `rnic` findings on the fake RNICs. Nothing in the
+  evidence tells these reports from real ones: they pass every check above.
+- **Lock out the true owner of an RNIC**, as far as the code reads; this
+  was not tried against a real registry. A client that registers an RNIC's
+  GID under its own `agent_id` before the real agent does holds the RNIC:
+  the registry skips the real agent's registration of it while the other
+  row is active, the real agent's reports for that RNIC are then refused as
+  `foreign`, and the client's reports are taken instead.
 
 **The record is per controller process.** It is this process's memory of
 the registrations it served, not a registry query, so a report costs no
@@ -891,7 +910,7 @@ Cardinality of each attribute:
 | `tor` | the ToR of an `rnic`, `tor` or `tor_uplink` suspect | the ToRs that report |
 | `spine_group` | the group of a `spine_group` suspect, or of the suspect's ToR | the groups in the topology file |
 | `rail` | the rail of a `rail` or `spine_group` suspect, or of the suspect's ToR | the rails in the topology file |
-| `reason` | `foreign`, `implausible`, `out_of_range`, `unattributable` | 4 |
+| `reason` | `foreign`, `unrecorded`, `implausible`, `out_of_range`, `unattributable` | 5 |
 
 `spine_group` and `rail` are functions of `tor` on the suspects that carry
 one, so they add no series. A suspected RNIC is counted under its ToR, a
@@ -951,6 +970,41 @@ For *P* paths in the span, *F* of them with events, and *C* components
   more than one window ahead of the controller's clock, are too old for a
   span or are not aligned are refused. The agent table holds at most
   262 144 RNICs, each with an agent ID of at most 255 bytes.
+- **Memory and time, the record of registrations:** with fault localization
+  enabled, the controller service keeps one record per registered RNIC:
+  the agent ID (at most 255 bytes), the responder queue pair, and the time
+  of the registration. It holds at most 262 144 records, about 16 times the
+  RNICs of the fabric measured above. A registration reads and writes the
+  records of its own RNICs and nothing else, whatever the table holds: a
+  whole heartbeat registration at a full table took about 8 µs in a test
+  without a database, as it does at an empty table.
+  Expired records are not searched for. The records are kept in two
+  generations of five minutes; a record that is written again moves to the
+  current one, and the older generation is dropped as a whole once all of
+  its records have expired. An expired record so leaves the table within
+  ten minutes.
+
+  **When the table is full**, an RNIC that is not in it is not recorded.
+  The records of the agents in it stay: evicting one for a newcomer would
+  let a flood of registrations push out the real agents. For an agent that
+  registers while the table is full, this means:
+  - its registration and its pinglists are served as always;
+  - its summaries are refused as evidence, counted on
+    `rpingmesh.analyzer.localization_refused_summaries_total{reason="unrecorded"}`
+    and in the localizer's warning. `unrecorded` is given to every summary
+    that fails the check of its reporter within five minutes of an RNIC
+    that could not be recorded, so it can include summaries that are
+    `foreign`;
+  - the probes that other agents send to its RNICs are left out of the
+    evidence, as for a [responder that changed](#responders-that-changed):
+    nothing would tell when its responder changes;
+  - the controller logs a warning, at most once a minute, with the number
+    of RNICs it could not record.
+
+  The table makes room when records expire: at most ten minutes after the
+  registrations that filled it stop. A deployment with more than 262 144
+  RNICs under one controller would stay in this state; none of this size
+  was considered.
 - **Memory, evaluation:** O(P) for the copy and the span, O(C + 14·F) for the
   solver (a path crosses at most 14 components).
 - **Time:** O(14·P) to sum each component's trials, then O(F) per fit of a
@@ -1221,6 +1275,10 @@ the parser.
   maintenance, or a rack that loses power) leaves nothing under the ToR
   that reports, so the ToR and its uplinks explain the same evidence: one
   `ambiguous` finding per rail that lists both, not one finding per host.
+  That finding has no `silent` mark, although no host of the rack reports:
+  the mark is set on a suspected RNIC or host, and this finding names
+  neither. Nothing in it says that the cause may be the hosts and not the
+  switch.
   When every agent of the fleet restarts within a minute and this
   controller is not told (the agents register with another controller
   process), no RNIC is left whose probes show that the network is intact:

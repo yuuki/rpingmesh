@@ -276,9 +276,7 @@ func setupAnalyzer(cfg *config.ControllerConfig, svc *controller.ControllerServi
 		log.Info().Msg("Analyzer disabled")
 		return nil, nil, nil
 	}
-	// Only the agent that registered an RNIC with this controller states
-	// localization evidence for it.
-	localization, err := localizationConfig(cfg, svc.HoldsRNIC)
+	localization, err := localizationConfig(cfg, svc)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -371,12 +369,24 @@ func setupAnalyzer(cfg *config.ControllerConfig, svc *controller.ControllerServi
 	return az, provider, nil
 }
 
+// sourceRecord is the controller service's record of which agent registered
+// each RNIC with it (controller.ControllerService).
+type sourceRecord interface {
+	TrackSources()
+	HoldsRNIC(agentID, gid string) bool
+	SourcesUnrecorded() bool
+}
+
 // localizationConfig returns the fault localization settings, or nil when
 // localization is disabled. It reads the topology file when one is
-// configured. verifySource reports whether an RNIC is registered to an
-// agent; the localizer takes a path summary as evidence only from the agent
-// that holds the summary's source RNIC.
-func localizationConfig(cfg *config.ControllerConfig, verifySource func(agentID, sourceGID string) bool) (*analyzer.LocalizationConfig, error) {
+// configured.
+//
+// The localizer takes a path summary as evidence only from the agent that
+// registered the summary's source RNIC with this controller. With
+// localization enabled, sources is therefore told to record the
+// registrations it serves; with it disabled, sources is left alone and
+// keeps no record. A nil sources leaves every reporter accepted.
+func localizationConfig(cfg *config.ControllerConfig, sources sourceRecord) (*analyzer.LocalizationConfig, error) {
 	if !cfg.AnalyzerLocalizationEnabled {
 		return nil, nil
 	}
@@ -385,7 +395,6 @@ func localizationConfig(cfg *config.ControllerConfig, verifySource func(agentID,
 		BaselineLossRatio: cfg.AnalyzerLocalizationBaselineLossRatio,
 		MinConfidence:     cfg.AnalyzerLocalizationMinConfidence,
 		MaxPathsPerWindow: cfg.AnalyzerLocalizationMaxPathsPerWindow,
-		VerifySource:      verifySource,
 	}
 	if path := cfg.AnalyzerLocalizationTopologyFile; path != "" {
 		topo, err := analyzer.LoadTopologyFile(path)
@@ -393,6 +402,11 @@ func localizationConfig(cfg *config.ControllerConfig, verifySource func(agentID,
 			return nil, fmt.Errorf("analyzer_localization_topology_file: %w", err)
 		}
 		loc.Topology = topo
+	}
+	if sources != nil {
+		sources.TrackSources()
+		loc.VerifySource = sources.HoldsRNIC
+		loc.SourcesUnrecorded = sources.SourcesUnrecorded
 	}
 	return loc, nil
 }

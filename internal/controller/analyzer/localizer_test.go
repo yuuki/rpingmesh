@@ -1187,6 +1187,57 @@ func TestLocalizer_RefusalsAreCountedByReason(t *testing.T) {
 	}
 }
 
+// TestLocalizer_NamesAFullRecordOfRegistrations verifies the reason given
+// for refusing the summaries of an agent that the verifier does not confirm
+// while its record of registrations is full: "unrecorded", in the metric and
+// in the warning, because the agent may have registered and found no room.
+// With room in the record the same summaries are "foreign". Summaries of
+// confirmed sources are evidence either way.
+func TestLocalizer_NamesAFullRecordOfRegistrations(t *testing.T) {
+	metrics, reader := newTestMetrics(t)
+	full := false
+	az, clock := newTestLocalizer(t, LocalizationConfig{
+		VerifySource:      func(agentID, _ string) bool { return agentID == "host-a" },
+		SourcesUnrecorded: func() bool { return full },
+	}, metrics)
+	var logs bytes.Buffer
+	az.loc.logger = zerolog.New(&logs)
+	clock.ns = windowEnd(0)
+	report := func(agentID, src string, n int) {
+		summaries := make([]*controller_agent.PathSummary, 0, n)
+		for i := 0; i < n; i++ {
+			summaries = append(summaries, obs{src: src, srcTor: "tor-0", dst: fmt.Sprintf("dst-%d", i), dstTor: "tor-1", total: 30}.summary(0))
+		}
+		az.Ingest(context.Background(), &controller_agent.ProbeAnalysisReport{AgentId: agentID, Summaries: summaries})
+	}
+
+	report("host-new", "n", 2)
+	full = true
+	report("host-new", "n", 3)
+	report("host-a", "a", 1)
+
+	got := map[string]int64{}
+	for _, p := range collectSum(t, reader, "rpingmesh.analyzer.localization_refused_summaries_total").DataPoints {
+		reason, _ := p.Attributes.Value("reason")
+		got[reason.AsString()] = p.Value
+	}
+	if want := map[string]int64{RefusedForeign: 2, RefusedUnrecorded: 3}; fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Errorf("refused by reason = %v, want %v", got, want)
+	}
+	if stats := az.loc.store.stats; stats.accepted != 1 || stats.refused() != 5 {
+		t.Errorf("accepted %d and refused %d summaries, want 1 and 5", stats.accepted, stats.refused())
+	}
+
+	az.loc.logRefusals()
+	var line map[string]any
+	if err := json.Unmarshal(bytes.TrimSpace(logs.Bytes()), &line); err != nil {
+		t.Fatalf("%v: %s", err, logs.String())
+	}
+	if line["unrecorded"] != float64(3) || line["foreign"] != float64(2) || !strings.Contains(line["message"].(string), "record of registrations is full") {
+		t.Errorf("warning = %v", line)
+	}
+}
+
 // TestLocalizer_LogsUnansweringRNICs verifies that the localizer says, once,
 // that it leaves out the paths to RNICs that do not answer, and how many.
 func TestLocalizer_LogsUnansweringRNICs(t *testing.T) {

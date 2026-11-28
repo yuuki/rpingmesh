@@ -1155,7 +1155,7 @@ With `analyzer_localization_enabled`, the analyzer also exports:
 | `rpingmesh.analyzer.localization_suspect_confidence` | Gauge | the same | Highest confidence (0 to 1) among the suspects of the attribute set |
 | `rpingmesh.analyzer.localization_runs_total` | Counter | — | Evaluations, one per change of the evidence |
 | `rpingmesh.analyzer.localization_dropped_paths_total` | Counter | — | Path summaries left out because a window reached `analyzer_localization_max_paths_per_window` or its memory budget, or one agent its share of a window |
-| `rpingmesh.analyzer.localization_refused_summaries_total` | Counter | `reason` (`foreign`, `implausible`, `out_of_range`, `unattributable`) | Path summaries refused as evidence. `foreign`: the source RNIC is not registered to the reporting agent with this controller. A steady rate means that fault localization gets less evidence than the agents send, or none |
+| `rpingmesh.analyzer.localization_refused_summaries_total` | Counter | `reason` (`foreign`, `unrecorded`, `implausible`, `out_of_range`, `unattributable`) | Path summaries refused as evidence. `foreign`: the source RNIC is not registered to the reporting agent with this controller. `unrecorded`: the same while the controller's record of registrations (at most 262144 RNICs) is full, so the reporter may be an agent that could not be recorded. A steady rate means that fault localization gets less evidence than the agents send, or none |
 
 `component` is `rnic`, `host`, `tor`, `tor_uplink`, `spine_group`, `rail`,
 `fabric` or `background`. A suspected RNIC is counted under its ToR, and a
@@ -1766,7 +1766,8 @@ acceptable; GIDs and other destination-RNIC identities are not.
     agent is stopped, for longer than the evidence span is reported as
     `host` or `rnic` (`silent=true`); a ToR that is rebooted as `tor`; a
     rack whose hosts are all down as `ambiguous` between its ToR and the
-    ToR's uplinks. The findings clear when the agents register again.
+    ToR's uplinks, without the `silent` mark. The findings clear when the
+    agents register again.
   - **Findings near the detection threshold come and go** as the evidence
     span slides. There is no hysteresis; alert on a finding that lasts
     (`for:` in an alert rule).

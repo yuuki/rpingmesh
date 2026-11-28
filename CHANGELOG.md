@@ -48,7 +48,10 @@ All notable changes to this project are documented in this file.
   `reason`), with a warning in the controller's log. Behind a proxy that
   sends an agent's registrations and reports to different controllers,
   every summary is refused and nothing is reported. This is not
-  authentication: registration is as open as the controller's port.
+  authentication: registration is as open as the controller's port. The
+  controller keeps this record of registrations only with fault
+  localization enabled, for at most 262144 RNICs; the reports of agents
+  that register while it is full are refused with `reason="unrecorded"`.
 - `ReportProbeAnalysis` rejects a report whose `agent_id` is longer than
   255 bytes or holds a NUL byte, as `RegisterAgent` does.
 - An optional topology file for fault localization

@@ -1,12 +1,15 @@
 package controller
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/rs/zerolog"
+	"github.com/rs/zerolog/log"
 	"github.com/yuuki/rpingmesh/proto/controller_agent"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -137,6 +140,7 @@ func TestHoldsRNIC(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
 	svc := newTestService(&fakeRegistry{registerSkipped: []string{skipped}})
 	svc.now = func() time.Time { return now }
+	svc.TrackSources()
 
 	if svc.HoldsRNIC("agent-1", held) {
 		t.Fatal("an RNIC is held before any registration")
@@ -176,34 +180,176 @@ func TestHoldsRNIC(t *testing.T) {
 	}
 }
 
-// TestRecordSources_IsBounded verifies that the record of served
-// registrations stops growing at maxSourceOwners and takes new RNICs again
-// once old records expired.
-func TestRecordSources_IsBounded(t *testing.T) {
+// TestRegisterAgent_KeepsNoRecordWithoutTrackSources verifies that a
+// controller without fault localization keeps no state about registrations
+// in this process: no record, nothing held, and the analyzer is not told
+// about responders.
+func TestRegisterAgent_KeepsNoRecordWithoutTrackSources(t *testing.T) {
+	const gid = "fe80:0000:0000:0000:0000:0000:0000:0001"
+	svc := newTestService(&fakeRegistry{})
+	az := &observingAnalyzer{}
+	svc.SetAnalyzer(az)
+	for _, qpn := range []uint32{1, 1, 2} {
+		resp, err := svc.RegisterAgent(context.Background(), &controller_agent.AgentRegistrationRequest{
+			AgentId: "agent-1",
+			Rnics:   []*controller_agent.RnicInfo{{Gid: gid, Qpn: qpn}},
+		})
+		if err != nil || !resp.GetSuccess() {
+			t.Fatalf("RegisterAgent: %v, %+v", err, resp)
+		}
+	}
+	if svc.sources != nil {
+		t.Errorf("a record of registrations exists without TrackSources: %+v", svc.sources)
+	}
+	if svc.HoldsRNIC("agent-1", gid) || svc.SourcesUnrecorded() {
+		t.Error("an RNIC is held, or the record reads as full, without a record")
+	}
+	if len(az.changed) != 0 {
+		t.Errorf("the analyzer was told about changed responders without a record: %v", az.changed)
+	}
+}
+
+// sourceTableRNIC is the i-th RNIC of the tests that fill the record of
+// registrations.
+func sourceTableRNIC(i int) *controller_agent.RnicInfo {
+	return &controller_agent.RnicInfo{Gid: fmt.Sprintf("fd00::%x:%x", i>>16, i&0xffff), Qpn: 1}
+}
+
+// fillSourceTable registers maxSourceOwners RNICs, sixteen per agent, and
+// returns the service with its clock.
+func fillSourceTable(t *testing.T) (*ControllerService, *time.Time) {
+	t.Helper()
 	now := time.Unix(1_700_000_000, 0)
 	svc := newTestService(&fakeRegistry{})
 	svc.now = func() time.Time { return now }
-	rnic := func(i int) *controller_agent.RnicInfo {
-		return &controller_agent.RnicInfo{Gid: fmt.Sprintf("fd00::%x:%x", i>>16, i&0xffff)}
-	}
-	batch := make([]*controller_agent.RnicInfo, 0, 4096)
-	for i := 0; i < maxSourceOwners+4096; i++ {
-		batch = append(batch, rnic(i))
+	svc.TrackSources()
+	batch := make([]*controller_agent.RnicInfo, 0, 16)
+	for i := 0; i < maxSourceOwners; i++ {
+		batch = append(batch, sourceTableRNIC(i))
 		if len(batch) == cap(batch) {
-			svc.recordSources("agent-1", batch, nil)
+			svc.recordSources(fmt.Sprintf("agent-%d", i/cap(batch)), batch, nil)
 			batch = batch[:0]
 		}
 	}
-	if len(svc.sources) != maxSourceOwners {
-		t.Fatalf("%d records, want %d", len(svc.sources), maxSourceOwners)
+	if n := svc.sources.len(); n != maxSourceOwners {
+		t.Fatalf("%d records, want %d", n, maxSourceOwners)
 	}
-	if svc.HoldsRNIC("agent-1", rnic(maxSourceOwners+1).GetGid()) {
-		t.Error("an RNIC registered into a full table is held")
+	return svc, &now
+}
+
+// TestRecordSources_IsBounded verifies the bounds of the record of served
+// registrations, on a table filled to maxSourceOwners:
+//   - it does not grow further, and the agents in it keep their records;
+//   - a registration costs work in proportion to its RNICs and not to the
+//     table: the heartbeat of a known agent reads and writes each of its
+//     records once, and a new agent's registration reads once per RNIC;
+//   - records that expired leave the table within two sourceOwnerTTL, a
+//     generation at a time, and new RNICs are recorded again.
+func TestRecordSources_IsBounded(t *testing.T) {
+	svc, now := fillSourceTable(t)
+	table := svc.sources
+	known := []*controller_agent.RnicInfo{sourceTableRNIC(0), sourceTableRNIC(1), sourceTableRNIC(2)}
+	fresh := []*controller_agent.RnicInfo{sourceTableRNIC(maxSourceOwners + 1), sourceTableRNIC(maxSourceOwners + 2)}
+
+	*now = now.Add(time.Minute)
+	before := table.touched
+	if changed, _ := svc.recordSources("agent-0", known, nil); len(changed) != 0 {
+		t.Errorf("a heartbeat at a full table reports changed responders: %v", changed)
 	}
-	now = now.Add(sourceOwnerTTL + time.Second)
-	svc.recordSources("agent-2", []*controller_agent.RnicInfo{rnic(maxSourceOwners + 1)}, nil)
-	if !svc.HoldsRNIC("agent-2", rnic(maxSourceOwners+1).GetGid()) || len(svc.sources) != 1 {
-		t.Errorf("after the old records expired: %d records, want only the new one", len(svc.sources))
+	if work := table.touched - before; work != uint64(2*len(known)) {
+		t.Errorf("a heartbeat of %d RNICs at a full table touched %d records, want %d", len(known), work, 2*len(known))
+	}
+	before = table.touched
+	svc.recordSources("agent-new", fresh, nil)
+	if work := table.touched - before; work != uint64(len(fresh)) {
+		t.Errorf("a new agent with %d RNICs at a full table touched %d records, want %d", len(fresh), work, len(fresh))
+	}
+	if n := table.len(); n != maxSourceOwners {
+		t.Errorf("%d records after registrations at a full table, want %d", n, maxSourceOwners)
+	}
+	if !svc.HoldsRNIC("agent-0", known[0].GetGid()) || svc.HoldsRNIC("agent-new", fresh[0].GetGid()) {
+		t.Error("at a full table: want the known agent's RNIC held and the new agent's not")
+	}
+
+	// One sourceOwnerTTL after the last write of the others, their records
+	// have expired but are still in the table as the previous generation.
+	*now = now.Add(sourceOwnerTTL + time.Second)
+	svc.recordSources("agent-0", known, nil)
+	if n := table.len(); n != maxSourceOwners {
+		t.Errorf("%d records one generation later, want %d (expired, not yet dropped)", n, maxSourceOwners)
+	}
+	if svc.HoldsRNIC("agent-1", sourceTableRNIC(16).GetGid()) {
+		t.Error("an expired record still vouches for its agent")
+	}
+	// Another one later that generation is dropped as a whole, without a
+	// scan: only the records written since are left.
+	*now = now.Add(sourceOwnerTTL + time.Second)
+	before = table.touched
+	svc.recordSources("agent-new", fresh, nil)
+	if work := table.touched - before; work != uint64(2*len(fresh)) {
+		t.Errorf("the registration that drops a generation touched %d records, want %d", work, 2*len(fresh))
+	}
+	if n := table.len(); n != len(known)+len(fresh) || !svc.HoldsRNIC("agent-new", fresh[0].GetGid()) {
+		t.Errorf("after two generations: %d records, want the %d written since, with the new agent's RNIC held", n, len(known)+len(fresh))
+	}
+}
+
+// TestRegisterAgent_AtAFullSourceTable verifies what a full record of
+// registrations means for an agent that is not in it: its RNICs are not
+// held, the service says that the record is full for as long as such a
+// registration would have counted (so that the localizer can name the
+// reason for refusing the agent's reports), a warning says so at most once
+// a minute, and the analyzer is told at every registration that the RNIC's
+// responder may have changed, because nothing would tell when it does.
+func TestRegisterAgent_AtAFullSourceTable(t *testing.T) {
+	const gid = "fe80:0000:0000:0000:0000:0000:0000:0001"
+	svc, now := fillSourceTable(t)
+	az := &observingAnalyzer{}
+	svc.SetAnalyzer(az)
+	if svc.SourcesUnrecorded() {
+		t.Fatal("the record reads as full before it refused an RNIC")
+	}
+	var logs bytes.Buffer
+	restore := log.Logger
+	log.Logger = zerolog.New(&logs)
+	t.Cleanup(func() { log.Logger = restore })
+	register := func() {
+		t.Helper()
+		resp, err := svc.RegisterAgent(context.Background(), &controller_agent.AgentRegistrationRequest{
+			AgentId: "agent-new",
+			Rnics:   []*controller_agent.RnicInfo{{Gid: gid, Qpn: 1}},
+		})
+		if err != nil || !resp.GetSuccess() {
+			t.Fatalf("RegisterAgent at a full table: %v, %+v", err, resp)
+		}
+	}
+
+	register()
+	first := *now
+	*now = now.Add(30 * time.Second)
+	register()
+	if svc.HoldsRNIC("agent-new", gid) || !svc.SourcesUnrecorded() {
+		t.Error("want the new agent's RNIC not held and the record reported as full")
+	}
+	if len(az.changed) != 2 || az.changed[1][0] != gid || !az.since[0].Equal(first.Add(-sourceOwnerTTL)) {
+		t.Errorf("changed responders = %v since %v; want the RNIC at both registrations, since sourceOwnerTTL before the first", az.changed, az.since)
+	}
+	if n := strings.Count(logs.String(), "record of served registrations is full"); n != 1 || !strings.Contains(logs.String(), `"rnics":1`) {
+		t.Errorf("want one warning about 1 RNIC within a minute, got %d: %s", n, logs.String())
+	}
+	*now = now.Add(30 * time.Second)
+	register()
+	if n := strings.Count(logs.String(), "record of served registrations is full"); n != 2 || !strings.Contains(logs.String(), `"rnics":2`) {
+		t.Errorf("want a second warning a minute later, about the 2 RNICs since the first, got %d: %s", n, logs.String())
+	}
+
+	*now = now.Add(sourceOwnerTTL)
+	if !svc.SourcesUnrecorded() {
+		t.Error("the record stopped reading as full before the refused registration would have expired")
+	}
+	*now = now.Add(time.Second)
+	if svc.SourcesUnrecorded() {
+		t.Error("the record still reads as full sourceOwnerTTL after it last refused an RNIC")
 	}
 }
 
@@ -239,6 +385,7 @@ func TestRegisterAgent_ReportsChangedResponders(t *testing.T) {
 	fake := &fakeRegistry{registerSkipped: []string{c}}
 	svc := newTestService(fake)
 	svc.now = func() time.Time { return now }
+	svc.TrackSources()
 	az := &observingAnalyzer{}
 	svc.SetAnalyzer(az)
 	register := func(qpnA, qpnB uint32) {

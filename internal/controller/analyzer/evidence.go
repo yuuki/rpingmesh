@@ -299,6 +299,11 @@ type evidenceStats struct {
 	// reporter the controller could not match with the RNIC's registration
 	// (LocalizationConfig.VerifySource).
 	foreign uint64
+	// unrecorded: summaries that would count as foreign, refused while the
+	// controller's record of registrations was full: the reporter may be
+	// an agent whose registration could not be recorded
+	// (LocalizationConfig.SourcesUnrecorded).
+	unrecorded uint64
 	// dropped: paths not kept because a window reached maxPathsPerWindow or
 	// its memory budget, or the reporting agent its share of the window.
 	dropped uint64
@@ -308,7 +313,7 @@ type evidenceStats struct {
 
 // refused is the number of summaries refused as evidence.
 func (s evidenceStats) refused() uint64 {
-	return s.unattributable + s.outOfRange + s.implausible + s.foreign
+	return s.unattributable + s.outOfRange + s.implausible + s.foreign + s.unrecorded
 }
 
 // evidenceStore keeps the per-window path evidence of the most recent

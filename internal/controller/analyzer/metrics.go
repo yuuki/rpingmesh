@@ -124,7 +124,7 @@ func (m *Metrics) registerLocalization(read func() []Finding) error {
 	}
 	refused, err := m.meter.Int64Counter(
 		"rpingmesh.analyzer.localization_refused_summaries_total",
-		metric.WithDescription("Total number of path summaries refused as localization evidence, by reason: foreign (the source RNIC is not registered to the reporting agent with this controller, or another agent reports it), implausible (more probes than the window has milliseconds), out_of_range (a window that is too old, in the future or not aligned to its length), unattributable (no GID or ToR)"),
+		metric.WithDescription("Total number of path summaries refused as localization evidence, by reason: foreign (the source RNIC is not registered to the reporting agent with this controller, or another agent reports it), unrecorded (the same while the controller's record of registrations is full), implausible (more probes than the window has milliseconds), out_of_range (a window that is too old, in the future or not aligned to its length), unattributable (no GID or ToR)"),
 		metric.WithUnit("{summary}"),
 	)
 	if err != nil {
@@ -224,6 +224,7 @@ func (m *Metrics) recordLocalizationRun(ctx context.Context) {
 // values of the "reason" attribute of localization_refused_summaries_total.
 const (
 	RefusedForeign        = "foreign"
+	RefusedUnrecorded     = "unrecorded"
 	RefusedImplausible    = "implausible"
 	RefusedOutOfRange     = "out_of_range"
 	RefusedUnattributable = "unattributable"

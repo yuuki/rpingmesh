@@ -105,32 +105,56 @@ func (acceptingRegistry) RegisterRNICs(context.Context, string, string, []*contr
 
 // TestLocalizationConfig_VerifiesSourcesAgainstRegistrations verifies the
 // wiring that lets only the agent that registered an RNIC state localization
-// evidence for it: the settings carry the controller service's record of
-// the registrations it served.
+// evidence for it: with localization enabled, the controller service records
+// the registrations it serves and the settings check reporters against that
+// record. With localization disabled the service is not told to record
+// anything, so a controller without the feature keeps no such state.
 func TestLocalizationConfig_VerifiesSourcesAgainstRegistrations(t *testing.T) {
-	svc := controller.NewControllerService(acceptingRegistry{}, pinglist.ECMPConfig{
-		PathsAssumed:        config.DefaultEcmpPathsAssumed,
-		CoverageProbability: config.DefaultEcmpCoverageProbability,
-		MaxFlowLabels:       config.DefaultEcmpMaxFlowLabels,
-	}, config.DefaultInterTorSampleSize, config.DefaultUnspecifiedMeshMaxTargets)
-	loc, err := localizationConfig(localizationTestConfig(), svc.HoldsRNIC)
-	if err != nil || loc.VerifySource == nil {
-		t.Fatalf("localizationConfig: %+v, %v; want settings with a source verifier", loc, err)
-	}
 	const gid = "fe80:0000:0000:0000:0000:0000:0000:0001"
+	newService := func() *controller.ControllerService {
+		return controller.NewControllerService(acceptingRegistry{}, pinglist.ECMPConfig{
+			PathsAssumed:        config.DefaultEcmpPathsAssumed,
+			CoverageProbability: config.DefaultEcmpCoverageProbability,
+			MaxFlowLabels:       config.DefaultEcmpMaxFlowLabels,
+		}, config.DefaultInterTorSampleSize, config.DefaultUnspecifiedMeshMaxTargets)
+	}
+	register := func(svc *controller.ControllerService) {
+		t.Helper()
+		resp, err := svc.RegisterAgent(context.Background(), &controller_agent.AgentRegistrationRequest{
+			AgentId: "agent-1",
+			TorId:   "leaf-a",
+			Rnics:   []*controller_agent.RnicInfo{{Gid: gid, Qpn: 1}},
+		})
+		if err != nil || !resp.GetSuccess() {
+			t.Fatalf("RegisterAgent: %v, %+v", err, resp)
+		}
+	}
+
+	svc := newService()
+	loc, err := localizationConfig(localizationTestConfig(), svc)
+	if err != nil || loc.VerifySource == nil || loc.SourcesUnrecorded == nil {
+		t.Fatalf("localizationConfig: %+v, %v; want settings that verify sources and tell when the record is full", loc, err)
+	}
 	if loc.VerifySource("agent-1", gid) {
 		t.Error("an RNIC is confirmed before its agent registered")
 	}
-	resp, err := svc.RegisterAgent(context.Background(), &controller_agent.AgentRegistrationRequest{
-		AgentId: "agent-1",
-		TorId:   "leaf-a",
-		Rnics:   []*controller_agent.RnicInfo{{Gid: gid, Qpn: 1}},
-	})
-	if err != nil || !resp.GetSuccess() {
-		t.Fatalf("RegisterAgent: %v, %+v", err, resp)
-	}
+	register(svc)
 	if !loc.VerifySource("agent-1", gid) || loc.VerifySource("agent-2", gid) {
 		t.Error("after the registration: want the RNIC confirmed for agent-1 and for no other agent")
+	}
+	if loc.SourcesUnrecorded() {
+		t.Error("the record of one registration reads as full")
+	}
+
+	svc = newService()
+	cfg := localizationTestConfig()
+	cfg.AnalyzerLocalizationEnabled = false
+	if loc, err := localizationConfig(cfg, svc); err != nil || loc != nil {
+		t.Fatalf("disabled: got %+v, %v; want nil, nil", loc, err)
+	}
+	register(svc)
+	if svc.HoldsRNIC("agent-1", gid) {
+		t.Error("with localization disabled the controller service recorded a registration")
 	}
 }
 

@@ -59,9 +59,10 @@ type ControllerService struct {
 	now func() time.Time
 
 	// sources records which agent registered each RNIC with this controller
-	// process (see HoldsRNIC).
-	sourcesMu sync.Mutex
-	sources   map[[16]byte]sourceOwner
+	// process (see HoldsRNIC). It is nil unless TrackSources was called: only
+	// fault localization uses the record, and without it RegisterAgent keeps
+	// no state in this process.
+	sources *sourceTable
 }
 
 // sourceOwner is the agent that registered an RNIC, with which responder
@@ -80,35 +81,90 @@ const (
 	sourceOwnerTTL = 5 * time.Minute
 	// maxSourceOwners bounds the table against a flood of registrations.
 	maxSourceOwners = 1 << 18
+	// sourceTableWarnInterval is the least time between two warnings that
+	// the table is full.
+	sourceTableWarnInterval = time.Minute
 )
 
-// recordSources notes that agentID holds the registration of the given
-// RNICs, except those the registry skipped because another agent holds them.
-// It returns the RNICs whose responder queue pair is not the one this
-// process last saw registered for them, and the time of that earlier
-// registration: the agent restarted (or re-created the RNIC's queues) at
-// some time after it. An RNIC this process has no record of counts as
-// changed since sourceOwnerTTL ago: after a controller restart nothing
-// tells whether its agent restarted meanwhile.
-func (s *ControllerService) recordSources(agentID string, rnics []*controller_agent.RnicInfo, skipped []string) (changed []string, since time.Time) {
-	skip := make(map[string]struct{}, len(skipped))
-	for _, gid := range skipped {
-		skip[gid] = struct{}{}
+// sourceTable is the record of the registrations this process served: for
+// each RNIC, the agent that registered it, with which responder queue pair
+// and when. It holds at most max records, and a call costs time in
+// proportion to the RNICs of that call, whatever the table holds.
+//
+// Expired records are dropped a generation at a time, never by a scan. A
+// record is written to cur. Once cur is sourceOwnerTTL old it becomes prev,
+// and when the next generation ends in turn, every record still in prev was
+// written more than sourceOwnerTTL ago and has expired: prev is dropped as a
+// whole. An expired record so leaves the table within two sourceOwnerTTL. A
+// record that is written again moves to cur, so an RNIC is in one
+// generation only.
+//
+// When the table is full, an RNIC that is not in it is not recorded.
+// Evicting a record instead would let a flood of registrations push out the
+// records of the real agents.
+type sourceTable struct {
+	mu        sync.Mutex
+	max       int
+	cur, prev map[[16]byte]sourceOwner
+	// rotateAt is when cur becomes prev.
+	rotateAt time.Time
+
+	// fullAt is the last time an RNIC was not recorded because the table was
+	// full, and unrecorded how many were not. warned and warnedAt are their
+	// values at the last warning.
+	fullAt     time.Time
+	unrecorded uint64
+	warned     uint64
+	warnedAt   time.Time
+
+	// touched counts the records read and written. Every access to a record
+	// goes through get and put, so it measures the work a call does; the
+	// tests hold it to the RNICs of the call.
+	touched uint64
+}
+
+// rotate starts a new generation when the current one is sourceOwnerTTL old.
+func (t *sourceTable) rotate(now time.Time) {
+	if now.Before(t.rotateAt) {
+		return
 	}
-	now := s.now()
+	t.prev = t.cur
+	t.cur = make(map[[16]byte]sourceOwner)
+	t.rotateAt = now.Add(sourceOwnerTTL)
+}
+
+// get returns the record of gid, expired or not.
+func (t *sourceTable) get(gid [16]byte) (sourceOwner, bool) {
+	t.touched++
+	if owner, ok := t.cur[gid]; ok {
+		return owner, true
+	}
+	owner, ok := t.prev[gid]
+	return owner, ok
+}
+
+// put writes the record of gid to the current generation.
+func (t *sourceTable) put(gid [16]byte, owner sourceOwner) {
+	t.touched++
+	delete(t.prev, gid)
+	t.cur[gid] = owner
+}
+
+// len is the number of records held, expired ones included.
+func (t *sourceTable) len() int {
+	return len(t.cur) + len(t.prev)
+}
+
+// record notes that agentID registered the given RNICs at now, except those
+// in skip. It returns the RNICs whose responder may have changed and since
+// when (see ControllerService.recordSources), and, when a warning is due,
+// how many RNICs the full table did not record since the last warning.
+func (t *sourceTable) record(now time.Time, agentID string, rnics []*controller_agent.RnicInfo, skip map[string]struct{}) (changed []string, since time.Time, warn uint64) {
 	since = now
-	s.sourcesMu.Lock()
-	defer s.sourcesMu.Unlock()
-	if s.sources == nil {
-		s.sources = make(map[[16]byte]sourceOwner)
-	}
-	if len(s.sources) >= maxSourceOwners {
-		for gid, owner := range s.sources {
-			if now.After(owner.expires) {
-				delete(s.sources, gid)
-			}
-		}
-	}
+	unknownSince := now.Add(-sourceOwnerTTL)
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.rotate(now)
 	for _, rnic := range rnics {
 		if _, skipped := skip[rnic.GetGid()]; skipped {
 			continue
@@ -117,13 +173,19 @@ func (s *ControllerService) recordSources(agentID string, rnics []*controller_ag
 		if err != nil {
 			continue
 		}
-		old, known := s.sources[gid]
-		if !known && len(s.sources) >= maxSourceOwners {
+		old, present := t.get(gid)
+		if !present && t.len() >= t.max {
+			// No room. Nothing will tell when this RNIC's responder changes,
+			// so it counts as changed at every registration.
+			t.fullAt = now
+			t.unrecorded++
+			changed = append(changed, rnic.GetGid())
+			since = unknownSince
 			continue
 		}
-		if known = known && !now.After(old.expires); !known || old.agentID != agentID || old.qpn != rnic.GetQpn() {
+		if known := present && !now.After(old.expires); !known || old.agentID != agentID || old.qpn != rnic.GetQpn() {
 			changed = append(changed, rnic.GetGid())
-			last := now.Add(-sourceOwnerTTL)
+			last := unknownSince
 			if known {
 				last = old.registered
 			}
@@ -131,7 +193,50 @@ func (s *ControllerService) recordSources(agentID string, rnics []*controller_ag
 				since = last
 			}
 		}
-		s.sources[gid] = sourceOwner{agentID: agentID, qpn: rnic.GetQpn(), registered: now, expires: now.Add(sourceOwnerTTL)}
+		t.put(gid, sourceOwner{agentID: agentID, qpn: rnic.GetQpn(), registered: now, expires: now.Add(sourceOwnerTTL)})
+	}
+	if t.unrecorded > t.warned && (t.warnedAt.IsZero() || now.Sub(t.warnedAt) >= sourceTableWarnInterval) {
+		warn = t.unrecorded - t.warned
+		t.warned, t.warnedAt = t.unrecorded, now
+	}
+	return changed, since, warn
+}
+
+// TrackSources makes the service record which agent registered each RNIC
+// with it (see HoldsRNIC and recordSources). The controller calls it when
+// fault localization is enabled, which is the record's only use. Call
+// before serving.
+func (s *ControllerService) TrackSources() {
+	if s.sources == nil {
+		s.sources = &sourceTable{max: maxSourceOwners}
+	}
+}
+
+// recordSources notes that agentID holds the registration of the given
+// RNICs, except those the registry skipped because another agent holds them.
+// It returns the RNICs whose responder queue pair is not the one this
+// process last saw registered for them, and the time of that earlier
+// registration: the agent restarted (or re-created the RNIC's queues) at
+// some time after it. An RNIC this process has no record of counts as
+// changed since sourceOwnerTTL ago: after a controller restart nothing
+// tells whether its agent restarted meanwhile. That includes an RNIC the
+// full table could not record (see SourcesUnrecorded).
+//
+// Without TrackSources it does nothing.
+func (s *ControllerService) recordSources(agentID string, rnics []*controller_agent.RnicInfo, skipped []string) (changed []string, since time.Time) {
+	if s.sources == nil {
+		return nil, time.Time{}
+	}
+	skip := make(map[string]struct{}, len(skipped))
+	for _, gid := range skipped {
+		skip[gid] = struct{}{}
+	}
+	changed, since, unrecorded := s.sources.record(s.now(), agentID, rnics, skip)
+	if unrecorded > 0 {
+		log.Warn().
+			Uint64("rnics", unrecorded).
+			Int("records", maxSourceOwners).
+			Msg("The record of served registrations is full: these RNICs were not recorded. Fault localization refuses their agents' reports (reason unrecorded) and leaves out the probes sent to them until expired records make room")
 	}
 	return changed, since
 }
@@ -141,7 +246,8 @@ func (s *ControllerService) recordSources(agentID string, rnics []*controller_ag
 // take a path summary as evidence only from the agent that holds the
 // summary's source RNIC (analyzer.LocalizationConfig.VerifySource), so that
 // a report cannot add probes and losses to the paths of other agents' RNICs,
-// nor to RNICs that no agent registered.
+// nor to RNICs that no agent registered. It is false for every RNIC unless
+// TrackSources was called.
 //
 // The record is this process's memory of the registrations it served, not a
 // registry query: a report costs no database round trip. After a controller
@@ -154,14 +260,35 @@ func (s *ControllerService) recordSources(agentID string, rnics []*controller_ag
 // It is not authentication. agent_id is what the caller states, and anyone
 // who can call RegisterAgent holds the RNICs it registers.
 func (s *ControllerService) HoldsRNIC(agentID, gid string) bool {
+	t := s.sources
+	if t == nil {
+		return false
+	}
 	parsed, err := probe.ParseGID(gid)
 	if err != nil {
 		return false
 	}
-	s.sourcesMu.Lock()
-	owner, known := s.sources[parsed]
-	s.sourcesMu.Unlock()
-	return known && owner.agentID == agentID && !s.now().After(owner.expires)
+	now := s.now()
+	t.mu.Lock()
+	owner, known := t.get(parsed)
+	t.mu.Unlock()
+	return known && owner.agentID == agentID && !now.After(owner.expires)
+}
+
+// SourcesUnrecorded reports whether, within the last sourceOwnerTTL, an RNIC
+// was not recorded because the table of registrations was full. While it
+// is, an agent whose RNIC HoldsRNIC does not confirm may be one that
+// registered and could not be recorded
+// (analyzer.LocalizationConfig.SourcesUnrecorded).
+func (s *ControllerService) SourcesUnrecorded() bool {
+	t := s.sources
+	if t == nil {
+		return false
+	}
+	now := s.now()
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return !t.fullAt.IsZero() && now.Sub(t.fullAt) <= sourceOwnerTTL
 }
 
 // NewControllerService creates a new ControllerService backed by the given

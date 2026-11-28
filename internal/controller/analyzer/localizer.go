@@ -87,6 +87,12 @@ type LocalizationConfig struct {
 	// the registrations it served. nil accepts every reporter; the store
 	// then only keeps an RNIC with the agent that first reported it.
 	VerifySource func(agentID, sourceGID string) bool
+	// SourcesUnrecorded reports whether the record behind VerifySource is
+	// full, so that agents which registered lately are missing from it.
+	// While it is, a summary that VerifySource does not confirm is counted
+	// as refused for the reason "unrecorded" and not "foreign": its
+	// reporter may hold the RNIC. nil means the record is never full.
+	SourcesUnrecorded func() bool
 }
 
 func (c LocalizationConfig) withDefaults() LocalizationConfig {
@@ -185,6 +191,7 @@ func (l *localizer) observe(ctx context.Context, agentID string, summaries []*co
 	// An agent's summaries name few source RNICs: each is verified once
 	// per report, before the store's lock is taken.
 	var verified map[string]bool
+	unconfirmed := false
 	if l.cfg.VerifySource != nil {
 		verified = make(map[string]bool, 4)
 		for _, s := range summaries {
@@ -194,9 +201,12 @@ func (l *localizer) observe(ctx context.Context, agentID string, summaries []*co
 			src := s.GetSourceGid()
 			if _, done := verified[src]; !done {
 				verified[src] = l.cfg.VerifySource(agentID, src)
+				unconfirmed = unconfirmed || !verified[src]
 			}
 		}
 	}
+	// Whether the reporter's registration may be missing from a full record.
+	unrecorded := unconfirmed && l.cfg.SourcesUnrecorded != nil && l.cfg.SourcesUnrecorded()
 	dropped := 0
 	l.mu.Lock()
 	before := l.store.stats
@@ -204,7 +214,11 @@ func (l *localizer) observe(ctx context.Context, agentID string, summaries []*co
 		switch {
 		case s == nil:
 		case verified != nil && !verified[s.GetSourceGid()]:
-			if s.GetPinglistType() != controller_agent.PinglistType_SERVICE_TRACING {
+			switch {
+			case s.GetPinglistType() == controller_agent.PinglistType_SERVICE_TRACING:
+			case unrecorded:
+				l.store.stats.unrecorded++
+			default:
 				l.store.stats.foreign++
 			}
 		case l.store.observe(agentID, s, nowNs):
@@ -215,6 +229,7 @@ func (l *localizer) observe(ctx context.Context, agentID string, summaries []*co
 	l.mu.Unlock()
 	l.metrics.recordDroppedPaths(ctx, dropped)
 	l.metrics.recordRefused(ctx, RefusedForeign, after.foreign-before.foreign)
+	l.metrics.recordRefused(ctx, RefusedUnrecorded, after.unrecorded-before.unrecorded)
 	l.metrics.recordRefused(ctx, RefusedImplausible, after.implausible-before.implausible)
 	l.metrics.recordRefused(ctx, RefusedOutOfRange, after.outOfRange-before.outOfRange)
 	l.metrics.recordRefused(ctx, RefusedUnattributable, after.unattributable-before.unattributable)
@@ -257,15 +272,16 @@ func (l *localizer) logRefusals() {
 	accepted := stats.accepted - last.accepted
 	ev := l.logger.Warn().
 		Uint64("foreign", stats.foreign-last.foreign).
+		Uint64("unrecorded", stats.unrecorded-last.unrecorded).
 		Uint64("implausible", stats.implausible-last.implausible).
 		Uint64("out_of_range", stats.outOfRange-last.outOfRange).
 		Uint64("unattributable", stats.unattributable-last.unattributable).
 		Uint64("accepted", accepted)
 	if accepted == 0 {
-		ev.Msg("Every path summary since the last report of this kind was refused as localization evidence: fault localization has no evidence and reports nothing. foreign: the source RNIC is not registered to the reporting agent with this controller process (after a controller restart until the agents register again, or for good when a proxy sends registrations and reports to different controllers), or another agent reports it; implausible: more probes than the window has milliseconds; out_of_range: a window that is too old, in the future or not aligned to its length; unattributable: no GID or ToR")
+		ev.Msg("Every path summary since the last report of this kind was refused as localization evidence: fault localization has no evidence and reports nothing. foreign: the source RNIC is not registered to the reporting agent with this controller process (after a controller restart until the agents register again, or for good when a proxy sends registrations and reports to different controllers), or another agent reports it; unrecorded: the same while the controller's record of registrations is full, so the reporter may be an agent that could not be recorded; implausible: more probes than the window has milliseconds; out_of_range: a window that is too old, in the future or not aligned to its length; unattributable: no GID or ToR")
 		return
 	}
-	ev.Msg("Path summaries were refused as localization evidence (foreign: the source RNIC is not registered to the reporting agent with this controller process, or another agent reports it; implausible: more probes than the window has milliseconds; out_of_range: a window that is too old, in the future or not aligned to its length; unattributable: no GID or ToR)")
+	ev.Msg("Path summaries were refused as localization evidence (foreign: the source RNIC is not registered to the reporting agent with this controller process, or another agent reports it; unrecorded: the same while the controller's record of registrations is full, so the reporter may be an agent that could not be recorded; implausible: more probes than the window has milliseconds; out_of_range: a window that is too old, in the future or not aligned to its length; unattributable: no GID or ToR)")
 }
 
 // run evaluates on every tick until ctx is cancelled.

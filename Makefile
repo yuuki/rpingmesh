@@ -260,12 +260,13 @@ fmt:
 	$(GOLANGCI_LINT) fmt ./...
 
 # Lint (actionlint) and audit (zizmor) the GitHub Actions workflows. zizmor's
-# online audits need a GitHub token (GH_TOKEN); without one it runs offline.
+# online audits need a GitHub token (GH_TOKEN); without one (or with GH_TOKEN=
+# on the command line) it runs offline.
 # gh-actions-lock checks that .github/workflows/actions.lock pins every
 # action the workflows use; with GH_TOKEN it also verifies each pin upstream.
 lint-actions:
 	$(ACTIONLINT)
-	$(ZIZMOR) $(if $(GH_TOKEN),,--offline) .
+	$(if $(GH_TOKEN),$(ZIZMOR) .,env -u GH_TOKEN $(ZIZMOR) --offline .)
 	$(GH_ACTIONS_LOCK) $(if $(GH_TOKEN),--verify,--verify-local)
 
 # Pin the actions in .github/workflows/actions.lock after a `uses:` changed,

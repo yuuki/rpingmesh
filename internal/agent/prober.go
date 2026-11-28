@@ -39,7 +39,22 @@ const (
 	// stalePendingCleanupPeriod is the wall-clock interval between
 	// stale-pending sweeps, independent of the probe rate.
 	stalePendingCleanupPeriod = 10 * time.Second
+
+	// pinglistHealingCandidate names the probe loop's pass over the
+	// path-healing candidate labels (see UpdateHealingTargets). It exists
+	// only inside the prober: the value is no member of the proto enum, is
+	// never sent to or received from the controller, and no PingTarget
+	// carries it.
+	pinglistHealingCandidate = controller_agent.PinglistType(-1)
 )
+
+// maxResultDelay bounds the time between a probe's send (ProbeResult.SentAt)
+// and its result reaching the results channel: a probe waits at most
+// stalePendingTimeout for its ACKs, the sweep that expires it runs every
+// stalePendingCleanupPeriod, and one SendProbe can hold the probe loop for
+// probeSendTimeoutMS before a sweep. Path healing evaluates a time window
+// only this long (plus a margin) after the window ended.
+const maxResultDelay = stalePendingTimeout + stalePendingCleanupPeriod + probeSendTimeoutMS*time.Millisecond
 
 // labelsForTarget returns the flow-label set the prober cycles through for a
 // target: the single controller-provided FlowLabel when FlowLabelCount <= 1
@@ -62,12 +77,23 @@ type pendingProbe struct {
 	// target's rotating set), so the result reports the path exercised.
 	flowLabel uint32
 	services  []string
+	// candidate marks a probe of the path-healing candidate pass.
+	candidate bool
 	// targetGID and targetQPN identify the responder this probe was sent
 	// to. An ACK is accepted only when its GRH source GID and source QPN
 	// match, so a host that learned the (predictable) sequence number cannot
 	// complete another target's probe with forged timestamps.
 	targetGID [16]byte
 	targetQPN uint32
+}
+
+// stamp copies what the pending entry knows about its probe into the
+// probe's result, so the success, send-failure and timeout paths carry the
+// same fields.
+func (pp *pendingProbe) stamp(result *probe.ProbeResult) {
+	result.Services = pp.services
+	result.SentAt = pp.createdAt
+	result.HealingCandidate = pp.candidate
 }
 
 // ackFromTarget reports whether an ACK completion came from the responder
@@ -108,9 +134,14 @@ type Prober struct {
 	// serviceLabels is an immutable snapshot associated with serviceTargets.
 	// Passes and pending probes retain it across target refreshes.
 	serviceLabels map[*controller_agent.PingTarget][]string
-	targetsGen    uint64
-	serviceGen    uint64
-	targetsMu     sync.RWMutex
+	// healingTargets are the path-healing candidate labels: remote RNICs of
+	// traced flows, each with a flow label no flow uses. A third list with
+	// a generation of its own, for the same reason as the service targets.
+	healingTargets []*controller_agent.PingTarget
+	targetsGen     uint64
+	serviceGen     uint64
+	healingGen     uint64
+	targetsMu      sync.RWMutex
 
 	pending   map[uint64]*pendingProbe // sequence_num -> pending probe
 	pendingMu sync.Mutex
@@ -156,6 +187,15 @@ type Prober struct {
 	// service targets (the paper's 10 ms service-tracing interval); 0 means
 	// probeInterval. Read only by the probe-loop goroutine; set before Start.
 	serviceInterval time.Duration
+
+	// healingEnabled adds the candidate pass to the probe loop; without it
+	// the loop runs exactly the three passes it always had. healingRate is
+	// the aggregate cap of that pass (like serviceRate) and healingInterval
+	// the minimum spacing between two of its passes. All three are set
+	// before Start by SetHealingProbeRate; healingRate is guarded by rateMu.
+	healingEnabled  bool
+	healingRate     perTypeRate
+	healingInterval time.Duration
 
 	// flowLabelRotationPeriodSec is the period over which the rotating subset
 	// of each target's flow-label set is refreshed. Read only by the
@@ -343,6 +383,7 @@ func (p *Prober) applyRatesLocked(nTorMesh, nInterTor int) {
 	p.torMeshRate.limiter.SetRate(scaledRate(p.torMeshRate.pps, nTorMesh, p.rateMultiplier, p.probeInterval))
 	p.interTorRate.limiter.SetRate(scaledRate(p.interTorRate.pps, nInterTor, p.rateMultiplier, p.probeInterval))
 	p.serviceRate.limiter.SetRate(serviceAggregateRate(p.serviceRate.pps, p.rateMultiplier))
+	p.healingRate.limiter.SetRate(serviceAggregateRate(p.healingRate.pps, p.rateMultiplier))
 }
 
 // serviceAggregateRate is the service-tracing limiter rate: the configured
@@ -389,27 +430,69 @@ func (p *Prober) UpdateServiceTargets(targets []*controller_agent.PingTarget, se
 		Msg("Service tracing targets updated")
 }
 
+// SetHealingProbeRate enables the pass over the path-healing candidate
+// labels, capped at an aggregate of pps probes per second for this prober
+// and with passes at least interval apart. Like the service-tracing rate it
+// is an aggregate cap, and the self-protection multiplier scales it. Call it
+// before Start; without it the probe loop has no candidate pass.
+func (p *Prober) SetHealingProbeRate(pps float64, interval time.Duration) {
+	p.rateMu.Lock()
+	p.healingRate.pps = pps
+	p.healingRate.limiter.SetRate(serviceAggregateRate(pps, p.rateMultiplier))
+	p.rateMu.Unlock()
+	p.healingEnabled = true
+	p.healingInterval = interval
+	p.logger.Info().
+		Float64("candidate_pps", pps).
+		Dur("candidate_interval", interval).
+		Msg("Path healing candidate probe rate updated")
+}
+
+// UpdateHealingTargets replaces the path-healing candidate targets: remote
+// RNICs of traced flows, each with one flow label (FlowLabelCount 1) that
+// the healing engine wants measured. Only the candidate pass restarts. The
+// results are marked ProbeResult.HealingCandidate. The caller transfers
+// ownership of targets.
+func (p *Prober) UpdateHealingTargets(targets []*controller_agent.PingTarget) {
+	p.targetsMu.Lock()
+	defer p.targetsMu.Unlock()
+	p.healingTargets = targets
+	p.healingGen++
+	p.logger.Debug().
+		Int("count", len(targets)).
+		Msg("Path healing candidate targets updated")
+}
+
 // passInterval is the minimum spacing between two passes of a pinglist
-// type: the service interval for service tracing, probeInterval otherwise.
+// type: the service interval for service tracing, the candidate interval
+// for the path-healing candidates, probeInterval otherwise.
 func (p *Prober) passInterval(ptype controller_agent.PinglistType) time.Duration {
-	if ptype == controller_agent.PinglistType_SERVICE_TRACING && p.serviceInterval > 0 {
+	switch {
+	case ptype == controller_agent.PinglistType_SERVICE_TRACING && p.serviceInterval > 0:
 		return p.serviceInterval
+	case ptype == pinglistHealingCandidate && p.healingInterval > 0:
+		return p.healingInterval
 	}
 	return p.probeInterval
 }
 
 // passTargetsLocked returns the targets of one pass of ptype: the pinglist
-// targets of that type, or a freshly shuffled copy of the service targets.
-// Caller holds targetsMu (read).
+// targets of that type, or a freshly shuffled copy of the service targets
+// or of the path-healing candidates. Caller holds targetsMu (read).
 func (p *Prober) passTargetsLocked(ptype controller_agent.PinglistType) []*controller_agent.PingTarget {
-	if ptype != controller_agent.PinglistType_SERVICE_TRACING {
+	list := p.serviceTargets
+	switch ptype {
+	case controller_agent.PinglistType_SERVICE_TRACING:
+	case pinglistHealingCandidate:
+		list = p.healingTargets
+	default:
 		return targetsOfType(p.targets, ptype)
 	}
-	if len(p.serviceTargets) == 0 {
+	if len(list) == 0 {
 		return nil
 	}
-	out := make([]*controller_agent.PingTarget, 0, len(p.serviceTargets))
-	for _, t := range p.serviceTargets {
+	out := make([]*controller_agent.PingTarget, 0, len(list))
+	for _, t := range list {
 		if t != nil {
 			out = append(out, t)
 		}
@@ -418,11 +501,12 @@ func (p *Prober) passTargetsLocked(ptype controller_agent.PinglistType) []*contr
 	return out
 }
 
-// seenGens records the generations of the two target lists that the probe
+// seenGens records the generations of the target lists that the probe
 // loop's passes reflect (see nextSend). Owned by the probe-loop goroutine.
 type seenGens struct {
 	targets uint64
 	service uint64
+	healing uint64
 }
 
 // clampRateMultiplier maps any value outside (0, 1] to 1.0 (unthrottled).
@@ -487,6 +571,8 @@ func (p *Prober) rateForType(ptype controller_agent.PinglistType) *perTypeRate {
 		return &p.interTorRate
 	case controller_agent.PinglistType_SERVICE_TRACING:
 		return &p.serviceRate
+	case pinglistHealingCandidate:
+		return &p.healingRate
 	}
 	return &p.torMeshRate
 }
@@ -645,11 +731,7 @@ func (ps *sendPass) active() bool { return ps.next < len(ps.targets) }
 func (p *Prober) probeLoop(ctx context.Context) {
 	defer p.wg.Done()
 
-	passes := [...]sendPass{
-		{ptype: controller_agent.PinglistType_TOR_MESH},
-		{ptype: controller_agent.PinglistType_INTER_TOR},
-		{ptype: controller_agent.PinglistType_SERVICE_TRACING},
-	}
+	passes := p.newPasses()
 	var seen seenGens
 
 	timer := time.NewTimer(time.Hour)
@@ -674,7 +756,7 @@ func (p *Prober) probeLoop(ctx context.Context) {
 			lastCleanup = now
 		}
 
-		pass, wait := p.nextSend(passes[:], &seen, now)
+		pass, wait := p.nextSend(passes, &seen, now)
 		if pass == nil || wait > 0 {
 			// Sleep until the next send is due, waking for shutdown. The
 			// sleep is bounded so the stale-pending sweep keeps its cadence
@@ -696,8 +778,23 @@ func (p *Prober) probeLoop(ctx context.Context) {
 		if target == nil {
 			continue
 		}
-		p.sendProbe(target, p.flowLabelRotationEpoch(now), pass.services[target])
+		p.sendProbe(target, p.flowLabelRotationEpoch(now), pass.services[target], pass.ptype == pinglistHealingCandidate)
 	}
+}
+
+// newPasses returns the probe loop's passes: ToR-mesh, inter-ToR and service
+// tracing, plus the path-healing candidates when SetHealingProbeRate enabled
+// them.
+func (p *Prober) newPasses() []sendPass {
+	passes := []sendPass{
+		{ptype: controller_agent.PinglistType_TOR_MESH},
+		{ptype: controller_agent.PinglistType_INTER_TOR},
+		{ptype: controller_agent.PinglistType_SERVICE_TRACING},
+	}
+	if p.healingEnabled {
+		passes = append(passes, sendPass{ptype: pinglistHealingCandidate})
+	}
+	return passes
 }
 
 // nextSend returns the pass whose next probe may be sent soonest and how long
@@ -708,15 +805,17 @@ func (p *Prober) probeLoop(ctx context.Context) {
 //
 // A finished pass whose notBefore has passed is restarted with a fresh
 // snapshot of its type's targets. After UpdateTargets the pinglist passes
-// are abandoned, and after UpdateServiceTargets the service pass is, so
-// probes are not sent to targets that were just removed and new targets are
-// reached without waiting for a stale pass to finish; an update of one list
-// never restarts the other's passes. Called only from the probe-loop
-// goroutine, which owns passes and seen.
+// are abandoned, after UpdateServiceTargets the service pass is, and after
+// UpdateHealingTargets the candidate pass, so probes are not sent to targets
+// that were just removed and new targets are reached without waiting for a
+// stale pass to finish; an update of one list never restarts the others'
+// passes. Called only from the probe-loop goroutine, which owns passes and
+// seen.
 func (p *Prober) nextSend(passes []sendPass, seen *seenGens, now time.Time) (*sendPass, time.Duration) {
 	p.targetsMu.RLock()
 	targetsChanged := p.targetsGen != seen.targets
 	serviceChanged := p.serviceGen != seen.service
+	healingChanged := p.healingGen != seen.healing
 	var pinglist []*controller_agent.PingTarget
 	if targetsChanged {
 		pinglist = p.targets
@@ -724,7 +823,14 @@ func (p *Prober) nextSend(passes []sendPass, seen *seenGens, now time.Time) (*se
 	for i := range passes {
 		ps := &passes[i]
 		isService := ps.ptype == controller_agent.PinglistType_SERVICE_TRACING
-		if (isService && serviceChanged) || (!isService && targetsChanged) {
+		changed := targetsChanged
+		switch {
+		case isService:
+			changed = serviceChanged
+		case ps.ptype == pinglistHealingCandidate:
+			changed = healingChanged
+		}
+		if changed {
 			ps.targets, ps.next = nil, 0
 		}
 		if !ps.active() && !now.Before(ps.notBefore) {
@@ -736,7 +842,7 @@ func (p *Prober) nextSend(passes []sendPass, seen *seenGens, now time.Time) (*se
 			ps.notBefore = now.Add(p.passInterval(ps.ptype))
 		}
 	}
-	seen.targets, seen.service = p.targetsGen, p.serviceGen
+	seen.targets, seen.service, seen.healing = p.targetsGen, p.serviceGen, p.healingGen
 	p.targetsMu.RUnlock()
 
 	if targetsChanged {
@@ -796,8 +902,9 @@ func targetsOfType(targets []*controller_agent.PingTarget, ptype controller_agen
 }
 
 // sendProbe sends one probe to target, registering its pending entry, and
-// emits a failed result if the send fails.
-func (p *Prober) sendProbe(target *controller_agent.PingTarget, rotationEpoch uint64, services []string) {
+// emits a failed result if the send fails. candidate marks a probe of the
+// path-healing candidate pass.
+func (p *Prober) sendProbe(target *controller_agent.PingTarget, rotationEpoch uint64, services []string, candidate bool) {
 	counter := p.seqCounter.Add(1)
 	seqNum := (uint64(p.agentEpoch) << 32) | (counter & 0xFFFFFFFF)
 
@@ -828,6 +935,7 @@ func (p *Prober) sendProbe(target *controller_agent.PingTarget, rotationEpoch ui
 		createdAt: time.Now(),
 		flowLabel: flowLabel,
 		services:  services,
+		candidate: candidate,
 		targetGID: targetGID,
 		targetQPN: target.GetTargetQpn(),
 	}
@@ -852,7 +960,7 @@ func (p *Prober) sendProbe(target *controller_agent.PingTarget, rotationEpoch ui
 			Uint32("flow_label", flowLabel).
 			Msg("Failed to send probe packet")
 		failed := newFailedResult(seqNum, target, flowLabel, probe.FailureSendError, fmt.Sprintf("probe send failed: %v", result.Error))
-		failed.Services = pp.services
+		pp.stamp(failed)
 		p.emitResult(failed)
 		return
 	}
@@ -1058,7 +1166,7 @@ func (p *Prober) finalizeIfCompleteLocked(seqNum uint64, pp *pendingProbe) *prob
 	}
 	result := pp.meas.Result()
 	fillTargetMetadata(&result, seqNum, pp.flowLabel, pp.target)
-	result.Services = pp.services
+	pp.stamp(&result)
 	result.Success = true
 	delete(p.pending, seqNum)
 	return &result
@@ -1131,8 +1239,13 @@ func (p *Prober) emitResult(result *probe.ProbeResult) {
 // pendingMu so a slow consumer cannot stall ACK processing under the lock.
 func (p *Prober) deliverResult(seqNum uint64, target *controller_agent.PingTarget, result *probe.ProbeResult) {
 	// Both ACKs arrived, so the target's QPN is live whether or not the RTT
-	// validates.
-	p.recordTargetOutcome(target, false)
+	// validates. A path-healing candidate probe goes to a flow label chosen
+	// to find a healthy path, so its fate says nothing about the target's
+	// QPN: it neither resets nor feeds the stale-target streak (see
+	// cleanupStalePending), and the pinglist refresh works as without it.
+	if !result.HealingCandidate {
+		p.recordTargetOutcome(target, false)
+	}
 
 	if e := p.logger.Debug(); e.Enabled() {
 		rtt := probe.CalculateRTT(result)
@@ -1168,11 +1281,13 @@ func (p *Prober) cleanupStalePending() {
 			// Keep any partial timestamps the measurement collected.
 			result := pp.meas.Result()
 			fillTargetMetadata(&result, seqNum, pp.flowLabel, pp.target)
-			result.Services = pp.services
+			pp.stamp(&result)
 			result.FailureReason = probe.FailureTimeout
 			result.ErrorMessage = "timed out waiting for ACKs"
 			stale = append(stale, &result)
-			staleTargets = append(staleTargets, pp.target)
+			if !pp.candidate {
+				staleTargets = append(staleTargets, pp.target)
+			}
 			delete(p.pending, seqNum)
 		}
 	}

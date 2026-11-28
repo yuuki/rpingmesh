@@ -23,11 +23,7 @@ const simSendCost = 20 * time.Microsecond
 // can change targets or rates mid-run.
 func simSchedule(t *testing.T, p *Prober, dur time.Duration, before func(now time.Time)) map[string][]time.Time {
 	t.Helper()
-	passes := [...]sendPass{
-		{ptype: controller_agent.PinglistType_TOR_MESH},
-		{ptype: controller_agent.PinglistType_INTER_TOR},
-		{ptype: controller_agent.PinglistType_SERVICE_TRACING},
-	}
+	passes := p.newPasses()
 	var seen seenGens
 	sends := make(map[string][]time.Time)
 
@@ -37,7 +33,7 @@ func simSchedule(t *testing.T, p *Prober, dur time.Duration, before func(now tim
 		if before != nil {
 			before(now)
 		}
-		pass, wait := p.nextSend(passes[:], &seen, now)
+		pass, wait := p.nextSend(passes, &seen, now)
 		if pass == nil || wait > 0 {
 			if wait <= 0 {
 				t.Fatalf("scheduler asked to sleep for %v at %v (busy loop)", wait, now.Sub(start))

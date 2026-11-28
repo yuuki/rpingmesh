@@ -105,7 +105,7 @@ func TestServiceIdentitySendFailure(t *testing.T) {
 	p := fakeProber(1)
 	// A null bridge handle returns a send error without opening RDMA hardware.
 	p.queue = &rdmabridge.Queue{}
-	p.sendProbe(serviceTargets(1)[0], 0, []string{"training"})
+	p.sendProbe(serviceTargets(1)[0], 0, []string{"training"}, false)
 	r := <-p.resultChan
 	if r.FailureReason != probe.FailureSendError || !reflect.DeepEqual(r.Services, []string{"training"}) {
 		t.Fatalf("result=%+v", r)

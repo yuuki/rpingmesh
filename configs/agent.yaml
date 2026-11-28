@@ -98,6 +98,57 @@ service_tracing_service_labels: []
 #   - cgroup_path: /kubepods.slice/kubepods-burstable.slice
 #     service: training-namespace
 
+# ECMP path healing advice (opt-in; requires service_tracing_enabled)
+# When enabled, the agent judges the path of every traced service flow per
+# flow label. When a flow's path is degraded for path_healing_degraded_windows
+# consecutive windows while other flow labels to the same remote RNIC are
+# healthy over the same windows, it publishes an advisory on a local Unix
+# socket. The agent only advises: the owner of the queue pair (an NCCL net
+# plugin, a host daemon) reads the socket and moves the flow. Event format and
+# consumer rules: docs/path-healing.md. Design and limits:
+# docs/design/ecmp-path-healing.md. The base systemd unit cannot create the
+# socket; install
+# packaging/systemd/rpingmesh-agent.service.d/40-path-healing.conf with it.
+path_healing_enabled: false
+# Unix stream socket of the events, and its permission bits. Quote the mode:
+# an unquoted number is rejected. Whoever may connect reads which remote
+# RNICs this host talks to. The directory must belong to the agent's user or
+# root and be writable by nobody else.
+path_healing_socket_path: "/run/rpingmesh/path-healing.sock"
+path_healing_socket_mode: "0660"
+# Evidence: a verdict needs path_healing_degraded_windows consecutive windows
+# of path_healing_window_sec, each with path_healing_min_probes_per_window
+# probes on the path. A traced flow gets
+# service_tracing_probe_rate_per_second / (flows of the RNIC) probes per
+# second, at most 1000 / service_tracing_probe_interval_ms; with fewer
+# probes per window than the minimum, a flow is never judged.
+path_healing_window_sec: 10               # 5-300
+path_healing_degraded_windows: 3          # 2-10
+path_healing_min_probes_per_window: 5     # 3-1000
+# A window is degraded from this share of lost probes (and at least two lost
+# probes), or when at least half of its probes reach the degraded RTT (0
+# disables the RTT criterion). A healthy window has no lost probe and no probe
+# above the healthy RTT.
+path_healing_loss_ratio_threshold: 0.1
+path_healing_degraded_rtt_ns: 500000
+path_healing_healthy_rtt_ns: 250000
+# An advisory to steer names at least this many healthy alternates (1-4).
+path_healing_min_healthy_alternates: 2
+# At most one advisory per flow in this time; a flow label that was degraded
+# is not offered as an alternate for as long (60-86400).
+path_healing_cooldown_sec: 300
+# Extra flow labels probed toward the remote RNIC of a degraded flow, to find
+# healthy alternates (0 disables: then only the application's other flows and
+# the cluster probes count), and the aggregate rate of those probes per local
+# RNIC. The rate pays for rate x window / (2 x min probes) labels at once
+# (100 at these values, 25 remote RNICs); others wait for their turn.
+path_healing_candidate_labels: 4          # 0-16
+path_healing_candidate_probe_rate_per_second: 100
+# Bound on the tracked (local RNIC, remote RNIC, flow label) paths, about
+# 1 KiB each. Flows beyond it are not judged (counted in
+# rpingmesh.agent.path_healing_results_dropped_total).
+path_healing_max_paths: 4096
+
 # Analyzer reporting (Phase 1)
 # When enabled, the agent aggregates probe results per path over fixed windows
 # and reports PathSummary batches to the controller's analyzer via

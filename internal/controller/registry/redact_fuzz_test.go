@@ -40,6 +40,11 @@ func FuzzRedactDatabaseURI(f *testing.F) {
 		`password='a b\'s3cret' host=db.example`,
 		"x://y='z'password=s3cret",
 		"POSTGRES://db.example password=s3cret",
+		"postgres://rpm:s3cret/rpingmesh",
+		"postgres://db1.example:5432,db2.example:5433/rpingmesh",
+		"postgres://[2001:db8::1]:5432/rpingmesh",
+		"postgres://rpm:s3cret@db.example/rp;password=s3cret",
+		"postgres://db.example/\xdarp?password=s3cret",
 	} {
 		f.Add(seed)
 	}
@@ -60,7 +65,65 @@ func FuzzRedactDatabaseURI(f *testing.F) {
 				}
 			}
 		}
+		checkWrittenSecrets(t, uri, redacted)
 	})
+}
+
+// checkWrittenSecrets fails t when redacted shows text that a person wrote
+// as a secret, whether or not a parser reads it as a password: the value of
+// any password= or sslpassword= (key of any case, value up to the next '&',
+// ';', '#', whitespace or the end), and the port of scheme://host:port[/...]
+// without an '@' when that port is not decimal digits (a password whose
+// "user:" and '@' were forgotten).
+func checkWrittenSecrets(t *testing.T, uri, redacted string) {
+	t.Helper()
+	var written []string
+	// Only ASCII letters are lowered, so that an index into lower is an
+	// index into uri (strings.ToLower changes the length of invalid UTF-8).
+	lowerBytes := []byte(uri)
+	for i, c := range lowerBytes {
+		if 'A' <= c && c <= 'Z' {
+			lowerBytes[i] = c + 'a' - 'A'
+		}
+	}
+	lower := string(lowerBytes)
+	for i := strings.Index(lower, "password="); i >= 0; {
+		v := uri[i+len("password="):]
+		if end := strings.IndexAny(v, "&;# \t\n\v\f\r"); end >= 0 {
+			v = v[:end]
+		}
+		written = append(written, v)
+		next := strings.Index(lower[i+1:], "password=")
+		if next < 0 {
+			break
+		}
+		i += 1 + next
+	}
+	if _, rest, ok := strings.Cut(uri, "://"); ok && !strings.Contains(uri, "@") {
+		authority := rest
+		if end := strings.IndexAny(authority, "/?#"); end >= 0 {
+			authority = authority[:end]
+		}
+		// A host list (host1:5432,host2:5432) has a port per host.
+		for _, host := range strings.Split(authority, ",") {
+			if i := strings.LastIndexByte(host, ':'); i >= 0 {
+				if port := host[i+1:]; strings.Trim(port, "0123456789") != "" && !strings.Contains(port, "]") {
+					written = append(written, port)
+				}
+			}
+		}
+	}
+	shown := strings.NewReplacer("(not shown)", "\x00", "xxxxx", "\x00").Replace(redacted)
+	for _, v := range written {
+		// A short value, or one that also spells other parts of the URI,
+		// would match the redacted text by coincidence.
+		if len(v) < 3 || strings.Count(uri, v) != 1 || strings.Contains("xxxxx(not shown)", v) {
+			continue
+		}
+		if strings.Contains(shown, v) {
+			t.Fatalf("RedactDatabaseURI(%q) = %q keeps %q, which is written as a secret", uri, redacted, v)
+		}
+	}
 }
 
 // checkNotLeaked fails t when redacted shows the password pw that the parser

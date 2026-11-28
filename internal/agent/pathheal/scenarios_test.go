@@ -28,9 +28,15 @@ func TestConsumerThatFollowsIsNotSteeredAgainWithinTheCooldown(t *testing.T) {
 	for _, tc := range []struct {
 		name          string
 		selfInflicted bool
+		// delay is the time the consumer takes to reconnect after a steer.
+		delay time.Duration
 	}{
-		{"one member fails", false},
-		{"the member that carries the connection is slow", true},
+		{"one member fails", false, 0},
+		{"the member that carries the connection is slow", true, 0},
+		// By the time this consumer moves, the offered label has not been
+		// probed for longer than the engine keeps an idle path. The
+		// cool-down must still be there when the connection appears on it.
+		{"the same, and the consumer takes two and a half minutes to move", true, 150 * time.Second},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := defaultEngineConfig()
@@ -42,7 +48,11 @@ func TestConsumerThatFollowsIsNotSteeredAgainWithinTheCooldown(t *testing.T) {
 			for k := 1; k < 10; k++ {
 				s.flows = append(s.flows, &simFlow{dst: gid(byte(30 + k)), label: uint32(0x5000 + k)})
 			}
+			var next *simFlow // the connection after the move that is under way
 			s.fabric = func(p simProbe) simFate {
+				if next != nil && p.at >= next.from {
+					current, next = next, nil
+				}
 				bad := failed
 				if tc.selfInflicted {
 					bad = member(current.label, m)
@@ -54,14 +64,13 @@ func TestConsumerThatFollowsIsNotSteeredAgainWithinTheCooldown(t *testing.T) {
 			}
 			var moves []time.Duration
 			s.onAdvisory = func(a pathheal.Advisory, at time.Duration) {
-				if a.Advice != pathheal.AdviceSteer || a.Flow.FlowLabel != current.label {
+				if a.Advice != pathheal.AdviceSteer || a.Flow.FlowLabel != current.label || next != nil {
 					return
 				}
 				// The consumer reconnects the queue pair with the first alternate.
-				current.to = at
-				next := &simFlow{dst: dst, label: a.Alternates[0].FlowLabel, from: at}
+				current.to = at + tc.delay
+				next = &simFlow{dst: dst, label: a.Alternates[0].FlowLabel, from: at + tc.delay}
 				s.flows = append(s.flows, next)
-				current = next
 				moves = append(moves, at)
 			}
 			s.run(time.Hour)

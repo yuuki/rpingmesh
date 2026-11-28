@@ -70,6 +70,7 @@ func TestResolveDue(t *testing.T) {
 
 	type window struct {
 		lost, acked bool // of the flow's probes
+		sendError   bool // a probe of the flow failed before it left the host
 		otherAcked  bool // another label answered on the same queue pair
 		want        bool
 	}
@@ -105,6 +106,14 @@ func TestResolveDue(t *testing.T) {
 			if w.acked {
 				send(idx, label, true, true)
 			}
+			if w.sendError {
+				seq++
+				e.Observe(&probe.ProbeResult{
+					SequenceNum: seq, SourceGID: src, TargetGID: dst, TargetQPN: 100, FlowLabel: label,
+					SourceRdmaDevice: "mlx5_0", SentAt: start.Add(time.Duration(idx)*cfg.Window + time.Second),
+					PinglistType: probe.PinglistServiceTracing, FailureReason: probe.FailureSendError,
+				})
+			}
 			if w.otherAcked {
 				send(idx, 0x777, false, true)
 			}
@@ -125,6 +134,10 @@ func TestResolveDue(t *testing.T) {
 	})
 	t.Run("no timeout, no request", func(t *testing.T) {
 		run(t, []window{{acked: true}, {}, {acked: true}})
+	})
+	// A probe that could not be sent says nothing about the responder.
+	t.Run("send errors only, no request", func(t *testing.T) {
+		run(t, []window{{sendError: true}, {sendError: true}, {sendError: true}})
 	})
 	t.Run("the flow's own probes are answered in part", func(t *testing.T) {
 		run(t, []window{{lost: true, acked: true}, {lost: true, acked: true}})

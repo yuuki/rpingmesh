@@ -27,6 +27,9 @@ type feeder struct {
 	pending []*probe.ProbeResult
 	// skip names sequence numbers whose result is dropped on the way.
 	skip map[uint32]bool
+	// qpn is the responder queue pair the service and pinglist probes go
+	// to; a candidate probe goes to the one the engine named.
+	qpn  uint32
 	advs []Advisory
 	// at is the window after whose evaluation each advisory came.
 	at []int64
@@ -45,16 +48,21 @@ func newFeeder(t *testing.T, cfg Config) *feeder {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &feeder{t: t, e: e, cfg: cfg, start: start, skip: map[uint32]bool{}}
+	return &feeder{t: t, e: e, cfg: cfg, start: start, skip: map[uint32]bool{}, qpn: 4242}
 }
 
 // probes sends n probes with one label in the current window: lost of them
 // time out, the others are answered after rtt.
 func (f *feeder) probes(dst [16]byte, label uint32, kind probeKind, n, lost int, rtt time.Duration) {
+	f.probesTo(f.qpn, dst, label, kind, n, lost, rtt)
+}
+
+// probesTo is probes with the responder queue pair the probes go to.
+func (f *feeder) probesTo(qpn uint32, dst [16]byte, label uint32, kind probeKind, n, lost int, rtt time.Duration) {
 	for i := 0; i < n; i++ {
 		f.seq++
 		r := &probe.ProbeResult{
-			SequenceNum: uint64(f.seq), SourceGID: srcA, TargetGID: dst, TargetQPN: 4242, FlowLabel: label,
+			SequenceNum: uint64(f.seq), SourceGID: srcA, TargetGID: dst, TargetQPN: qpn, FlowLabel: label,
 			SourceRdmaDevice: "mlx5_0", SourceTorID: "tor-a", TargetTorID: "tor-b",
 			SentAt:       f.start.Add(time.Duration(f.window)*f.cfg.Window + time.Duration(len(f.pending)+1)*time.Millisecond),
 			PinglistType: probe.PinglistTorMesh,
@@ -117,7 +125,7 @@ func (f *feeder) next() {
 // for: lost of them time out.
 func (f *feeder) candidates(lost int) {
 	for _, c := range f.cands {
-		f.probes(c.TargetGID, c.FlowLabel, kindCandidate, 10, lost, 20*time.Microsecond)
+		f.probesTo(c.TargetQPN, c.TargetGID, c.FlowLabel, kindCandidate, 10, lost, 20*time.Microsecond)
 	}
 }
 
@@ -822,5 +830,265 @@ func TestCandidatesDifferBetweenEpisodes(t *testing.T) {
 	}
 	if same == len(f.candHistory[1]) {
 		t.Errorf("both episodes got the candidates %v", f.candHistory[0])
+	}
+}
+
+// New candidate labels are never zero, never above 20 bits, and never on a
+// UDP source port that a tracked label of the destination or another new
+// candidate has: such a label would be a path the agent measures already,
+// or no path at all.
+func TestChooseCandidates(t *testing.T) {
+	cfg := testConfig() // four candidate labels
+	e, err := New(cfg, time.Unix(1_700_000_000, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rn := &rnicState{pairs: make(map[[16]byte]*pairState)}
+	pair := e.newPair(rn, dst1)
+	e.newPath(pair, 0x111, 0)          // the flow
+	e.newPath(pair, 0x222, 0)          // a label kept from the last turn
+	pair.keep = []uint32{0x222, 0x999} // 0x999 has no path any more
+
+	samePort := func(as uint32) uint32 {
+		for l := uint32(1); l <= flowLabelMask; l++ {
+			if l != as && UDPSourcePort(l) == UDPSourcePort(as) {
+				return l
+			}
+		}
+		t.Fatalf("no second label with the port of %#x", as)
+		return 0
+	}
+	script := []uint32{
+		0,                 // names no path
+		1 << 20,           // zero in the 20 bits of a label
+		samePort(0x111),   // the flow's port
+		samePort(0x222),   // the kept label's port
+		0x12345 | 0xA<<20, // taken, as 0x12345
+		samePort(0x12345), // the port of the label just taken
+		0x12345,           // the label just taken
+		0x23456,
+		0x34567,
+		0x45678, // one more than needed
+	}
+	i := 0
+	got := e.chooseCandidates(pair, func() uint32 {
+		v := script[i%len(script)]
+		i++
+		return v
+	})
+	want := []uint32{0x222, 0x12345, 0x23456, 0x34567}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Errorf("candidates %#x, want %#x", got, want)
+	}
+
+	// A source that yields nothing usable ends after a bounded number of
+	// tries with the kept label alone.
+	tries := 0
+	got = e.chooseCandidates(pair, func() uint32 { tries++; return 0 })
+	if len(got) != 1 || got[0] != 0x222 || tries == 0 || tries > 64*cfg.CandidateLabels {
+		t.Errorf("candidates %#x after %d tries, want the kept label after at most %d tries", got, tries, 64*cfg.CandidateLabels)
+	}
+
+	// The engine's own source: over many turns, every label is usable.
+	for idx := int64(0); idx < 500; idx++ {
+		ports := map[uint16]bool{UDPSourcePort(0x111): true}
+		for _, l := range e.pickCandidates(rn, pair, idx) {
+			if l == 0 || l > flowLabelMask || (l != 0x222 && ports[UDPSourcePort(l)]) {
+				t.Fatalf("window %d: candidate %#x is zero, too wide or on a port in use", idx, l)
+			}
+			ports[UDPSourcePort(l)] = true
+		}
+	}
+}
+
+// The settle time is rounded up to whole windows: a window is not judged
+// before every result of it can have arrived.
+func TestSettleIsRoundedUpToWindows(t *testing.T) {
+	for _, tc := range []struct {
+		window, settle time.Duration
+		windows, ring  int64
+	}{
+		{10 * time.Second, 45 * time.Second, 5, 10},
+		{10 * time.Second, 40 * time.Second, 4, 9},
+		{10 * time.Second, 41 * time.Second, 5, 10},
+		{30 * time.Second, 45 * time.Second, 2, 7},
+	} {
+		cfg := testConfig()
+		cfg.Window, cfg.Settle = tc.window, tc.settle
+		e, err := New(cfg, time.Unix(1_700_000_000, 0))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if e.settleWindows != tc.windows || e.ringLen != tc.ring {
+			t.Errorf("window %v, settle %v: %d settle windows and a ring of %d, want %d and %d",
+				tc.window, tc.settle, e.settleWindows, e.ringLen, tc.windows, tc.ring)
+		}
+	}
+}
+
+// The path table holds at most MaxPaths paths, and no destination is
+// remembered beyond it: a flood of flows to new destinations must not grow
+// the engine.
+func TestPathTableIsBounded(t *testing.T) {
+	cfg := noCandidates()
+	cfg.MaxPaths = 16
+	f := newFeeder(t, cfg)
+	f.run(3, func(int64) {
+		for d := 0; d < 16; d++ { // these fill the table
+			dst := dst2
+			dst[13] = byte(d + 1)
+			f.probes(dst, 0x111, kindService, 5, 0, 20*time.Microsecond)
+		}
+		for d := 0; d < 500; d++ { // new destinations
+			dst := dst2
+			dst[11], dst[12], dst[13] = 9, byte(d>>8), byte(d)
+			f.probes(dst, 0x222, kindService, 1, 0, 20*time.Microsecond)
+		}
+		for l := uint32(0); l < 40; l++ { // new labels toward a tracked destination
+			dst := dst2
+			dst[13] = 1
+			f.probes(dst, 0x300+l, kindService, 1, 0, 20*time.Microsecond)
+		}
+	})
+	if f.e.nPaths != 16 {
+		t.Errorf("%d paths, want the bound of 16", f.e.nPaths)
+	}
+	for _, rn := range f.e.rnics {
+		if len(rn.pairs) != 16 {
+			t.Errorf("%d destinations remembered, want the 16 that have a path", len(rn.pairs))
+		}
+	}
+	if d := f.e.Stats().Devices["mlx5_0"]; d.ResultsUntracked != 3*540 {
+		t.Errorf("%d results counted as untracked, want %d", d.ResultsUntracked, 3*540)
+	}
+}
+
+// The identity of a destination follows the service probe that was sent
+// last, not the result that arrived last. After the destination's agent
+// restarted, the timeouts of the probes to its old responder arrive after
+// the answers of the new one, and they must not bring the old queue pair
+// number back to the candidates.
+func TestIdentityFollowsTheProbeSentLast(t *testing.T) {
+	e, err := New(testConfig(), time.Unix(1_700_000_000, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Unix(1_700_000_000, 0)
+	result := func(seq uint64, at time.Duration, qpn uint32, host string, ok bool) *probe.ProbeResult {
+		r := &probe.ProbeResult{
+			SequenceNum: seq, SourceGID: srcA, TargetGID: dst1, TargetQPN: qpn, FlowLabel: 0x111, TargetHostname: host,
+			SourceRdmaDevice: "mlx5_0", PinglistType: probe.PinglistServiceTracing, SentAt: start.Add(at), Success: ok,
+		}
+		if !ok {
+			r.FailureReason = probe.FailureTimeout
+		}
+		return r
+	}
+	e.Observe(result(1, 1*time.Second, 100, "old", true)) // creates the path
+	e.Advance(start.Add(10 * time.Second))
+	// Window 1: a probe to the old responder at 11 s, lost; a probe to
+	// the new one at 12 s, answered at once. The timeout arrives later.
+	e.Observe(result(3, 12*time.Second, 200, "new", true))
+	e.Observe(result(2, 11*time.Second, 100, "old", false))
+	pair := e.rnics[srcA].pairs[dst1]
+	if pair.qpn != 200 || pair.hostname != "new" {
+		t.Errorf("destination: queue pair %d, host %q; want 200 and \"new\", from the probe that was sent last", pair.qpn, pair.hostname)
+	}
+}
+
+// While its candidates are being probed, a destination is resolved again
+// and its responder has another queue pair number. The engine hands the
+// prober the candidates again, with the new number.
+func TestCandidatesFollowANewResponder(t *testing.T) {
+	f := newFeeder(t, testConfig())
+	var before, after []Candidate
+	f.run(12, func(w int64) {
+		if w >= 9 {
+			f.qpn = 5000 // the flow's target was resolved again
+		}
+		switch w {
+		case 8:
+			before = f.cands
+		case 11:
+			after = f.cands
+		}
+		f.service(dst1, 0x111, 10)
+		f.candidates(10)
+	})
+	if len(before) != 4 || len(after) != 4 {
+		t.Fatalf("%d candidates in window 8 and %d in window 11, want 4 and 4", len(before), len(after))
+	}
+	for i := range before {
+		if before[i].TargetQPN != 4242 || after[i].TargetQPN != 5000 || before[i].FlowLabel != after[i].FlowLabel {
+			t.Errorf("candidate %d: label %#x to queue pair %d, then label %#x to queue pair %d; want the same label, to 4242 and then to 5000",
+				i, before[i].FlowLabel, before[i].TargetQPN, after[i].FlowLabel, after[i].TargetQPN)
+		}
+	}
+}
+
+// The prober probes the labels of a turn for N + 1 full windows and then
+// gets them taken away, while the turn waits for its late results. That is
+// what frees the candidate rate for the next destination.
+func TestProbingStopsBeforeTheTurnEnds(t *testing.T) {
+	f := newFeeder(t, testConfig())
+	var probed []int64
+	f.run(30, func(w int64) {
+		f.service(dst1, 0x111, 10)
+		f.candidates(10)
+		if len(f.cands) > 0 {
+			probed = append(probed, w)
+		}
+	})
+	// The flow is degraded from window 1, which is judged while window 7
+	// runs. A turn is five windows of probing (7 holds few probes and does
+	// not count); the next begins ten windows after it.
+	want := []int64{7, 8, 9, 10, 11, 17, 18, 19, 20, 21, 27, 28, 29}
+	if fmt.Sprint(probed) != fmt.Sprint(want) {
+		t.Errorf("windows with candidate probes: %v, want %v", probed, want)
+	}
+}
+
+// A turn that ends without a steer hands the labels it found healthy on to
+// the next, so that healthy alternates add up. Here every turn has exactly
+// one healthy new label: with the label of the first turn kept, the second
+// turn has the two a steer needs.
+func TestHealthyCandidatesAreKeptForTheNextTurn(t *testing.T) {
+	f := newFeeder(t, testConfig())
+	good := map[uint32]bool{}
+	seen := map[uint32]bool{}
+	f.run(40, func(int64) {
+		f.service(dst1, 0x111, 10)
+		fresh := true
+		for _, c := range f.cands {
+			if !seen[c.FlowLabel] {
+				seen[c.FlowLabel] = true
+				if fresh {
+					good[c.FlowLabel] = true // the first new label of a set is on a good path
+				}
+				fresh = false
+			}
+			lost := 10
+			if good[c.FlowLabel] {
+				lost = 0
+			}
+			f.probesTo(c.TargetQPN, c.TargetGID, c.FlowLabel, kindCandidate, 10, lost, 20*time.Microsecond)
+		}
+	})
+	if len(f.candHistory) < 2 {
+		t.Fatalf("candidate sets: %#x; want a second turn", f.candHistory)
+	}
+	kept := f.candHistory[0][0]
+	if f.candHistory[1][0] != kept {
+		t.Errorf("the second turn %#x does not begin with %#x, the healthy label of the first", f.candHistory[1], kept)
+	}
+	if len(f.advs) != 1 || f.advs[0].Advice != AdviceSteer || len(f.advs[0].Alternates) != 2 {
+		t.Fatalf("advisories: %v; want one steer with two alternates", f.outcomes())
+	}
+	found := false
+	for _, alt := range f.advs[0].Alternates {
+		found = found || alt.FlowLabel == kept
+	}
+	if !found {
+		t.Errorf("the steer's alternates %+v lack %#x, the label kept from the first turn", f.advs[0].Alternates, kept)
 	}
 }

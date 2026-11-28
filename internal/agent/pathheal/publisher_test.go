@@ -15,6 +15,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/rs/zerolog"
 )
 
 // socketDir returns a directory fit for the socket: owned by the test's
@@ -217,6 +219,9 @@ func TestPublisher_DroppedNotice(t *testing.T) {
 			advisories++
 		case TypeDropped:
 			dropped += msg.Dropped.Count
+			if age := time.Since(time.UnixMilli(msg.Dropped.TimeUnixMs)); age < 0 || age > time.Minute {
+				t.Fatalf("dropped notice with time %d, %v ago", msg.Dropped.TimeUnixMs, age)
+			}
 		default:
 			t.Fatalf("unexpected message %+v", msg)
 		}
@@ -342,7 +347,9 @@ func TestListen_ModeAndDirectory(t *testing.T) {
 	})
 
 	t.Run("directory writable by others is refused", func(t *testing.T) {
-		for _, mode := range []os.FileMode{0o770, 0o707, 0o1777} {
+		// The sticky bit, which excuses a directory above, does not excuse
+		// the directory of the socket itself.
+		for _, mode := range []os.FileMode{0o770, 0o707, 0o777, 0o777 | os.ModeSticky} {
 			dir := t.TempDir()
 			if err := os.Chmod(dir, mode); err != nil {
 				t.Fatal(err)
@@ -698,5 +705,113 @@ func TestPublisher_ConnectLoopDoesNotFloodTheLog(t *testing.T) {
 	// without the limit. The loop may cross from one period into the next.
 	if got := out.lines(); got == 0 || got > 2*connLogBurst {
 		t.Errorf("%d connections wrote %d log lines, want 1 to %d", n, got, 2*connLogBurst)
+	}
+}
+
+// The bounds of the transport are part of what docs/path-healing.md tells
+// the authors of consumers.
+func TestPublisherDocumentedBounds(t *testing.T) {
+	if MaxConsumers != 8 || ConsumerQueueLen != 256 || WriteTimeout != 2*time.Second || acceptPause != 10*time.Millisecond || listenBacklog != 16 {
+		t.Errorf("bounds: %d consumers, a queue of %d, a write deadline of %v, accepts %v apart, a backlog of %d; the document says 8, 256, 2s, 10ms (100 per second) and 16",
+			MaxConsumers, ConsumerQueueLen, WriteTimeout, acceptPause, listenBacklog)
+	}
+	if connLogBurst != 10 || connLogPeriod != 10*time.Second {
+		t.Errorf("connection log: %d lines per %v; the document says 10 lines per 10 seconds", connLogBurst, connLogPeriod)
+	}
+}
+
+// A connection that is accepted while the publisher closes is closed at
+// once and gets no goroutine: Close has already collected the consumers it
+// waits for.
+func TestPublisher_NoConsumerIsAdmittedAfterClose(t *testing.T) {
+	p, _ := startPublisher(t)
+	p.Close()
+	ours, theirs := net.Pipe()
+	defer theirs.Close()
+	p.admit(ours)
+	theirs.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if _, err := theirs.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+		t.Errorf("a connection admitted after Close read %v, want it closed", err)
+	}
+	if st := p.Stats(); st.Consumers != 0 || st.Connections != 0 || st.Rejected != 0 {
+		t.Errorf("stats after Close: %+v; want no consumer, and the connection neither counted nor counted as rejected", st)
+	}
+}
+
+// A path below something that is not a directory is refused by the check
+// of the socket's directory, with a message that says so.
+func TestListen_ParentIsNotADirectory(t *testing.T) {
+	file := filepath.Join(socketDir(t), "file")
+	if err := os.WriteFile(file, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err := Listen(filepath.Join(file, "s.sock"), 0o660, goldenHello())
+	if err == nil || !strings.Contains(err.Error(), "socket directory") || !strings.Contains(err.Error(), "not a directory") {
+		t.Errorf("Listen error = %v; want the socket directory refused as not a directory", err)
+	}
+}
+
+// A socket file is removed as stale only when a connection attempt was
+// refused, which says that nobody listens. Any other outcome leaves it
+// alone: here the socket is alive and its queue of waiting connections is
+// full, so the attempt fails with EAGAIN.
+func TestListen_BusySocketIsNotTakenForStale(t *testing.T) {
+	path := filepath.Join(socketDir(t), "s.sock")
+	fd, err := syscall.Socket(syscall.AF_UNIX, syscall.SOCK_STREAM|syscall.SOCK_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer syscall.Close(fd)
+	if err := syscall.Bind(fd, &syscall.SockaddrUnix{Name: path}); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Listen(fd, 0); err != nil {
+		t.Fatal(err)
+	}
+	// Nobody accepts: connect until the queue is full.
+	var waiting []net.Conn
+	defer func() {
+		for _, c := range waiting {
+			c.Close()
+		}
+	}()
+	full := false
+	for i := 0; i < 64 && !full; i++ {
+		c, err := net.DialTimeout("unix", path, time.Second)
+		switch {
+		case err == nil:
+			waiting = append(waiting, c)
+		case errors.Is(err, syscall.EAGAIN):
+			full = true
+		default:
+			t.Fatalf("dial %d: %v", i, err)
+		}
+	}
+	if !full {
+		t.Skip("the kernel queued 64 connections on a socket with backlog 0")
+	}
+	p, err := Listen(path, 0o660, goldenHello())
+	if err == nil {
+		p.Close()
+		t.Fatal("Listen took a live socket for a stale one and replaced it")
+	}
+	if !strings.Contains(err.Error(), "cannot be checked") {
+		t.Errorf("Listen error = %v", err)
+	}
+	if info, err := os.Lstat(path); err != nil || info.Mode()&os.ModeSocket == 0 {
+		t.Errorf("the live socket's file is gone (%v, err %v)", info, err)
+	}
+}
+
+// The line that follows left-out lines says how many there were.
+func TestPublisher_ReportsLeftOutLogLines(t *testing.T) {
+	out := captureLog(t)
+	p, _ := startPublisher(t)
+	// The limit was reached a period ago, with 26 lines left out.
+	p.connLogs = logLimit{start: time.Now().Add(-2 * connLogPeriod), n: connLogBurst, suppressed: 26}
+	p.connEvent(zerolog.InfoLevel).Msg("first line of a new period")
+	p.connEvent(zerolog.InfoLevel).Msg("second line")
+	if out.count(`"suppressed_lines":26`) != 1 || out.count("suppressed_lines") != 1 {
+		t.Errorf("log: %s; want the first line to report 26 left-out lines, once", out.b.String())
 	}
 }

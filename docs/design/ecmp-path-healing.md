@@ -292,7 +292,8 @@ is a hash of the two GIDs and the window, so it differs from turn to turn.
 **Turns.** A destination with a degraded flow gets
 `path_healing_candidate_labels` candidates for one turn:
 
-1. The engine asks for the labels when a window of the flow is degraded.
+1. The engine asks for the labels when the first degraded window of the
+   flow is evaluated.
    Their statistics begin with the next window.
 2. The prober probes them for N + 1 full windows (N is
    `path_healing_degraded_windows`) and then stops. That frees the

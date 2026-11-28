@@ -279,3 +279,16 @@ func TestService_IncompleteWindowsEndToEnd(t *testing.T) {
 		t.Errorf("%d warning lines for windows that stay incomplete, want 1 within the first minute: %s", got, out.b.String())
 	}
 }
+
+// The engine is advanced once per second unless a test says otherwise. The
+// interval must stay below the shortest window the agent's configuration
+// accepts (5 s): a window that is evaluated late gets no verdict.
+func TestService_DefaultAdvanceInterval(t *testing.T) {
+	engine, err := New(testConfig(), time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if svc := NewService(engine, nil, nil); svc.interval != time.Second || advanceInterval != time.Second {
+		t.Errorf("advance interval %v (default %v), want 1s", svc.interval, advanceInterval)
+	}
+}

@@ -603,7 +603,7 @@ devices; `summarize_qos_facts.py` reports such ports as override outliers.
 | `analyzer_slo_network_rtt_p99_ns` | `500000` | p99 network RTT above which a window violates the SLO; `0` disables the check |
 | `analyzer_service_slo_loss_ratio` | `0.02` | Loss ratio above which a service-network window (a traced service flow's path) violates its SLO |
 | `analyzer_service_slo_network_rtt_p99_ns` | `500000` | p99 network RTT above which a service-network window violates its SLO; `0` disables the check |
-| `analyzer_window_retention` | `20` | Number of recent windows kept in memory |
+| `analyzer_window_retention` | `20` | No effect; still accepted and validated (`>= 1`) for compatibility. It sized an in-memory ring of recent windows that nothing read, and the ring was removed |
 | `analyzer_metrics_cardinality_limit` | `20000` | Maximum attribute sets per analyzer metric instrument; extra sets fold into one `otel.metric.overflow="true"` series. `rpingmesh.analyzer.slo_violations_total` can need up to 4 × T × (T−1) series for T ToRs, all at once in a wide outage; the default covers about 70 ToRs. `0` keeps the OTel SDK default (2000); otherwise at least 2000 |
 | `analyzer_localization_enabled` | `false` | Run [fault localization](#fault-localization). Needs `analyzer_enabled`: with localization on and the analyzer off the controller does not start |
 | `analyzer_localization_topology_file` | `""` | File that states the rail and spine group of each ToR ([`configs/topology.yaml`](configs/topology.yaml)). Empty: faults above the ToRs are reported as not localizable. Read once at startup; the controller exits on an invalid file |

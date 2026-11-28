@@ -1,7 +1,7 @@
 // Package analyzer implements the controller-side, Phase 1 R-Pingmesh analyzer:
-// it ingests per-path window summaries reported by agents, retains the most
-// recent windows in memory, and flags per-path SLO violations (the loss-ratio
-// and p99 network-RTT SLIs of a window over their thresholds).
+// it ingests per-path window summaries reported by agents and flags per-path
+// SLO violations (the loss-ratio and p99 network-RTT SLIs of a window over
+// their thresholds). It keeps no summaries after a report is evaluated.
 //
 // The paper's Analyzer evaluates the cluster network and the service network
 // separately. Summaries of pinglist_type SERVICE_TRACING (probes sent along
@@ -21,7 +21,6 @@ package analyzer
 
 import (
 	"context"
-	"sort"
 	"sync"
 	"time"
 
@@ -57,54 +56,34 @@ type Thresholds struct {
 	NetworkRTTP99Ns uint64
 }
 
-// Config holds the analyzer's SLO thresholds and retention.
+// Config holds the analyzer's SLO thresholds.
 type Config struct {
 	// Cluster applies to TOR_MESH and INTER_TOR summaries (and to summaries
 	// from agents that predate pinglist_type, which report 0 = TOR_MESH).
 	Cluster Thresholds
 	// Service applies to SERVICE_TRACING summaries.
 	Service Thresholds
-	// WindowRetention is the number of distinct windows retained in the
-	// in-memory ring (oldest evicted first). Must be >= 1.
+	// WindowRetention has no effect. It set the size of an in-memory ring
+	// of recent windows that nothing read, and was removed with it. The
+	// field stays because the controller still passes the
+	// analyzer_window_retention configuration key, which is kept for
+	// compatibility.
 	WindowRetention int
-	// MaxSummariesPerWindow caps how many PathSummary records are kept in a
-	// single window bucket. WindowRetention only bounds distinct window
-	// starts; without this cap a stuck window_start or a retry storm can
-	// grow one bucket without bound. Values < 1 are replaced by
-	// DefaultMaxSummariesPerWindow.
-	MaxSummariesPerWindow int
 	// Localization enables the Phase 2 localizer when non-nil. It uses the
 	// Cluster RTT threshold to decide which windows count as RTT violations.
 	Localization *LocalizationConfig
 }
 
-// DefaultMaxSummariesPerWindow is applied when Config.MaxSummariesPerWindow
-// is unset or non-positive. 8192 is well above a healthy per-window report
-// (agents already cap a single report at 256 summaries) and still bounds
-// memory if one window start is reused indefinitely.
-const DefaultMaxSummariesPerWindow = 8192
-
-// windowBucket groups the summaries retained for one aggregation window,
-// identified by its wall-clock start. Kept for recency/retention. The Phase 2
-// localizer does not read it: it keeps its own compact evidence (see
-// evidence.go for why).
-type windowBucket struct {
-	windowStartUnixNs uint64
-	summaries         []*controller_agent.PathSummary
-}
-
-// Analyzer ingests reported summaries, retains recent windows, and detects SLO
-// violations. It is safe for concurrent use (Ingest may be called from many
-// gRPC handler goroutines).
+// Analyzer ingests reported summaries and detects SLO violations. It is safe
+// for concurrent use (Ingest may be called from many gRPC handler goroutines).
 type Analyzer struct {
 	cfg     Config
 	metrics *Metrics
 	logger  zerolog.Logger
 
+	// mu serializes Ingest, so the findings of one report are logged
+	// together.
 	mu sync.Mutex
-	// ring holds recent window buckets sorted ascending by windowStartUnixNs;
-	// its length is capped at cfg.WindowRetention.
-	ring []*windowBucket
 
 	// loc is the Phase 2 localizer; nil when localization is disabled.
 	loc *localizer
@@ -112,15 +91,7 @@ type Analyzer struct {
 
 // New creates an Analyzer with the given config and metrics (metrics may be
 // nil, in which case findings are logged but no OTLP metrics are emitted).
-// WindowRetention is clamped to at least 1. MaxSummariesPerWindow values
-// below 1 are replaced by DefaultMaxSummariesPerWindow.
 func New(cfg Config, metrics *Metrics) *Analyzer {
-	if cfg.WindowRetention < 1 {
-		cfg.WindowRetention = 1
-	}
-	if cfg.MaxSummariesPerWindow < 1 {
-		cfg.MaxSummariesPerWindow = DefaultMaxSummariesPerWindow
-	}
 	a := &Analyzer{
 		cfg:     cfg,
 		metrics: metrics,
@@ -157,9 +128,8 @@ func (a *Analyzer) ResponderChanged(gids []string, since, at time.Time) {
 }
 
 // Ingest processes one reported batch of per-path window summaries: it records
-// each summary, evaluates SLO thresholds, emits findings (logs + metrics), and
-// retains the summaries in the in-memory window ring. It returns the number of
-// summaries flagged with at least one SLO violation.
+// each summary, evaluates SLO thresholds and emits findings (logs + metrics).
+// It returns the number of summaries flagged with at least one SLO violation.
 func (a *Analyzer) Ingest(ctx context.Context, report *controller_agent.ProbeAnalysisReport) int {
 	if report == nil {
 		return 0
@@ -189,7 +159,6 @@ func (a *Analyzer) ingestSummaries(ctx context.Context, agentID string, summarie
 		s.SourceTorId = probe.TorMetricLabel(s.GetSourceTorId())
 		s.TargetTorId = probe.TorMetricLabel(s.GetTargetTorId())
 		a.metrics.recordSummary(ctx)
-		a.retainLocked(s)
 
 		if a.evaluate(ctx, agentID, s) {
 			violatingSummaries++
@@ -271,41 +240,4 @@ func (a *Analyzer) logFinding(agentID, network string, s *controller_agent.PathS
 		Uint32("probe_total", s.GetProbeTotal()).
 		Uint32("probe_failed", s.GetProbeFailed()).
 		Uint64("window_start_unix_ns", s.GetWindowStartUnixNs())
-}
-
-// retainLocked inserts a summary into the window ring under its window-start
-// bucket, creating the bucket if needed and evicting the oldest window when the
-// distinct-window count exceeds cfg.WindowRetention. Caller must hold a.mu.
-func (a *Analyzer) retainLocked(s *controller_agent.PathSummary) {
-	ws := s.GetWindowStartUnixNs()
-
-	// Locate an existing bucket for this window (ring is small: retention count).
-	for _, b := range a.ring {
-		if b.windowStartUnixNs == ws {
-			if len(b.summaries) >= a.cfg.MaxSummariesPerWindow {
-				a.logger.Debug().
-					Uint64("window_start_unix_ns", ws).
-					Int("retained", len(b.summaries)).
-					Int("cap", a.cfg.MaxSummariesPerWindow).
-					Msg("dropping summary: per-window retention cap reached")
-				return
-			}
-			b.summaries = append(b.summaries, s)
-			return
-		}
-	}
-
-	// New window: insert keeping the ring sorted ascending by window start.
-	b := &windowBucket{windowStartUnixNs: ws, summaries: []*controller_agent.PathSummary{s}}
-	idx := sort.Search(len(a.ring), func(i int) bool {
-		return a.ring[i].windowStartUnixNs >= ws
-	})
-	a.ring = append(a.ring, nil)
-	copy(a.ring[idx+1:], a.ring[idx:])
-	a.ring[idx] = b
-
-	// Evict oldest windows beyond the retention cap.
-	if len(a.ring) > a.cfg.WindowRetention {
-		a.ring = a.ring[len(a.ring)-a.cfg.WindowRetention:]
-	}
 }

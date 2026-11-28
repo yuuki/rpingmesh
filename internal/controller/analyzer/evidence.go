@@ -8,10 +8,9 @@ import (
 	"github.com/yuuki/rpingmesh/proto/controller_agent"
 )
 
-// The localizer keeps its own evidence instead of reading the Phase 1 window
-// ring: the ring retains whole PathSummary messages under a per-window cap
-// sized for SLO detection, while localization needs every path of a window
-// and only four numbers of each. The stores are independent, so enabling
+// The localizer keeps its own evidence: every path of a window and only four
+// numbers of each. Phase 1 keeps no windows (it evaluates each summary as it
+// arrives), so the store belongs to the localizer alone, and enabling
 // localization changes nothing in Phase 1.
 
 const (

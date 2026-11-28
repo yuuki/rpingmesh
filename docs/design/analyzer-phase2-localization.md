@@ -9,6 +9,11 @@ This document replaces an earlier draft that proposed a ToR-level
 heuristic. [Differences from the earlier draft](#differences-from-the-earlier-draft)
 records what changed and why.
 
+Note: the Phase 1 window ring (`windowBucket`) was removed from the analyzer
+because nothing read it. `analyzer_window_retention` is still accepted but has
+no effect. Where this document mentions the ring, it describes the analyzer
+before that change.
+
 ## Goals
 
 - Turn correlated path degradation into **fault localization**: name the
@@ -242,9 +247,10 @@ after Phase 1 has processed it. The store keeps, per window and path, four
 values: probes, lost probes, the probes that returned an RTT, and whether
 the window's p99 exceeded `analyzer_slo_network_rtt_p99_ns`.
 
-- **Its own store, not the Phase 1 ring.** The ring retains whole
-  `PathSummary` messages under a cap of 8192 per window, sized for SLO
-  detection. Localization needs every path of a window and 16 bytes of each.
+- **Its own store.** Localization needs every path of a window and 16 bytes
+  of each. Phase 1 keeps no windows: it evaluates each summary as it arrives.
+  The ring of whole `PathSummary` messages that Phase 1 had (a cap of 8192
+  per window, sized for SLO detection, read by nothing) was removed.
 - **Left out:** summaries of traced service flows (they are sampled along
   application flows and the paper evaluates them per path), summaries with an
   `unspecified` ToR or without a GID (they cannot be attributed), and windows
@@ -1378,7 +1384,7 @@ and left the fabric model for later. What changed:
 | ToR granularity; fabric model later | RNIC to rail, with an optional topology file | issue #145 asks for spine and rail |
 | Sweeper with a watermark; each window localized exactly once | Clock-based closing; a sliding span, re-evaluated when it changes | late summaries are simply counted next time; no order dependence to guard |
 | Hysteresis state machine (K windows to open, M to clear) | Persistence inside the span, no state | the result is a function of the evidence and can be reproduced from it |
-| `retainedSummary` in the Phase 1 ring; the cap as a setting | A separate store with its own cap | the ring stays as it is; Phase 1 is untouched |
+| `retainedSummary` in the Phase 1 ring; the cap as a setting | A separate store with its own cap | Phase 1 is untouched (its ring was removed later, as unread) |
 | `rtt_bucket_counts`, a `path_summaries` table | not built | they need a wire or schema change and are not needed to localize |
 
 ## Alternatives considered

@@ -97,10 +97,6 @@ func TestLocalizer_Phase1IsUnchanged(t *testing.T) {
 			}
 		}
 	}
-	if plain.RetainedWindows() != withLoc.RetainedWindows() || plain.RetainedSummaries() != withLoc.RetainedSummaries() {
-		t.Errorf("ring: %d windows, %d summaries without localization; %d, %d with",
-			plain.RetainedWindows(), plain.RetainedSummaries(), withLoc.RetainedWindows(), withLoc.RetainedSummaries())
-	}
 }
 
 // TestLocalizer_EvaluatesClosedWindowsOnce verifies when an evaluation

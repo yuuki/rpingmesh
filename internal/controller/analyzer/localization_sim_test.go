@@ -437,8 +437,9 @@ func TestLocalization_FaultLifecycle(t *testing.T) {
 }
 
 // TestLocalization_StuckPathIsNotAFault verifies the breadth rule: one path
-// on which every probe fails (a stale QPN after an agent restart) accuses
-// neither of its RNICs nor anything above them.
+// on which every probe fails (pinned to a flow label through a bad link, or
+// one prober that still sends to a queue pair that is gone) accuses neither
+// of its RNICs nor anything above them.
 func TestLocalization_StuckPathIsNotAFault(t *testing.T) {
 	f := defaultSimFabric(83)
 	run := newSimRun(t, f, LocalizationConfig{Topology: f.topology(t, true, true)})

@@ -24,7 +24,13 @@ import (
 // in one of m equal-cost links shows as an excess of about 2f/m on every
 // path through that ECMP stage (the probe and its ACK each cross it once),
 // because the flow labels of a path spread over the links: the stage is
-// identified, the link is not.
+// identified, the link is not. This takes every ToR of a scope to spread its
+// paths over the same number of uplinks; a ToR with fewer shows more of a
+// fault above it than its siblings do (see siblingLimit in findings.go).
+//
+// Before the model sees them, the probes to RNICs that do not answer are
+// left out (direction.go, and evidenceStore.responderChanged): a probe that
+// fails says "the network lost it" only if the target was there to answer.
 //
 // Inference. Components are added greedily by the likelihood they gain over
 // the current explanation, each with its maximum-likelihood excess rate,
@@ -35,8 +41,9 @@ import (
 // Confidence. For every component of the explanation, the alternatives that
 // could take its place (the components sharing one of its paths with events)
 // are each fitted in its stead (alternatives). With an equal prior on every
-// component, the posterior probability of each alternative, and of "no fault
-// here", follows from the likelihoods. The confidence of a suspect is that
+// component, the posterior probability of each alternative, of the best set
+// of several components the split found, and of "no fault here", follows
+// from the likelihoods. The confidence of a suspect is that
 // posterior. A finding is the smallest set of alternatives whose posteriors
 // sum to the configured minimum confidence: one component when the evidence
 // singles it out, several when they explain it equally well (findings.go).
@@ -116,8 +123,8 @@ const (
 	hintExcessShare = 0.25
 
 	// powerNats is the evidence a fault above a ToR would be expected to
-	// leave on each sibling before the siblings' silence clears that tier
-	// (see siblingsWouldShow).
+	// leave on the scope's other paths before their silence clears that
+	// tier (see aboveWouldShow).
 	powerNats = 3 * hintNats
 
 	// maxRefitRounds bounds the joint refit of the selected components;

@@ -1105,6 +1105,46 @@ func TestHealthyCandidatesAreKeptForTheNextTurn(t *testing.T) {
 	}
 }
 
+// A destination whose probes keep going to two responder queue pairs has no
+// verdict, and after five minutes the engine counts it, so that the service
+// can say so. Here service tracing has a queue pair that does not answer,
+// and the pinglist has the one that does.
+func TestDestinationWithoutAVerdictIsCounted(t *testing.T) {
+	f := newFeeder(t, noCandidates())
+	agree := false
+	fill := func(int64) {
+		f.service(dst2, 0x222, 0) // another destination is judged as usual
+		if agree {
+			f.probesTo(200, dst1, 0x111, kindService, 10, 0, 20*time.Microsecond)
+		} else {
+			f.probesTo(100, dst1, 0x111, kindService, 10, 10, 20*time.Microsecond)
+		}
+		f.probesTo(200, dst1, 0x777, kindPinglist, 10, 0, 20*time.Microsecond)
+	}
+	unjudged := func() int { return f.e.Stats().Devices["mlx5_0"].DestinationsUnjudged }
+
+	// Window 0 is incomplete (it has no window before it). 35 windows
+	// judge the windows up to 29: one less than the 30 of five minutes.
+	f.run(35, fill)
+	if n := unjudged(); n != 0 {
+		t.Fatalf("%d destinations counted as unjudged after 29 windows without a verdict, want none before five minutes", n)
+	}
+	f.run(1, fill)
+	if n := unjudged(); n != 1 {
+		t.Fatalf("%d destinations counted as unjudged after five minutes without a verdict, want 1", n)
+	}
+	if len(f.advs) != 0 {
+		t.Errorf("advisories for a destination without a verdict: %v", f.outcomes())
+	}
+	// Service tracing gets the queue pair that answers: the next window
+	// that is judged has a verdict, and the count ends.
+	agree = true
+	f.run(7, fill)
+	if n := unjudged(); n != 0 {
+		t.Errorf("%d destinations counted as unjudged after their probes agreed again", n)
+	}
+}
+
 // What keeps a path in the table, and what drops it. The table is the
 // engine's memory bound, so every rule here has a test that fails when the
 // rule keeps more or less than it says.

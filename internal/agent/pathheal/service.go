@@ -28,6 +28,11 @@ const (
 	// start, a single dropped result) and not worth a line.
 	incompleteLogPeriod  = time.Minute
 	incompleteLogWindows = 3
+
+	// unjudgedLogPeriod paces the warning about destinations without a
+	// verdict (see warnUnjudged): one line per period and local RNIC while
+	// the condition lasts.
+	unjudgedLogPeriod = 10 * time.Minute
 )
 
 // incompleteReport is what the service last logged about the incomplete
@@ -68,6 +73,9 @@ type Service struct {
 	// incomplete is the last report per local RDMA device (see
 	// warnIncomplete); only the engine goroutine uses it.
 	incomplete map[string]incompleteReport
+	// unjudged is the time of the last warning about destinations without
+	// a verdict, per local RDMA device; only the engine goroutine uses it.
+	unjudged map[string]time.Time
 
 	statsMu sync.Mutex
 	stats   Stats
@@ -87,6 +95,7 @@ func NewService(engine *Engine, sink Sink, candidates CandidateSink) *Service {
 		candidates: candidates,
 		interval:   advanceInterval,
 		incomplete: make(map[string]incompleteReport),
+		unjudged:   make(map[string]time.Time),
 		logger:     log.With().Str("component", "path_healing").Logger(),
 		stats:      newStats(),
 		stopCh:     make(chan struct{}),
@@ -206,6 +215,7 @@ func (s *Service) advance(now time.Time) {
 	}
 	stats := s.engine.Stats()
 	s.warnIncomplete(now, &stats)
+	s.warnUnjudged(now, &stats)
 	s.statsMu.Lock()
 	s.stats = stats
 	s.statsMu.Unlock()
@@ -233,6 +243,28 @@ func (s *Service) warnIncomplete(now time.Time, stats *Stats) {
 			Uint64("windows_evaluated", d.WindowsEvaluated-last.evaluated).
 			Msg("Path healing has no verdict for windows of this RNIC: probe results were missing (dropped before they reached the engine)")
 		s.incomplete[device] = incompleteReport{at: now, incomplete: d.WindowsIncomplete, evaluated: d.WindowsEvaluated}
+	}
+}
+
+// warnUnjudged says in the log that destinations of a local RNIC have had
+// no verdict for five minutes or more because the probes toward them go to
+// different responder queue pairs: the cluster-monitoring pinglist names one
+// queue pair for the destination and service tracing another, and they do
+// not converge. Every path of such a destination is unknown, so its flows
+// get no advice, and without this line nothing would say so.
+func (s *Service) warnUnjudged(now time.Time, stats *Stats) {
+	for device, d := range stats.Devices {
+		if d.DestinationsUnjudged == 0 {
+			continue
+		}
+		if last, ok := s.unjudged[device]; ok && now.Sub(last) < unjudgedLogPeriod {
+			continue
+		}
+		s.logger.Warn().
+			Str("source_rdma_device", device).
+			Int("destinations", d.DestinationsUnjudged).
+			Msg("Path healing has no verdict for destinations of this RNIC: for five minutes or more the probes toward them went to more than one responder queue pair, or not to the one that answers (the pinglist and service tracing resolve them differently)")
+		s.unjudged[device] = now
 	}
 }
 

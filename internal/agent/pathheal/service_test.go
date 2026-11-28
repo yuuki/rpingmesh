@@ -239,6 +239,93 @@ func TestService_WarnsAboutIncompleteWindows(t *testing.T) {
 	}
 }
 
+// Destinations that stay without a verdict are reported in the log: one
+// line per ten minutes and RNIC while there are any.
+func TestService_WarnsAboutDestinationsWithoutAVerdict(t *testing.T) {
+	out := captureLog(t)
+	engine, err := New(testConfig(), time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := NewService(engine, nil, nil)
+	const line = "no verdict for destinations of this RNIC"
+	start := time.Unix(1_700_000_000, 0)
+	for _, step := range []struct {
+		after    time.Duration
+		unjudged int
+		lines    int
+		what     string
+	}{
+		{0, 0, 0, "no such destination"},
+		{time.Minute, 2, 1, "two destinations"},
+		{2 * time.Minute, 3, 1, "one more within the period"},
+		{11*time.Minute - time.Second, 3, 1, "just before the period is over"},
+		{11 * time.Minute, 3, 2, "ten minutes after the first line"},
+		{12 * time.Minute, 0, 2, "the condition ended"},
+		{30 * time.Minute, 1, 3, "it is back"},
+	} {
+		svc.warnUnjudged(start.Add(step.after), &Stats{Devices: map[string]*DeviceStats{
+			"mlx5_0": {DestinationsUnjudged: step.unjudged},
+			"mlx5_1": {},
+		}})
+		if got := out.count(line); got != step.lines {
+			t.Fatalf("%s: %d warning lines, want %d", step.what, got, step.lines)
+		}
+	}
+	if out.count(`"source_rdma_device":"mlx5_1"`) != 0 {
+		t.Error("an RNIC without such a destination was reported")
+	}
+	if out.count(`"destinations":2`) != 1 || out.count(`"destinations":3`) != 1 {
+		t.Errorf("the lines do not carry the number of destinations: %s", out.b.String())
+	}
+}
+
+// The warning comes from the running service when the probes toward a
+// destination keep going to two responder queue pairs: here service tracing
+// has one that does not answer and the pinglist has the one that does. The
+// test shortens the five minutes to three windows.
+func TestService_DestinationWithoutAVerdictEndToEnd(t *testing.T) {
+	out := captureLog(t)
+	cfg := Config{
+		Window: 50 * time.Millisecond, Settle: 100 * time.Millisecond,
+		DegradedWindows: 2, MinProbes: 3, LossRatio: 0.1,
+		MinHealthyAlternates: 2, Cooldown: time.Hour, MaxPaths: 64,
+	}
+	engine, err := New(cfg, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	engine.unjudgedWins = 3
+	svc := NewService(engine, nil, nil)
+	svc.SetAdvanceInterval(10 * time.Millisecond)
+	svc.Start(context.Background())
+	defer svc.Stop()
+
+	deadline := time.Now().Add(20 * time.Second)
+	for seq := uint64(1); ; seq += 2 {
+		now := time.Now()
+		svc.Offer(&probe.ProbeResult{
+			SequenceNum: seq, SourceGID: srcA, TargetGID: dst1, TargetQPN: 100, FlowLabel: 0x12345, SourceRdmaDevice: "mlx5_0",
+			PinglistType: probe.PinglistServiceTracing, SentAt: now, FailureReason: probe.FailureTimeout,
+		})
+		svc.Offer(&probe.ProbeResult{
+			SequenceNum: seq + 1, SourceGID: srcA, TargetGID: dst1, TargetQPN: 200, FlowLabel: 0x777, SourceRdmaDevice: "mlx5_0",
+			PinglistType: probe.PinglistTorMesh, SentAt: now, Success: true,
+		})
+		if d := svc.Stats().Devices["mlx5_0"]; d != nil && d.DestinationsUnjudged == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("stats = %+v", svc.Stats().Devices["mlx5_0"])
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	// The line is written in the engine step that publishes the count.
+	if got := out.count("no verdict for destinations of this RNIC"); got != 1 {
+		t.Errorf("%d warning lines for a destination that stays without a verdict, want 1: %s", got, out.b.String())
+	}
+}
+
 // The warning comes from the running service when results are missing: here
 // every second probe result is dropped before the engine, as a burst of
 // timeouts that overflows the prober's result queue would do.

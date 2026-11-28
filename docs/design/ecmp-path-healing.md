@@ -797,6 +797,17 @@ What follows is not validated, or known not to hold.
   unknown: usually one to two minutes, at most
   `pinglist_update_interval_sec`. A fault on a path to that destination in
   that time is not advised.
+- **A destination that the pinglist and service tracing resolve
+  differently is not judged at all.** When the two keep different queue
+  pair numbers for a destination (a stale record at the controller, two
+  agents registered for one GID), every window of the destination is
+  unknown for as long as that lasts, also during a real fault: in a
+  simulated hour with the flow's ECMP member failed, no advisory came. No
+  message and no metric says so. After five minutes the engine counts the
+  destination (`DeviceStats.DestinationsUnjudged`) and the agent writes a
+  warning, at most once per ten minutes and RNIC
+  (`TestDestinationWithoutAVerdictIsCounted`,
+  `TestService_DestinationWithoutAVerdictEndToEnd`).
 - **Heavy loss blinds the engine for the RNIC.** More than about 100 lost
   probes per second on one RNIC overflow the prober's result queue, and
   the windows of that RNIC are incomplete while it lasts (see the

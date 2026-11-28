@@ -38,6 +38,15 @@ const (
 	// window.
 	maxPathsPerDestination = 256
 
+	// unjudgedAfter is how long the probes toward a destination must have
+	// gone to responder queue pairs that cannot be compared (see
+	// comparable) before the destination is counted as unjudged. A restart
+	// of the peer's agent does that for one to two minutes, and for up to
+	// the pinglist refresh interval (300 s by default) when a request to
+	// resolve is not served; longer means that the pinglist and service
+	// tracing keep resolving the destination differently.
+	unjudgedAfter = 5 * time.Minute
+
 	// maxRememberedPerDestination bounds the paths of one destination that
 	// are kept although nothing probes them any more, only because they
 	// were degraded lately or are in the cool-down of a steer (see expire).
@@ -306,6 +315,9 @@ type pairState struct {
 	resolveGap int64
 	deadSince  int64
 	lastLoss   int64
+	// unjudged counts the evaluated windows in a row whose probes toward
+	// the destination could not be compared (see comparable).
+	unjudged int64
 	// suspect is set while a flow of the pair awaits a decision. Only then
 	// does a cluster-monitoring probe toward the destination start a path;
 	// lastSuspect is the newest evaluated window in which it was set (-1
@@ -408,6 +420,8 @@ type Engine struct {
 	settleWindows int64
 	ringLen       int64
 	cooldownWins  int64
+	// unjudgedWins is unjudgedAfter in windows.
+	unjudgedWins int64
 
 	rnics  map[[16]byte]*rnicState
 	nPaths int
@@ -431,6 +445,7 @@ func New(cfg Config, now time.Time) (*Engine, error) {
 		// DegradedWindows evaluations after that.
 		ringLen:      int64(cfg.DegradedWindows) + settle + 2,
 		cooldownWins: int64((cfg.Cooldown + cfg.Window - 1) / cfg.Window),
+		unjudgedWins: int64((unjudgedAfter + cfg.Window - 1) / cfg.Window),
 		rnics:        make(map[[16]byte]*rnicState),
 		stats:        newStats(),
 	}, nil
@@ -749,6 +764,11 @@ func (e *Engine) evaluate(idx int64, now time.Time, out *Output) {
 		}
 		for _, pair := range rn.pairs {
 			judgeable := complete && pair.comparable(idx)
+			if judgeable {
+				pair.unjudged = 0
+			} else if complete {
+				pair.unjudged++
+			}
 			for _, p := range pair.paths {
 				e.judge(p, idx, judgeable)
 			}

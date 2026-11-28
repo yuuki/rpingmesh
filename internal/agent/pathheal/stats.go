@@ -33,6 +33,10 @@ type DeviceStats struct {
 	Flows          int
 	FlowsDegraded  int
 	CandidatePaths int
+	// DestinationsUnjudged is the number of destinations that have had no
+	// verdict for five minutes or more because the probes toward them go to
+	// more than one responder queue pair, or not to the one that answers.
+	DestinationsUnjudged int
 }
 
 // AdvisoryKey identifies one advisory counter. Outcome is AdviceSteer or,
@@ -83,12 +87,15 @@ func (s *Stats) clone() Stats {
 // refreshGauges recomputes the gauges from the engine's state.
 func (e *Engine) refreshGauges() {
 	for _, d := range e.stats.Devices {
-		d.Paths, d.Flows, d.FlowsDegraded, d.CandidatePaths = 0, 0, 0, 0
+		d.Paths, d.Flows, d.FlowsDegraded, d.CandidatePaths, d.DestinationsUnjudged = 0, 0, 0, 0, 0
 	}
 	for _, rn := range e.rnics {
 		d := e.stats.device(rn.device)
 		d.CandidatePaths += rn.candidatePaths
 		for _, pair := range rn.pairs {
+			if pair.unjudged >= e.unjudgedWins {
+				d.DestinationsUnjudged++
+			}
 			for _, p := range pair.paths {
 				d.Paths++
 				if w := p.slot(p.lastSeen); w == nil || !w.service {

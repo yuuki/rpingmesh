@@ -28,8 +28,9 @@ This implementation is Option B. With `path_healing_enabled: true` the agent
 2. when a flow's path is degraded, probes a few extra flow labels toward the
    same remote RNIC (candidate labels);
 3. publishes an advisory on a Unix socket when the flow stayed degraded for
-   N consecutive windows: `steer`, with the flow labels that were healthy
-   over the same windows, or `none`, with the reason no move is advised.
+   N consecutive windows: `steer`, with flow labels that were healthy over
+   the same windows, or, when it found none after two rounds of candidate
+   labels, `none`, with the reason no move is advised.
 
 With `path_healing_enabled: false`, the default, the agent does none of this
 and behaves as before; see [Off by default](#off-by-default).
@@ -100,11 +101,47 @@ evaluated `Settle` after it ended. `Settle` is the prober's worst-case
 report delay, 41 s, plus a margin of 4 s (`maxResultDelay`,
 `healingSettleMargin`). By then every probe sent in the window has reported.
 
+**Whether a result counts is decided by its window, never by its arrival.**
+The engine does not track every label it sees: a label of a traced flow is
+tracked from its first result, a candidate label from the moment the engine
+asks for it, a cluster-monitoring label only while a flow to that
+destination awaits a decision. These conditions change over time, and a
+result arrives at once when the probe was answered and 30 to 41 s late when
+it was lost. A condition that is checked when a result arrives therefore
+lets the answers of a period in and keeps its losses out, and the path
+looks healthy exactly when it is not. The first version did that: a
+candidate label that was withdrawn, or a pinglist label of a destination
+whose flow flickered, kept its successes, lost its timeouts and was offered
+as a healthy alternate. So the rules are:
+
+- The conditions above decide only whether a result may *start* a path.
+  Once a path exists, every result with its label counts, whatever its
+  kind and whenever it arrives.
+- A path's statistics begin with the first window that starts after the
+  path was created (`trackFrom`). Of earlier windows, results may have
+  arrived before the path existed.
+- A candidate's path is created when the engine asks for the label, before
+  the first probe is sent, and stays after the label is withdrawn until it
+  has been idle for as many windows as the rings hold. So the late timeouts
+  of its last probes find it.
+- A path is dropped with all of its state. If its label is tracked again
+  later, it starts as a new path with a new `trackFrom`. No window ever
+  mixes results from before and after a gap.
+
+`TestWithdrawnCandidateIsNotOfferedAsHealthy`,
+`TestPinglistLossIsCountedWhenTheFlowFlickers` and
+`TestAdvisoriesMatchGroundTruth` (every alternate of every steer in random
+scenarios, compared with what the simulated fabric really did to its
+probes) pin this.
+
 **Unknown is not healthy.** A path gets a verdict for a window only if
 
 - it has at least `path_healing_min_probes_per_window` probes that left the
-  host in that window, and
-- no probe result of the local RNIC is missing for that window.
+  host in that window,
+- no probe result of the local RNIC is missing for that window, and
+- every probe toward its destination in that window went to the responder
+  queue pair that answered last (see
+  [A restart of the peer's agent](#a-restart-of-the-peers-agent)).
 
 The second condition is what makes the first one trustworthy. Results travel
 through two buffered channels that drop when full (the prober's results
@@ -123,10 +160,17 @@ that RNIC is unknown in that window, and the window is counted in
 `rpingmesh.agent.path_healing_windows_total{result="incomplete"}`.
 Comparisons are modulo 2^32, because the counter wraps after months.
 
-The check errs on the safe side in three known cases: the first window after
-start, a window followed by no probe at all, and a prober that skips a
-target with an unparsable GID (it takes a sequence number and emits no
-result).
+The check errs on the safe side in four known cases: the first window after
+start, a window followed by no probe at all, a prober that skips a target
+with an unparsable GID (it takes a sequence number and emits no result),
+and a burst of lost probes. The prober reports the probes that timed out in
+a batch every 10 s. When more than about 1000 probes of one RNIC time out
+within that time (about 100 per second, all pinglists together), the batch
+does not fit the prober's result queue of 1024 and the rest is dropped; the
+windows of that RNIC are then incomplete while the loss lasts. Loss of that
+size is not the fault of one ECMP path, so no advice is the right answer,
+but it must be visible: the service logs a warning when three or more
+windows of an RNIC were incomplete, at most once per minute.
 
 **Verdicts.** With enough probes and complete results, a window of a path is
 
@@ -169,19 +213,65 @@ every window. Counting how many labels are degraded cannot tell the two
 apart, because a fabric with two equal-cost paths loses half of its labels
 to one member fault. The pattern can.
 
-When a `steer` is not justified, the engine waits while evidence can still
-arrive (see [Candidate labels](#candidate-labels)) and then publishes
-`none` with a reason: `no_alternate_evidence`, `no_healthy_alternate` (other
-labels were measured and none is healthy: the fault is at the destination,
-at the source or on a shared link), `too_few_healthy_alternates`, or
-`not_path_specific` (rules 2 and 3). The same outcomes are counted in
+The labels of a destination are summarized once per window and the summary
+is shared by the destination's flows, so the work of a window grows with
+the number of paths, not with its square.
+
+**Which alternates a steer names.** The healthy labels of the destination
+are put in one order (lowest mean RTT first, the lower label first among
+equals). A flow is offered up to four of them, starting at a place in that
+order that depends on its label and going round. Every one of them is
+healthy. The order differs from flow to flow because flows of one
+destination are advised together when a member fails: with one order for
+all, every consumer that takes the first alternate would move onto the
+same path. In `TestFlowsAdvisedTogetherGetDifferentFirstAlternates`, 16
+flows behind one failed member get three different first alternates (6, 6
+and 4 flows).
+
+**When a steer is not justified**, the engine does not answer at once. The
+evidence on alternates starts only when the flow is found degraded, and one
+set of candidate labels can fall on bad paths by chance: in a fabric with
+two equal-cost paths, all four candidates do so once in sixteen times. The
+engine therefore gives a destination its candidates in turns (see
+[Candidate labels](#candidate-labels)) and says `none` only when two turns
+ended without a steer. A destination that gets no candidates (candidate
+probing is off, or the path table is full) waits as long: twice N + 1
+windows. The reason is what the evidence then shows:
+
+| Reason | The evidence |
+|--------|--------------|
+| `not_path_specific` | A measured label is mixed, or rule 3 holds: loss or delay is scattered |
+| `no_alternate_evidence` | No other label of the destination has a verdict in every window. Also when the path table has no room for candidate labels |
+| `no_healthy_alternate` | Other labels were measured and none is healthy: the destination, the source, or a link both share. A destination whose agent is stopped looks the same |
+| `too_few_healthy_alternates` | Fewer healthy labels than the configured minimum |
+
+The same outcomes are counted in
 `rpingmesh.agent.path_healing_advisories_total`.
 
-**Rate limits.** A flow gets at most one advisory per
-`path_healing_cooldown_sec`. A label that was judged degraded is not offered
-as an alternate for the same time, so a consumer that moved from label A to
-B is not sent back to A while A flaps. At most 128 advisories leave per
-evaluated window; flows beyond that are decided at the next one.
+A `none` starts no cool-down. The engine keeps taking turns, and a steer
+follows as soon as it is justified. A flow that stays degraded gets `none`
+again at most once per cool-down. Before, a `none` silenced the flow for
+the cool-down: in a two-member fabric with one dead member, 63 of 200
+destinations got `none` first and no steer until the cool-down was over.
+
+**Rate limits.**
+
+- *Cool-down of a steer.* A flow that was advised to steer gets no further
+  advisory for `path_healing_cooldown_sec`. The cool-down also starts for
+  every label the steer offered. A consumer that follows the advice
+  reconnects on one of them; the tracer then reports a new flow on that
+  label, and the engine has no other way to know that it is the same
+  connection. Without this, a connection whose path degrades under its own
+  load was advised 35 times in an hour with a cool-down of five minutes;
+  with it, 9 times, 6 min 20 s apart
+  (`TestConsumerThatFollowsIsNotSteeredAgainWithinTheCooldown`). The cost:
+  another flow that happens to use a label that was just offered waits up
+  to one cool-down for its own advice.
+- *A degraded label is not offered.* A label that was judged degraded is
+  not offered as an alternate for the cool-down, so a consumer that moved
+  from label A to B is not sent back to A while A flaps.
+- *Budget.* At most 128 advisories leave per evaluated window; flows beyond
+  that are decided at the next one.
 
 ### Candidate labels
 
@@ -194,21 +284,55 @@ RNICs:
 - candidate labels.
 
 A candidate label is a flow label no traced flow uses, chosen by the engine
-and probed by the prober toward the remote RNIC of a degraded flow. The
-engine requests `path_healing_candidate_labels` of them when a window of the
-flow is degraded, and withdraws them two windows after no flow of that
-destination awaits a decision. Each candidate has a UDP source port that no
-tracked label of the destination has, so it is a path the agent does not
-measure yet. The choice is a hash of the two GIDs and the window, so a set
-that fell on bad members is not chosen again.
+and probed by the prober toward the remote RNIC of a degraded flow. Each
+new candidate has a UDP source port that no tracked label of the
+destination has, so it is a path the agent does not measure yet. The choice
+is a hash of the two GIDs and the window, so it differs from turn to turn.
 
-The prober runs them in a fourth pass (`SetHealingProbeRate`,
+**Turns.** A destination with a degraded flow gets
+`path_healing_candidate_labels` candidates for one turn:
+
+1. The engine asks for the labels when a window of the flow is degraded.
+   Their statistics begin with the next window.
+2. The prober probes them for N + 1 full windows (N is
+   `path_healing_degraded_windows`) and then stops. That frees the
+   destination's share of the probe rate for another destination, while
+   the turn's windows are still waiting for their late results.
+3. When those windows are evaluated, `Settle` later, the turn ends. If the
+   flow got its steer, the destination needs no further turn. If not, it
+   gets another turn: the labels that were healthy are probed again, so
+   that healthy alternates add up over the turns, and new labels replace
+   the others.
+
+The prober runs the candidates in a fourth pass (`SetHealingProbeRate`,
 `UpdateHealingTargets`) with an aggregate rate cap per RNIC
 (`path_healing_candidate_probe_rate_per_second`) and a pass interval of
-`window / (2 × min probes)`, so each candidate gets twice the minimum per
-window. The rate pays for `rate × window / (2 × min probes)` labels at once
-(100 at the defaults). Destinations beyond that wait for their turn; turns
-go to the destination that had candidates longest ago.
+`window / (2 × min probes)`, so each candidate gets about twice the minimum
+per window. The rate pays for `rate × window / (2 × min probes)` labels at
+once (100 at the defaults, the candidates of 25 destinations). Destinations
+beyond that wait; a turn goes to the destination that never had one, then
+to the one whose last turn began longest ago.
+
+**The probes of a pass are spread.** The candidate labels of a destination
+are compared with each other and with the flow. Sent back to back once per
+interval, they would all sample the network at the same instants, and at
+instants that repeat with the interval: a burst of loss on a shared link
+would hit all of them or none, and a burst that repeats every second would
+hit them always or never, while the flow's own probes meet it at its true
+rate. The first version did that (the four candidates of a destination
+left within 30 ms), and a 120 ms burst every second on the destination's
+link gave a wrong steer in 18 of 20 simulated hours. The pass now sends its
+probes in a random order with a random gap between half and one and a half
+times `interval / labels` (`sendPass.spaceOut`). A label is then probed
+0.98 times per interval, and 0.89 times when the candidate rate is used up
+(`TestHealingPass_SpreadsTheProbesOfAPass`): nine or ten probes per window,
+where the engine wants five.
+
+**No probe without a place for its result.** Candidates are requested only
+when the path table (`path_healing_max_paths`, and 256 labels per
+destination) has room for all of them. A destination that can get none for
+lack of room is decided on the evidence there is and gets
+`none`/`no_alternate_evidence`.
 
 Candidate results are marked `ProbeResult.HealingCandidate`. The results
 fan-in gives them to the engine only. They never reach the metrics or the
@@ -216,32 +340,103 @@ analysis reports, because they measure neither the cluster network nor the
 service network. They do not feed the stale-target streak that triggers an
 early pinglist refresh.
 
-Cluster-monitoring probes toward a destination are tracked only while a
+Cluster-monitoring probes toward a destination start a path only while a
 flow there awaits a decision. Tracking every pinglist label (64 per target)
 would spend the path bound on labels no decision reads.
 
-Evidence that starts when a flow is found degraded needs time. The decision
-waits for the N full windows after the window in which that evidence
-started, plus one, before it gives up with `none`.
+### A restart of the peer's agent
 
-### Latency
+The agent on the destination host owns the responder queue pair that
+answers the probes. When that agent restarts, the responder gets a new
+queue pair number. Probes sent to the old number are not answered until
+their target is resolved again, and the three kinds of probes are resolved
+at different times: the cluster-monitoring pinglist refreshes itself early
+after three timeouts, the targets of traced flows were resolved only every
+`pinglist_update_interval_sec` (300 s), and the candidates copy the number
+of the flows. In between, a label probed on the old number loses every
+probe and one probed on the new number loses none, whatever the network
+does. The first version compared them: it advised to steer onto the
+pinglist labels, or said `none` for every flow of the restarted peer.
+
+- **Probes are compared only when they went to the same responder.** The
+  engine records, per destination and window, the queue pair number the
+  probes were sent to, and the number that answered last. A window counts
+  only when all its probes went to one number and that number is the one
+  that answered last; otherwise every path of the destination is unknown
+  in it. A window is judged `Settle` after it ended, so the windows
+  shortly before the first answer of a new responder are unknown as well.
+- **The destination is resolved again when its responder is silent.** When
+  probes along a traced flow time out and the queue pair they are sent to
+  answers no probe on any label, the engine asks the service monitor to
+  resolve the destination now: with the first such window, then after
+  N + 1 windows, then after twice as many, up to the cool-down. The
+  monitor collects requests for two seconds, asks the controller for those
+  remotes only, and keeps the old target until it has an answer. A fault of
+  one ECMP member costs one such request per destination: until the
+  candidates answer, nothing tells it from a silent responder.
+- **The destination's identity follows the probe that was sent last**, not
+  the result that arrived last. The timeout of a probe to the old responder
+  arrives half a minute after the answers of the new one and would bring
+  the old number back.
+
+Measured in simulation (`TestPeerAgentRestartGivesNoAdvisory`, a network
+without a fault, four flows to the restarted peer, cool-down 300 s and
+60 s): no advisory in any of the 252 runs. With the destination on the
+pinglist (64 labels at 2 probes/s, 5 or 13 labels at 10 probes/s) that
+holds whether the request to resolve is served or not, and with the agent
+away for 2 s, 45 s and 150 s. Without the pinglist it holds when the
+request is served and the agent is back within 150 s. An agent that stays
+away gets `none`/`no_healthy_alternate` about four minutes after it stopped
+and never a steer (`TestPeerAgentThatStaysDown`): every label loses every
+probe, which is also what a destination that no path reaches looks like.
+
+### How long an advisory takes
 
 The advice is not fast. At the defaults (10 s windows, 3 windows, 45 s
-settle):
+settle), for a flow that has no other measured label to its destination:
 
 | Step | Time after the fault |
 |------|----------------------|
 | First degraded window ends | up to 10 s |
 | That window is evaluated; candidates are requested | + 45 s |
-| Three full candidate windows end | + 30 to 40 s |
+| The candidates' three full windows end | + 30 to 40 s |
 | The last of them is evaluated; `steer` is published | + 45 s |
-| Total | 2 to 2.5 min |
+| Total | 2 min to 2 min 20 s |
 
 Two settle times dominate, and the settle time is the prober's 30 s ACK
 wait. A shorter ACK wait for service and candidate probes would cut both;
 it changes the meaning of the existing loss metrics and is left as a
 follow-up. An application with several flows to the peer skips the second
 settle time: its other flows are measured all along.
+
+Measured in simulation (`TestTimeToFirstAdvisory`: one ECMP member of eight
+fails at a random time within a window; every affected destination has one
+flow on that member; defaults):
+
+| Destinations behind the failed member | First advisory after the fault |
+|---------------------------------------|--------------------------------|
+| 1 (20 runs) | 2 min 7 s to 2 min 16 s |
+| 25 (4 runs) | 2 min 7 s to 2 min 15 s |
+| 100 (2 runs) | 3 min 26 s on average, 5 min 33 s at worst |
+| 190 (2 runs) | 5 min 45 s on average, 15 min 53 s at worst |
+
+Every first advisory was a steer. Two things make the larger numbers:
+
+- *Turns.* The candidate rate pays for the candidates of 25 destinations at
+  a time, and a turn holds its share for five windows. A hundred
+  destinations need four rounds of turns.
+- *The probe budget of the flows.* The service-tracing rate (100 probes per
+  second and RNIC at the default) is shared by all traced flows of the
+  RNIC. With 100 flows a flow gets 10 probes per window. With 190 it gets
+  5.3 on average and the engine wants 5: about every third window of a
+  flow has too few probes and no verdict, so the flow is seldom degraded in
+  three windows in a row. Raise `service_tracing_probe_rate_per_second` (or
+  the window) when one RNIC carries more than about a hundred traced flows.
+
+In a small fabric a turn can fail. With two equal-cost paths, one of them
+dead, and 60 runs (`TestTwoMemberFabricWithOneDeadMember`): the first
+advisory was a steer in 58, and `none`/`too_few_healthy_alternates`
+followed by a steer in 2; the slowest steer came 5 min 8 s after the fault.
 
 ### Event transport
 
@@ -270,7 +465,18 @@ socket buffer is full is disconnected. With no consumer, `Publish` counts
 the advisory as unconsumed and returns.
 
 **Bounds.** At most 8 consumers; 2 goroutines and 256 queued messages of at
-most 8192 bytes each per consumer; accepts are spaced 10 ms apart.
+most 8192 bytes each per consumer; accepts are spaced 10 ms apart; at most
+10 log lines about connections per 10 s (the next line says how many were
+left out).
+
+**Strings.** Names in an event come from the kernel and the controller,
+which accept arbitrary bytes. Every string is cut to 128 bytes and the
+service list to 8 names; a message in which something was cut says so
+(`truncated`). Bytes that are not valid UTF-8, control characters (C0, DEL
+and C1), format characters (the bidirectional controls, the byte order
+mark, zero-width characters) and the line and paragraph separators become
+U+FFFD, so a name can neither break the framing nor act on a terminal or a
+log viewer that shows the event.
 
 ### Security of the socket
 
@@ -281,6 +487,15 @@ most 8192 bytes each per consumer; accepts are spaced 10 ms apart.
   nobody else; the agent refuses to start path healing otherwise. Whoever
   can write the directory can put a socket of its own at the path and feed
   consumers forged advisories.
+- The same holds for every directory above it, up to the root: whoever can
+  write one of them can rename the directory below it away and put one of
+  its own in its place. Each must belong to the agent's user or root and
+  must not be writable by group or others, unless it has the sticky bit
+  (as `/tmp` has), under which only the owner of an entry can rename it.
+  The directories are checked on the path as configured and on the path
+  with symbolic links resolved, and a symbolic link on the way must belong
+  to the agent's user or root. The check reads owners and mode bits, not
+  access control lists, and it is made once, when the agent starts.
 - A socket file left by a killed agent is removed after a connection attempt
   was refused. A path in use, a symlink or any other file is an error and is
   not touched.
@@ -294,9 +509,13 @@ most 8192 bytes each per consumer; accepts are spaced 10 ms apart.
 - What a hostile member of the group can do: hold connections (bounded at
   8, which can keep legitimate consumers out), stall (disconnected after
   the write deadline), flood (disconnected at the first byte), reconnect in
-  a loop (at most 100 accepts per second). It cannot make the agent parse
-  anything, cannot slow probing and cannot inject events. The peer's PID,
-  UID and GID (`SO_PEERCRED`) are logged at each connection.
+  a loop. The loop costs the agent at most 100 accepts per second and
+  10 log lines per 10 s; because only 16 connections wait to be accepted,
+  it can make the connect of another consumer fail with `EAGAIN`, which a
+  consumer has to try again. It cannot make the agent parse anything,
+  cannot slow probing and cannot inject events. The peer's PID, UID and
+  GID (`SO_PEERCRED`) are logged at a connection, within the limit of the
+  log lines.
 - What a consumer must not assume: an advisory is advice from a measurement
   taken about a minute earlier. It is not authenticated beyond the socket's
   permissions.
@@ -309,8 +528,9 @@ most 8192 bytes each per consumer; accepts are spaced 10 ms apart.
   goroutine, no socket, no log line;
 - `telemetry.WithPathHealing(false)` registers no instrument;
 - no prober gets `SetHealingProbeRate`, so the probe loop builds the same
-  three passes;
-- the results fan-in does one nil check and one flag check more per result.
+  three passes, and none of them has a gap to spread;
+- the results fan-in loads one pointer and checks one flag more per result;
+- the service monitor has one more channel in its loop that nothing writes.
 
 What changed for every agent, whatever the setting: `ProbeResult` has two
 more fields, the prober stamps `SentAt` on every result, and the rate
@@ -319,19 +539,51 @@ must be a quoted string even when the feature is off, because an unquoted
 `0660` means 432 or 660 depending on the YAML dialect.
 
 `TestPathHealing_DisabledChangesNothing`,
-`TestHealingPass_AbsentUnlessEnabled` and
+`TestCreateServiceTracing_PathHealingFollowsTheTracer`,
+`TestHealingPass_AbsentUnlessEnabled`,
+`TestMetricsCollectorOptions_PathHealing` and
 `TestPathHealing_NoInstrumentsUnlessEnabled` pin this.
 
-### Memory and cardinality
+**Enabled, but without service tracing.** Path healing judges the probes
+along traced flows. When the eBPF tracer cannot start, there are none. The
+agent then does not start path healing either: no engine, no socket (so no
+consumer is greeted with a `hello` by an agent that will never say
+anything), a log line with the reason, and
+`rpingmesh.agent.path_healing_active = 0`. Path healing is created together
+with service tracing for that reason, and its engine runs from creation,
+as its socket does.
 
-- Paths: at most `path_healing_max_paths` (4096), about 1 KiB each at the
-  defaults (a ring of `windows + settle/window + 2` window records). A path
-  without results is dropped after that many windows; a path that was
-  degraded is kept through the cool-down. Results for paths beyond the bound
-  are counted and ignored.
-- Local RNIC state: one per RNIC of the host.
-- Candidate labels: bounded per RNIC by the rate (see above).
-- Metrics: nine `rpingmesh.agent.path_healing_*` instruments with the
+### Bounds
+
+- **Paths**: at most `path_healing_max_paths` (default 4096, at most
+  65536), and at most 256 labels per destination, so that one destination
+  cannot use up the table or the time of a window. A path without results
+  of a flow or a candidate is dropped when the rings have turned over
+  (`windows + settle/window + 2` windows); a path that was degraded, or is
+  in the cool-down of a steer, is kept through the cool-down. Results for
+  paths beyond a bound are counted
+  (`path_healing_results_dropped_total{reason="untracked"}`) and ignored.
+- **Memory and time**, measured with one flow per destination and every
+  probe lost, which is the worst case for both, on a shared four-core
+  machine:
+
+  | Paths | Heap | Slowest engine step |
+  |-------|------|---------------------|
+  | 4096 | 5.9 MiB | 20 ms |
+  | 16384 | 23.8 MiB | 103 ms |
+  | 65536 | 95.3 MiB | 446 ms |
+
+  That is 1.5 KiB per path, and the time grows with the number of paths.
+  With every flow on one destination, the bound of 256 labels keeps a step
+  under 1 ms (`TestAdvanceCostAtThePathBound`). The first version compared
+  every flow of a destination with every label of it: 2.3 s for 4096 flows
+  on one destination.
+- **Local RNIC state**: one per RNIC of the host.
+- **Candidate labels**: bounded per RNIC by the rate (see above).
+- **Requests to resolve a destination**: the engine asks per destination at
+  growing intervals; the service monitor holds at most 4096 open requests
+  and serves them in one controller call per two seconds.
+- **Metrics**: nine `rpingmesh.agent.path_healing_*` instruments with the
   attributes `source_rdma_device`, `source_tor`, `target_tor` and fixed
   enumerations. No GID, flow label or destination RNIC is an attribute.
 
@@ -339,6 +591,27 @@ must be a quoted string even when the feature is off, because an unquoted
 
 - **Judging windows by arrival time**, like the `PathAggregator`. Rejected:
   losses arrive 30 to 41 s after successes (see above).
+- **Deciding when a result arrives whether it counts.** The first version
+  did, for withdrawn candidates and for pinglist labels. Rejected after it
+  was shown to keep the successes and drop the losses (see the engine's
+  rules about paths).
+- **A cool-down per flow label only.** Rejected: a consumer that follows a
+  steer is a new flow on another label.
+- **A cool-down for the whole destination.** It would also stop a
+  following consumer from being steered again, but it silences every other
+  flow to that destination, among them flows behind another failed path.
+  The cool-down goes to the offered labels instead.
+- **Letting a steer pass when only a few labels are mixed** (a weaker rule
+  2), so that a member with partial loss is advised at the first try.
+  Rejected: under 5 % loss on a link all paths share, a label is clean
+  over three windows (28 probes) with probability 24 %, so "three of four
+  candidates clean" happens in about 4 % of the evaluations, against 0.3 %
+  for "all four".
+  Partial loss on a member is advised later instead (see Limits).
+- **Sending the candidates of a pass back to back.** Rejected: see "The
+  probes of a pass are spread".
+- **Comparing labels that were probed on different responder queue
+  pairs.** Rejected: see "A restart of the peer's agent".
 - **Counting results without checking the sequence.** Rejected: a dropped
   loss report would make a lossy path healthy.
 - **A threshold on the share of degraded labels** to detect a shared fault.
@@ -401,25 +674,67 @@ What follows is not validated, or known not to hold.
   needs two lost probes and 10% loss. With 10 probes per window, 3% loss on
   a member almost never degrades three windows in a row. Lower thresholds
   need more probes per window (`service_tracing_probe_rate_per_second`).
-- **False advice is unlikely, not impossible.** With loss p on a link all
-  paths share, a flow is degraded for three windows of 10 probes with
-  probability `P(at least 2 of 10 lost)^3`, and four candidates are all
-  clean over 30 probes each with probability `(1-p)^120`. At p = 5% that is
-  6·10⁻⁴ × 2·10⁻³ per flow and evaluation; at p = 1% it is 8·10⁻⁸ × 0.30.
-  A destination with exactly two measured alternates is weaker: at p = 5%,
-  3·10⁻⁵. Rule 3 covers the host's own link with a larger sample; nothing
-  equivalent exists for the destination's link. The cool-down bounds the
-  rate of such advice per flow. `TestNoSteer_SharedRandomLoss` and
-  `TestRandomScenarios` check the rules against simulated loss, not against
-  a real fabric.
+- **An alternate can be mildly lossy.** A label is healthy when none of its
+  probes in the three windows was lost: about 28 probes for a candidate. A
+  path that loses 10 % of its packets passes that with probability 5 %, a
+  path that loses 3 % with 43 %. Other labels on the same member usually
+  show the loss and block the steer (rule 2), but not always. In a
+  simulated fabric in which the flow's member loses 12 %, another member
+  8 % and six are clean, 8 of 139 steers named a label on one of the two
+  lossy members among their alternates (`TestAlternateOnAMildlyLossyMember`,
+  20 flow-hours). The counts in the advisory are true
+  (`alternates[].probes`, none lost); they are a small sample.
+- **Partial loss on a member is advised late, sometimes with `none`
+  first.** A label on a member that loses 30 % of its packets is degraded
+  in most windows, not in all, so it is often mixed, and rule 2 then holds
+  the steer back until a set of windows has no mixed label. Measured with
+  one flow and 24 runs per row (`TestPartialLossOnAMember`):
+
+  | ECMP members | Loss on the flow's member | First advisory | Time from the fault to the steer |
+  |--------------|---------------------------|----------------|----------------------------------|
+  | 2 | 100 % | a steer in 24 | 2 min 15 s |
+  | 2 | 30 % | a steer in 21, `none`/`not_path_specific` in 3 | 3 min 7 s on average, 5 min 5 s at worst |
+  | 8 | 100 % | a steer in 24 | 2 min 15 s |
+  | 8 | 30 % | a steer in 24 | 2 min 15 s |
+
+  Every run got its steer, and no steer named a label on the lossy member.
+- **False advice is unlikely, not impossible.** Loss on a link that every
+  path to the destination shares cannot be steered around, so every steer
+  under it is wrong. `TestLossSharedByAllPathsGivesNoSteer` simulates it,
+  with 10 and with 100 flows on the RNIC; run with
+  `-pathheal.shared-loss-runs=100` it gave no steer in 100 flow-hours for
+  each of these patterns: independent loss of 5 % and of 12 %, 60 ms bursts
+  12 % of the time, 200 ms bursts 5 % of the time, and a 120 ms burst every
+  second. That bounds the rate below 0.03 wrong steers per flow-hour for
+  each pattern (95 % confidence); it does not show it to be zero. Rule 3
+  covers the host's own link with a larger sample; nothing equivalent
+  exists for the destination's link. The cool-down bounds the rate of such
+  advice per connection. All of this is simulated loss, not a real fabric.
 - **Advice can concentrate traffic.** When one member fails, every affected
-  flow of the host is advised at about the same time, toward alternates
-  chosen per flow. The engine does not spread them and does not know the
-  load of the alternate paths.
+  flow of the host is advised at about the same time. Each flow is offered
+  the healthy labels in an order of its own, so consumers that take the
+  first one spread over them, but the engine does not know the load of the
+  alternate paths, and consumers on different hosts are not coordinated.
+- **The cool-down follows labels, not connections.** The engine cannot see
+  that a new flow is the connection it just advised; it puts the offered
+  labels into the cool-down instead. A consumer that moves to a label that
+  was not offered gets no such protection, and an unrelated flow on an
+  offered label waits up to one cool-down for its own advice.
 - **Flows with few probes are never judged.** A traced flow gets
   `service_tracing_probe_rate_per_second / flows` probes per second. With
-  the defaults (100 probes/s, 5 probes per 10 s window) that is enough for
-  200 flows per RNIC.
+  the defaults (100 probes/s, 5 probes per 10 s window) the limit is 200
+  flows per RNIC, and well before it windows start to miss the minimum:
+  see the row for 190 destinations under
+  [How long an advisory takes](#how-long-an-advisory-takes).
+- **A destination whose agent restarted gets no verdict for a while.**
+  Until all probes toward it use the new responder, its windows are
+  unknown: usually one to two minutes, at most
+  `pinglist_update_interval_sec`. A fault on a path to that destination in
+  that time is not advised.
+- **Heavy loss blinds the engine for the RNIC.** More than about 100 lost
+  probes per second on one RNIC overflow the prober's result queue, and
+  the windows of that RNIC are incomplete while it lasts (see the
+  completeness check).
 - **A label that was degraded in a window without a verdict** (incomplete
   results) is not known to have been degraded and can be offered once it
   was healthy for N windows.
@@ -430,6 +745,9 @@ What follows is not validated, or known not to hold.
   If it is starved for longer than the rings hold, the affected windows get
   no verdict.
 - **The systemd drop-in was not run under systemd** in this work.
+  `systemd-analyze verify` (systemd 255) accepts the unit with it; that the
+  directory stays across a restart with `RuntimeDirectoryPreserve=yes` is
+  taken from systemd.exec(5).
 - **DC transport, kernel ULP flows without a flow label of their own, and
   flows with effective label 0** are not covered: a label of 0 names no
   path.
@@ -446,17 +764,48 @@ What follows is not validated, or known not to hold.
   `TestRandomScenarios` runs 150 random fabrics with random result loss and
   checks every `steer` against what really happened (an oracle with its own
   verdict code).
+- `probermodel_test.go`, `groundtruth_test.go`, `scenarios_test.go`,
+  `bounds_test.go`: a second simulator, written for the review of the
+  first version against the exported API only, with the prober's passes,
+  rates and stale sweep modelled in milliseconds. It found what the first
+  simulation could not. On it: every alternate of every steer compared with
+  what the fabric really did to its probes
+  (`TestAdvisoriesMatchGroundTruth`: 60 random scenarios, 136 steers, no
+  alternate with a lost probe, no wrong count); a consumer that follows
+  every steer; flows advised together; a two-member fabric; partial loss; a
+  mildly lossy member; loss that every path shares, in five patterns; a
+  restart of the peer's agent in 252 timings; the delay for 1, 25, 100 and
+  190 destinations; the cost and the behaviour at the path bounds.
+- `rules_test.go`, `responder_test.go`: single rules with results fed by
+  hand: the verdict of a window case by case, the runs of windows, rule 3,
+  a result missing between two windows, the sequence wrap within a window,
+  the budget of 128 advisories and their numbering, the order of the
+  alternates, the comparable responder, the requests to resolve.
 - `event_test.go`, `fuzz_test.go`: golden bytes of every message type
-  (`testdata/*.json`), field names, bounds, and two fuzz targets
-  (`FuzzDecode`, `FuzzEncodeAdvisory`).
+  (`testdata/*.json`), field names, the limits, every string field cleaned
+  and cut, the truncation mark, a message of an agent without the mark, the
+  examples and limits of `docs/path-healing.md` against the package, and
+  two fuzz targets (`FuzzDecode`, `FuzzEncodeAdvisory`).
 - `publisher_test.go`, `service_test.go`, `example_consumer_test.go`: a real
   consumer on the real socket: stalled, slow, absent, disconnecting,
-  writing and several consumers; permissions and existing paths; an
-  end-to-end run; the documented Python example.
-- `internal/agent`: the candidate pass (`prober_healing_test.go`) and the
-  wiring (`path_healing_test.go`), including "disabled changes nothing".
-- `internal/config`, `internal/telemetry`: keys, ranges, instruments and
-  their attributes.
+  writing and several consumers; permissions, the directories above the
+  socket, symbolic links and existing paths; the spacing of accepts and the
+  limit of the connection log; the warning about incomplete windows; an
+  end-to-end run; the documented Python example and `socat` command.
+- `internal/agent`: the candidate pass and its spread
+  (`prober_healing_test.go`), the wiring (`path_healing_test.go`: disabled
+  changes nothing, path healing follows the tracer, runs from creation and
+  ends with `Agent.Stop`, every key reaches the engine and the prober), and
+  the requests to resolve in the service monitor
+  (`service_monitor_test.go`).
+- `internal/config`, `internal/telemetry`: keys from file, environment and
+  flags, ranges, instruments and their attributes.
+
+The numbers this document quotes from simulations are the output of the
+named tests in a plain `go test -v ./internal/agent/pathheal/`. With
+`-short`, and under the race detector (`make test-race`, which CI runs),
+the same tests run fewer scenarios: the simulations are single-goroutine
+code and take several times as long under the detector.
 
 ## Follow-ups
 

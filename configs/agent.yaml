@@ -134,8 +134,9 @@ path_healing_degraded_rtt_ns: 500000
 path_healing_healthy_rtt_ns: 250000
 # An advisory to steer names at least this many healthy alternates (1-4).
 path_healing_min_healthy_alternates: 2
-# At most one advisory per flow in this time; a flow label that was degraded
-# is not offered as an alternate for as long (60-86400).
+# After an advisory to steer, the flow and the labels it was offered get no
+# further advisory for this time; a flow label that was degraded is not
+# offered as an alternate for as long (60-86400).
 path_healing_cooldown_sec: 300
 # Extra flow labels probed toward the remote RNIC of a degraded flow, to find
 # healthy alternates (0 disables: then only the application's other flows and
@@ -145,7 +146,8 @@ path_healing_cooldown_sec: 300
 path_healing_candidate_labels: 4          # 0-16
 path_healing_candidate_probe_rate_per_second: 100
 # Bound on the tracked (local RNIC, remote RNIC, flow label) paths, about
-# 1 KiB each. Flows beyond it are not judged (counted in
+# 1.5 KiB each (16-65536; at most 256 labels per remote RNIC). Flows beyond
+# it are not judged (counted in
 # rpingmesh.agent.path_healing_results_dropped_total).
 path_healing_max_paths: 4096
 

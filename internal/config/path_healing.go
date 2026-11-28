@@ -37,8 +37,9 @@ const (
 	DefaultPathHealingHealthyRTTNs       = 250_000
 	// An advisory to steer names at least this many healthy alternates.
 	DefaultPathHealingMinHealthyAlternates = 2
-	// At most one advisory per flow in this time; a flow label that was
-	// degraded is not offered as an alternate for as long.
+	// After an advisory to steer, the flow and the labels it was offered
+	// get no further advisory for this time; a flow label that was degraded
+	// is not offered as an alternate for as long.
 	DefaultPathHealingCooldownSec = 300
 	// Extra flow labels probed toward the remote RNIC of a degraded flow,
 	// and the aggregate rate per local RNIC of those probes.
@@ -68,8 +69,8 @@ const (
 	MaxPathHealingCandidateRate   = 10000
 	MinPathHealingMaxPaths        = 16
 	// The engine's memory and the work of one window grow with the tracked
-	// paths. At this bound they were measured at 80 MiB and 0.3 s (see
-	// docs/design/ecmp-path-healing.md, "Bounds").
+	// paths. At this bound they were measured at 95 MiB and under half a
+	// second (see docs/design/ecmp-path-healing.md, "Bounds").
 	MaxPathHealingMaxPaths = 65536
 	// MaxPathHealingSocketPathLen is the longest Unix socket path the kernel
 	// accepts (pathheal.MaxSocketPathLen; a test pins the two together).

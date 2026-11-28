@@ -404,7 +404,7 @@ pinglist comes back empty or when every probe to a target keeps timing out
 | `path_healing_degraded_rtt_ns` | `500000` | Network RTT that degrades a window when at least half of its probes reach it; `0` disables the RTT criterion |
 | `path_healing_healthy_rtt_ns` | `250000` | Network RTT that no probe of a healthy window exceeds |
 | `path_healing_min_healthy_alternates` | `2` | Healthy alternate flow labels an advisory to steer needs (1–4) |
-| `path_healing_cooldown_sec` | `300` | Least time between two advisories for one flow; a degraded flow label is not offered as an alternate for as long (60–86400) |
+| `path_healing_cooldown_sec` | `300` | After an advisory to steer, no further advisory for the flow and for the labels it was offered; a degraded flow label is not offered as an alternate for as long (60–86400) |
 | `path_healing_candidate_labels` | `4` | Extra flow labels probed toward the remote RNIC of a degraded flow (0–16; `0` disables candidate probing) |
 | `path_healing_candidate_probe_rate_per_second` | `100` | Aggregate rate of those probes per RNIC |
 | `path_healing_max_paths` | `4096` | Bound on the tracked paths (local RNIC, remote RNIC, flow label) |
@@ -1583,11 +1583,15 @@ Four properties shape it:
   enough probes and when no probe result of the RNIC is missing for that
   window. A lost probe is reported up to 41 s after it was sent, so windows
   are placed by send time and evaluated 45 s after they end. An advisory
-  therefore comes 2 to 2.5 minutes after a path failed.
+  therefore comes a little over two minutes after a path failed (2 min 7 s
+  to 2 min 16 s in simulation), and later when more than 25 remote RNICs
+  are affected at once.
 - **Advice needs a pattern.** Alternates must be healthy in the same windows,
-  between the same two RNICs. When every label is degraded, or loss is
-  scattered over the labels instead of following the ECMP hash, the fault is
-  not one ECMP member and the advisory says `none`.
+  between the same two RNICs, probed on the same responder. When every
+  label is degraded, or loss is scattered over the labels instead of
+  following the ECMP hash, the fault is not one ECMP member and the
+  advisory says `none`. A restart of the remote agent is no path fault and
+  gives no advisory.
 - **A consumer cannot slow the agent.** Every hop from the prober to a
   consumer is a non-blocking send into a bounded queue; a slow consumer
   misses advisories and is told how many.
@@ -1717,10 +1721,11 @@ acceptable; GIDs and other destination-RNIC identities are not.
   (Linux 5.8) and `CAP_BPF`/`CAP_PERFMON`; otherwise the agent runs without
   it. See [the design](docs/design/ebpf-service-tracing.md).
 - **Path healing is advice, and unvalidated on hardware.** The agent
-  publishes which flow labels are healthy; it does not move a flow, takes 2
-  to 2.5 minutes to advise at the defaults, does not judge flows with fewer
-  probes per window than the configured minimum, and does not detect
-  low-rate loss on one ECMP member with the default thresholds. It rests on
+  publishes which flow labels are healthy; it does not move a flow, takes a
+  little over two minutes to advise at the defaults (more when many remote
+  RNICs are affected at once), does not judge flows with fewer probes per
+  window than the configured minimum, and does not detect low-rate loss on
+  one ECMP member with the default thresholds. It rests on
   the assumption that a probe with a flow label takes the path of a queue
   pair with that label. See
   [the design](docs/design/ecmp-path-healing.md#limits).

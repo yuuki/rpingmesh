@@ -73,10 +73,10 @@ The ranges are checked only when the feature is enabled.
 | `path_healing_degraded_rtt_ns` | `500000` | Network RTT that degrades a window when at least half of its probes reach it. `0` disables the RTT criterion |
 | `path_healing_healthy_rtt_ns` | `250000` | Network RTT that no probe of a healthy window exceeds; at most the degraded RTT |
 | `path_healing_min_healthy_alternates` | `2` | Healthy alternates an advisory to steer names at least; 1 to 4 |
-| `path_healing_cooldown_sec` | `300` | Least time between two advisories for one flow. A flow label that was degraded is not offered as an alternate for as long; 60 to 86400 |
+| `path_healing_cooldown_sec` | `300` | After an advisory to steer, the flow and the labels it was offered get no further advisory for this time, so a consumer that followed is not steered again at once. A flow label that was degraded is not offered as an alternate for as long, and a `none` is repeated at most this often; 60 to 86400 |
 | `path_healing_candidate_labels` | `4` | Extra flow labels the agent probes toward the remote RNIC of a degraded flow to find alternates; 0 to 16. `0` disables candidate probing; otherwise at least `path_healing_min_healthy_alternates` |
 | `path_healing_candidate_probe_rate_per_second` | `100` | Aggregate rate of the candidate probes per local RNIC; 1 to 10000 |
-| `path_healing_max_paths` | `4096` | Bound on the tracked paths (local RNIC, remote RNIC, flow label), about 1.3 KiB each; 16 to 65536 |
+| `path_healing_max_paths` | `4096` | Bound on the tracked paths (local RNIC, remote RNIC, flow label), about 1.5 KiB each; 16 to 65536. At most 256 labels are tracked per remote RNIC |
 
 Three values follow from the keys and from the prober:
 
@@ -84,26 +84,42 @@ Three values follow from the keys and from the prober:
   `service_tracing_probe_rate_per_second / (flows of the RNIC)` probes per
   second, at most `1000 / service_tracing_probe_interval_ms`. A flow with
   fewer than `path_healing_min_probes_per_window` probes per window is never
-  judged. At the defaults that limit is 200 flows per RNIC; raise the
-  service-tracing rate or the window for more.
-- **Candidate budget.** A candidate label is probed
+  judged. At the defaults that limit is 200 flows per RNIC, and windows
+  start to miss the minimum well before it, because the probes do not
+  divide evenly: keep to about 100 traced flows per RNIC, or raise the
+  service-tracing rate or the window.
+- **Candidate budget.** A candidate label is probed about
   `2 × path_healing_min_probes_per_window` times per window. The candidate
   rate therefore pays for `rate × window / (2 × min probes)` labels at once:
   100 at the defaults, the candidates of 25 remote RNICs. More remote RNICs
-  with a degraded flow wait for their turn. The agent refuses a rate that
-  does not pay for the candidates of one remote RNIC.
+  with a degraded flow take turns of five windows each. The agent refuses a
+  rate that does not pay for the candidates of one remote RNIC.
 - **Delay.** A lost probe is reported up to 41 s after it was sent, so the
-  agent evaluates a window 45 s after the window ended. An advisory comes
-  2 to 2.5 minutes after a path failed at the defaults, less when the
-  application already has other flows to the same remote RNIC.
+  agent evaluates a window 45 s after the window ended. At the defaults, in
+  a simulation in which one ECMP path of eight fails, the first advisory
+  came 2 min 7 s to 2 min 16 s after the failure when up to 25 remote RNICs
+  were affected, 3.5 minutes on average (5.5 at worst) with 100, and almost
+  6 minutes on average (16 at worst) with 190, where the flows are short of
+  probes. It comes sooner when the application already has other flows to
+  the same remote RNIC. The design document has the table and the
+  conditions.
 
 ## How a verdict is reached
 
 The agent keeps windows per local RNIC, remote RNIC and flow label.
 
-A path has a verdict for a window only when it has enough probes in that
-window and no probe result of the local RNIC is missing for it. Otherwise
-the window is unknown. Unknown is neither healthy nor degraded.
+A path has a verdict for a window only when
+
+- it has enough probes in that window,
+- no probe result of the local RNIC is missing for that window, and
+- every probe toward its remote RNIC in that window went to the responder
+  that answered last. After the agent on the remote host restarted, its
+  responder has a new queue pair number; until every probe uses it, the
+  remote RNIC has no verdict, and the agent resolves it again at once
+  instead of waiting for `pinglist_update_interval_sec`.
+
+Otherwise the window is unknown. Unknown is neither healthy nor degraded.
+A probe counts for the window it was sent in, whenever its result arrives.
 
 - A window is **degraded** when at least two probes were lost and the lost
   share reaches the threshold, or when at least half of its probes reach the
@@ -113,12 +129,17 @@ the window is unknown. Unknown is neither healthy nor degraded.
 - Any other window with a verdict is **mixed**.
 
 A traced flow that was degraded in each of the last
-`path_healing_degraded_windows` windows gets an advisory:
+`path_healing_degraded_windows` windows is decided:
 
 - `steer` when at least `path_healing_min_healthy_alternates` other flow
   labels, between the same two RNICs, were healthy in each of those same
-  windows, and no measured label is mixed;
-- `none` otherwise, with the reason.
+  windows, no measured label to that remote RNIC is mixed, and the paths of
+  the local RNIC with scattered loss do not outnumber its healthy ones;
+- otherwise the agent keeps looking. It probes candidate labels in turns:
+  a turn that ends without a steer is followed by one that keeps the labels
+  found healthy and tries new ones for the rest. After two such turns it
+  says `none`, with the reason. A `none` is not final: the agent goes on,
+  and a `steer` follows as soon as it is justified.
 
 The alternates come from three sources: other traced flows of the
 application to the same remote RNIC, cluster-monitoring probes when the
@@ -206,10 +227,13 @@ Values of `reason`:
 | `advice` | `reason` | Meaning |
 |----------|----------|---------|
 | `steer` | `healthy_alternates` | Enough labels were healthy over the same windows |
-| `none` | `no_alternate_evidence` | No other label to the remote RNIC has enough probes |
-| `none` | `no_healthy_alternate` | Other labels were measured and none is healthy. The fault is not one ECMP member: look at the remote host, the local host or a link both share |
+| `none` | `no_alternate_evidence` | No other label to the remote RNIC has enough probes. Also when `path_healing_max_paths` leaves no room for candidate labels |
+| `none` | `no_healthy_alternate` | Other labels were measured and none is healthy. The fault is not one ECMP member: look at the remote host, the local host or a link both share. A remote host whose agent is stopped looks the same |
 | `none` | `too_few_healthy_alternates` | Fewer healthy labels than `path_healing_min_healthy_alternates`, or the healthy ones were degraded within the cool-down |
-| `none` | `not_path_specific` | Loss or delay is scattered over the labels instead of confined to some of them, so it does not follow the ECMP hash |
+| `none` | `not_path_specific` | Loss or delay is scattered over the labels instead of confined to some of them, so it does not follow the ECMP hash. A path that loses only part of its packets can look like this at first; the `steer` then follows |
+
+A `none` comes after two turns of candidate labels without a steer, and
+again at most once per cool-down while the flow stays degraded.
 
 ### `dropped`
 
@@ -316,10 +340,18 @@ Things an advisory does not promise:
   and the driver derives the UDP source port from the label. It does not
   hold on soft-RoCE.
 - The agent does not coordinate consumers. When one fabric link fails, many
-  flows are advised at once. A consumer that moves hundreds of queue pairs
-  should spread them over the alternates.
-- At most one advisory per flow is sent per cool-down. A flow that stays
-  degraded gets another one afterwards.
+  flows are advised at once. The alternates of each advisory are in an
+  order of its own, so consumers that take the first one spread over them;
+  a consumer that moves hundreds of queue pairs should still spread them
+  itself, because the agent does not know the load of the alternates.
+- After a `steer`, the flow gets no further advisory for the cool-down, and
+  neither does a flow on one of the labels the steer offered: a consumer
+  that followed the advice is not steered again at once when its new path
+  degrades too. A flow that was not moved and stays degraded gets another
+  `steer` after the cool-down.
+- An alternate had no lost probe in the evaluated windows; `probes` says
+  how many that were, about 28 for a candidate label. That does not rule
+  out a path that loses a few percent of its packets.
 
 ## Access
 
@@ -412,7 +444,8 @@ nor in `rpingmesh.service.*`, and not in the analysis reports.
 | No advisory although a flow loses packets | Fewer than `path_healing_min_probes_per_window` probes per window on the flow (many flows share the service-tracing rate); loss below the threshold; `rpingmesh.agent.service_trace_active` is 0; or the windows are incomplete |
 | `path_healing_windows_total{result="incomplete"}` grows steadily, and the log says `Path healing has no verdict for windows of this RNIC` (at most once per minute and RNIC, when three or more windows were incomplete) | Probe results are dropped before they reach the engine, and without every result of a window no path of that RNIC is judged. Check `path_healing_results_dropped_total{reason="queue_full"}`, the agent log for `Result channel full`, and whether the metrics export is blocked. A pinglist target with an unparsable GID has the same effect |
 | The same during heavy loss | The prober reports lost probes in a batch every 10 s. When more than about 1000 probes of one RNIC are lost within 10 s (about 100 per second, all pinglists together), the batch does not fit its result queue of 1024 and the rest is dropped (`Result channel full`). Path healing gives no advice for that RNIC while this lasts. Loss of that size is not the fault of one ECMP path |
-| Only `none` advisories with `no_alternate_evidence` | Candidate probing is off (`path_healing_candidate_labels: 0`) and the application has one flow per peer, or the candidate rate is too low for the number of degraded destinations |
+| Only `none` advisories with `no_alternate_evidence` | Candidate probing is off (`path_healing_candidate_labels: 0`) and the application has one flow per peer, or the path table is full (`path_healing_paths` is at `path_healing_max_paths`), so the agent probes no candidate labels |
+| No advisory for the flows to a host whose agent was restarted | For one to two minutes after the restart the probes still go to the old responder and the remote RNIC has no verdict. The log says `resolving the destinations again`. If it lasts longer, check that the remote agent registered with the controller |
 | Only `none` advisories with `not_path_specific` | Many paths of the RNIC, or the other labels to that destination, lose a probe now and then or have probes above `path_healing_healthy_rtt_ns`. The loss or delay is not confined to one path, or the healthy RTT is set below what the fabric normally shows |
 | The same `steer` advisory every cool-down | The consumer did not move the flow, or moved it in a way the agent does not see (a UDP source port change) |
 | `events_total{result="unconsumed"}` grows | No consumer is connected |

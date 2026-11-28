@@ -148,7 +148,7 @@ Every message has these three fields:
 ### `hello`
 
 ```json
-{"schema":"rpingmesh.path_healing","version":1,"type":"hello","time_unix_ms":1764324000000,"agent_id":"node-a001","window_ms":10000,"degraded_windows":3,"cooldown_ms":300000}
+{"schema":"rpingmesh.path_healing","version":1,"type":"hello","time_unix_ms":1764324000000,"agent_id":"node-a001","window_ms":10000,"degraded_windows":3,"cooldown_ms":300000,"truncated":false}
 ```
 
 | Field | Type | Description |
@@ -158,13 +158,14 @@ Every message has these three fields:
 | `window_ms` | integer | `path_healing_window_sec` in milliseconds |
 | `degraded_windows` | integer | `path_healing_degraded_windows` |
 | `cooldown_ms` | integer | `path_healing_cooldown_sec` in milliseconds |
+| `truncated` | boolean | `true` when `agent_id` was cut to 128 bytes (see [Limits](#limits)) |
 
 ### `advisory`
 
 One traced flow whose path is degraded.
 
 ```json
-{"schema":"rpingmesh.path_healing","version":1,"type":"advisory","seq":7,"time_unix_ms":1764324045000,"advice":"steer","reason":"healthy_alternates","source":{"rdma_device":"mlx5_0","gid":"fe80:0000:0000:0000:0000:0000:0000:0a01","tor":"tor-a"},"destination":{"gid":"fe80:0000:0000:0000:0000:0000:0000:0b01","ip":"192.0.2.10","hostname":"node-b001","tor":"tor-b"},"flow":{"flow_label":74565,"udp_sport":58177,"services":["training"],"cause":"loss","probes":30,"lost":30,"rtt_mean_ns":0,"rtt_max_ns":0},"alternates":[{"flow_label":172033,"udp_sport":57355,"origin":"candidate","probes":30,"rtt_mean_ns":7800,"rtt_max_ns":12100},{"flow_label":48879,"udp_sport":65261,"origin":"service_flow","probes":41,"rtt_mean_ns":8100,"rtt_max_ns":15000}],"evidence":{"window_ms":10000,"windows":3,"until_unix_ms":1764324000000,"measured_labels":5,"healthy_labels":3,"degraded_labels":2,"mixed_labels":0}}
+{"schema":"rpingmesh.path_healing","version":1,"type":"advisory","seq":7,"time_unix_ms":1764324045000,"advice":"steer","reason":"healthy_alternates","source":{"rdma_device":"mlx5_0","gid":"fe80:0000:0000:0000:0000:0000:0000:0a01","tor":"tor-a"},"destination":{"gid":"fe80:0000:0000:0000:0000:0000:0000:0b01","ip":"192.0.2.10","hostname":"node-b001","tor":"tor-b"},"flow":{"flow_label":74565,"udp_sport":58177,"services":["training"],"cause":"loss","probes":30,"lost":30,"rtt_mean_ns":0,"rtt_max_ns":0},"alternates":[{"flow_label":172033,"udp_sport":57355,"origin":"candidate","probes":30,"rtt_mean_ns":7800,"rtt_max_ns":12100},{"flow_label":48879,"udp_sport":65261,"origin":"service_flow","probes":41,"rtt_mean_ns":8100,"rtt_max_ns":15000}],"evidence":{"window_ms":10000,"windows":3,"until_unix_ms":1764324000000,"measured_labels":5,"healthy_labels":3,"degraded_labels":2,"mixed_labels":0},"truncated":false}
 ```
 
 | Field | Type | Description |
@@ -187,7 +188,7 @@ One traced flow whose path is degraded.
 | `flow.probes` | integer | Probes sent on the flow's path in the evaluated windows |
 | `flow.lost` | integer | How many of them were lost |
 | `flow.rtt_mean_ns`, `flow.rtt_max_ns` | integer | Mean and maximum network RTT of the probes that completed; `0` when none did |
-| `alternates` | array | Up to 4 healthy flow labels, best first (lowest mean RTT). Never `null` |
+| `alternates` | array | Up to 4 healthy flow labels. Every one of them is healthy. Their order differs from flow to flow: flows of one destination that are advised together get different first alternates, so consumers that take the first one do not all move onto the same path. Never `null` |
 | `alternates[].flow_label`, `.udp_sport` | integer | The label and its UDP source port. The port differs from the flow's and from the other alternates' |
 | `alternates[].origin` | string | What the label was probed for: `service_flow` (another traced flow uses it), `candidate` (the agent probed it to find an alternate) or `pinglist` (a cluster-monitoring probe) |
 | `alternates[].probes`, `.rtt_mean_ns`, `.rtt_max_ns` | integer | Its probes in the evaluated windows, none of them lost |
@@ -195,6 +196,7 @@ One traced flow whose path is degraded.
 | `evidence.until_unix_ms` | integer | End of the newest of those windows, in milliseconds since the Unix epoch. It is at least 45 s before `time_unix_ms` |
 | `evidence.measured_labels` | integer | Other flow labels to the same remote RNIC with enough probes in every evaluated window |
 | `evidence.healthy_labels`, `.degraded_labels`, `.mixed_labels` | integer | How the measured labels divide. They add up to `measured_labels` |
+| `truncated` | boolean | `true` when a string of the message was cut to 128 bytes or `flow.services` to 8 names (see [Limits](#limits)) |
 
 Values of `reason`:
 
@@ -216,6 +218,31 @@ The consumer read too slowly and its queue of 256 messages was full: `count`
 advisories were not delivered to it since the previous `dropped` message.
 The gaps in `seq` say which.
 
+### Limits
+
+A message is bounded, so a consumer can read with a fixed buffer:
+
+- A line has at most 8192 bytes, its newline included.
+- A string has at most 128 bytes. A longer one is cut at a character
+  boundary; this concerns names the agent does not choose (host names, ToR
+  names, service names, the agent ID).
+- `flow.services` has at most 8 names; further ones are left out.
+- `alternates` has at most 4 entries.
+
+A message in which a string or the service list was cut carries
+`"truncated": true`. A cut name may no longer be unique: do not use it as
+a key then.
+
+Names reach the agent from the kernel and the controller, which accept
+arbitrary bytes. In every string the agent replaces the following by U+FFFD
+(the replacement character), so that a name cannot break the framing or act
+on a terminal or a log viewer: bytes that are not valid UTF-8; control
+characters (U+0000 to U+001F, U+007F, and U+0080 to U+009F, which include
+the line break U+0085 and the escape introducer U+009B); format characters
+such as the bidirectional overrides (U+202A to U+202E, U+2066 to U+2069),
+the byte order mark U+FEFF and the zero-width characters; and the line and
+paragraph separators U+2028 and U+2029. Letters outside ASCII are kept.
+
 ### Compatibility
 
 The stream is a compatibility contract of this project. Within version 1:
@@ -225,11 +252,15 @@ The stream is a compatibility contract of this project. Within version 1:
 - New `type` values may appear.
 - `reason`, `flow.cause` and `alternates[].origin` may get new values.
 - `advice` may get new values.
-- The bounds (line length, number of alternates and services) do not grow.
+- The bounds (line length, string length, number of alternates and
+  services) do not grow.
 
 A consumer must therefore ignore fields it does not know, skip messages of a
 type it does not know, treat an `advice` it does not know as `none`, and
 treat unknown `reason`, `cause` and `origin` values as opaque text.
+
+Fields added since the first version of the format: `truncated` in `hello`
+and `advisory`. A consumer treats a message without it as not truncated.
 
 A change that breaks these rules increments `version`. A consumer must check
 `version` in the `hello` message and disconnect when it is not the one it

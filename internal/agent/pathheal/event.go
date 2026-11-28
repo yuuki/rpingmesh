@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -29,11 +30,12 @@ const (
 	MaxLineBytes = 8192
 	// MaxAlternates bounds the alternates of one advisory.
 	MaxAlternates = 4
-	// maxStringBytes bounds every free-form string (names, addresses) and
-	// maxServices the service list, which together keep a message below
-	// MaxLineBytes.
-	maxStringBytes = 128
-	maxServices    = 8
+	// MaxStringBytes bounds every free-form string (names, addresses) and
+	// MaxServices the service list, which together keep a message below
+	// MaxLineBytes. A message in which a string or the service list was cut
+	// says so in its "truncated" field.
+	MaxStringBytes = 128
+	MaxServices    = 8
 )
 
 // Message types.
@@ -105,6 +107,8 @@ type Hello struct {
 	WindowMs        int64 `json:"window_ms"`
 	DegradedWindows int   `json:"degraded_windows"`
 	CooldownMs      int64 `json:"cooldown_ms"`
+	// Truncated is true when AgentID was cut to MaxStringBytes.
+	Truncated bool `json:"truncated"`
 }
 
 // Dropped tells a consumer that Count advisories were not delivered to it
@@ -132,9 +136,13 @@ type Advisory struct {
 	Source      Source      `json:"source"`
 	Destination Destination `json:"destination"`
 	Flow        Flow        `json:"flow"`
-	// Alternates is empty unless Advice is AdviceSteer; best first.
+	// Alternates is empty unless Advice is AdviceSteer. Every one of them is
+	// healthy; their order differs from flow to flow (see offer).
 	Alternates []Alternate `json:"alternates"`
 	Evidence   Evidence    `json:"evidence"`
+	// Truncated is true when a string of the message was cut to
+	// MaxStringBytes or the service list to MaxServices names.
+	Truncated bool `json:"truncated"`
 }
 
 // Source is the local RNIC the flow leaves from.
@@ -210,11 +218,25 @@ func UDPSourcePort(flowLabel uint32) uint16 {
 // flowLabelMask is the width of the flow label.
 const flowLabelMask = 0xFFFFF
 
-// cleanString makes s safe and bounded for a message: bytes that are not
-// valid UTF-8 and control characters become U+FFFD, and the result is cut to
-// maxStringBytes on a rune boundary. Names reach the agent from the kernel
-// and the controller, which accept arbitrary bytes.
-func cleanString(s string) string {
+// unsafeRune reports whether r must not reach a consumer, its log or its
+// operator's terminal as it is:
+//   - a byte sequence that is not valid UTF-8;
+//   - a control character (category Cc): the C0 controls, DEL and the C1
+//     controls, among them the line breaks LF and U+0085 and the terminal
+//     escape introducers ESC and U+009B;
+//   - a format character (Cf): the bidirectional controls such as U+202E,
+//     which change the order in which a reader sees the text, the byte
+//     order mark, the zero-width characters;
+//   - a line or paragraph separator (Zl, Zp).
+func unsafeRune(r rune) bool {
+	return r == utf8.RuneError || unicode.IsControl(r) || unicode.In(r, unicode.Cf, unicode.Zl, unicode.Zp)
+}
+
+// cleanString makes s safe and bounded for a message: every unsafe rune (see
+// unsafeRune) becomes U+FFFD, and the result is cut to MaxStringBytes on a
+// rune boundary. It reports whether it cut s. Names reach the agent from the
+// kernel and the controller, which accept arbitrary bytes.
+func cleanString(s string) (string, bool) {
 	clean := true
 	for i := 0; i < len(s); i++ {
 		if c := s[i]; c < 0x20 || c == 0x7f || c >= utf8.RuneSelf {
@@ -222,29 +244,43 @@ func cleanString(s string) string {
 			break
 		}
 	}
-	if clean && len(s) <= maxStringBytes {
-		return s
+	if clean && len(s) <= MaxStringBytes {
+		return s, false
 	}
 	var b strings.Builder
 	for _, r := range s {
-		if r == utf8.RuneError || r < 0x20 || r == 0x7f {
+		if unsafeRune(r) {
 			r = utf8.RuneError
 		}
-		if b.Len()+utf8.RuneLen(r) > maxStringBytes {
-			break
+		if b.Len()+utf8.RuneLen(r) > MaxStringBytes {
+			return b.String(), true
 		}
 		b.WriteRune(r)
 	}
-	return b.String()
+	return b.String(), false
 }
 
-func cleanStrings(in []string) []string {
-	out := make([]string, 0, min(len(in), maxServices))
+// cleaner cleans the strings of one message and remembers whether it cut
+// any of them.
+type cleaner struct {
+	truncated bool
+}
+
+func (c *cleaner) str(s string) string {
+	out, cut := cleanString(s)
+	c.truncated = c.truncated || cut
+	return out
+}
+
+// list cleans the first MaxServices strings of in and drops the others.
+func (c *cleaner) list(in []string) []string {
+	if len(in) > MaxServices {
+		in = in[:MaxServices]
+		c.truncated = true
+	}
+	out := make([]string, 0, len(in))
 	for _, s := range in {
-		if len(out) == maxServices {
-			break
-		}
-		out = append(out, cleanString(s))
+		out = append(out, c.str(s))
 	}
 	return out
 }
@@ -267,7 +303,9 @@ func encode(v any) ([]byte, error) {
 // EncodeHello renders a hello message as one line.
 func EncodeHello(h Hello) ([]byte, error) {
 	h.Schema, h.Version, h.Type = Schema, Version, TypeHello
-	h.AgentID = cleanString(h.AgentID)
+	var c cleaner
+	h.AgentID = c.str(h.AgentID)
+	h.Truncated = c.truncated
 	return encode(h)
 }
 
@@ -281,24 +319,26 @@ func EncodeDropped(d Dropped) ([]byte, error) {
 // bounds every string and list, and never emits a null list.
 func EncodeAdvisory(a Advisory) ([]byte, error) {
 	a.Schema, a.Version, a.Type = Schema, Version, TypeAdvisory
-	a.Source.RdmaDevice = cleanString(a.Source.RdmaDevice)
-	a.Source.GID = cleanString(a.Source.GID)
-	a.Source.Tor = cleanString(a.Source.Tor)
-	a.Destination.GID = cleanString(a.Destination.GID)
-	a.Destination.IP = cleanString(a.Destination.IP)
-	a.Destination.Hostname = cleanString(a.Destination.Hostname)
-	a.Destination.Tor = cleanString(a.Destination.Tor)
-	a.Reason = cleanString(a.Reason)
-	a.Flow.Cause = cleanString(a.Flow.Cause)
-	a.Flow.Services = cleanStrings(a.Flow.Services)
+	var c cleaner
+	a.Source.RdmaDevice = c.str(a.Source.RdmaDevice)
+	a.Source.GID = c.str(a.Source.GID)
+	a.Source.Tor = c.str(a.Source.Tor)
+	a.Destination.GID = c.str(a.Destination.GID)
+	a.Destination.IP = c.str(a.Destination.IP)
+	a.Destination.Hostname = c.str(a.Destination.Hostname)
+	a.Destination.Tor = c.str(a.Destination.Tor)
+	a.Reason = c.str(a.Reason)
+	a.Flow.Cause = c.str(a.Flow.Cause)
+	a.Flow.Services = c.list(a.Flow.Services)
 	if len(a.Alternates) > MaxAlternates {
 		a.Alternates = a.Alternates[:MaxAlternates]
 	}
 	// A copy, so the caller's slice is never modified, and never null.
 	a.Alternates = append([]Alternate{}, a.Alternates...)
 	for i := range a.Alternates {
-		a.Alternates[i].Origin = cleanString(a.Alternates[i].Origin)
+		a.Alternates[i].Origin = c.str(a.Alternates[i].Origin)
 	}
+	a.Truncated = c.truncated
 	if err := a.validate(); err != nil {
 		return nil, err
 	}

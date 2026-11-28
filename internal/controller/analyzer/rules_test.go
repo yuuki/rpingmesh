@@ -67,30 +67,24 @@ func TestRule_ThreeRNICPairs(t *testing.T) {
 
 // TestRule_TwoFailedMembers pins minFailedMembers, and that a component
 // that may not be named is no alternative either. All paths of gid-0-0
-// fail. Its ToR has a second RNIC that is barely probed, so the ToR and its
-// uplinks explain the events almost as well as the RNIC. They have events
-// on one member only, so the RNIC is named alone, with full confidence.
+// fail. Its ToR has a second RNIC, gid-0-1, with one probe per window to
+// another ToR, which is delivered: next to nothing against the ToR and its
+// uplinks, which explain the events almost as well as the RNIC (1.8 nats
+// less). But they have events on one of their two members only, so they are
+// no candidates, and the RNIC is named alone with full confidence.
 func TestRule_TwoFailedMembers(t *testing.T) {
-	window := meshWindow(3, 4, 1000, func(st, sr, dt, dr int) uint32 {
-		if st == 0 || dt == 0 {
-			return 0 // replaced below
-		}
-		return 0
-	})
-	kept := window[:0]
-	for _, o := range window {
+	var window []obs
+	for _, o := range meshWindow(3, 4, 1000, func(int, int, int, int) uint32 { return 0 }) {
 		if o.srcTor != "tor-0" && o.dstTor != "tor-0" {
-			kept = append(kept, o)
+			window = append(window, o)
 		}
 	}
-	window = kept
 	for tor := 1; tor <= 2; tor++ {
 		for r := 0; r < 4; r++ {
 			window = append(window, both(0, 0, tor, r, 1000, 300)...)
 		}
 	}
-	window = append(window, both(0, 1, 1, 0, 10, 0)...)
-	window = append(window, both(0, 0, 0, 1, 10, 3)...)
+	window = append(window, both(0, 1, 1, 0, 1, 0)...)
 
 	findings := solveLoss(t, nil, repeat(window, 3)...)
 	requireLocalized(t, findings, KindLoss, "rnic/gid-0-0")

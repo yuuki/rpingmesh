@@ -114,9 +114,9 @@ func TestService_EndToEnd(t *testing.T) {
 		st := svc.Stats()
 		return st.Advisories[AdvisoryKey{Device: "mlx5_0", SourceTor: "tor-a", TargetTor: "tor-b", Outcome: AdviceSteer}] == 1
 	})
-	if pub.Stats().Delivered < 1 {
-		t.Errorf("publisher stats = %+v", pub.Stats())
-	}
+	// The writer counts a delivery after its write returns, which can be
+	// after the consumer has read the line.
+	waitFor(t, "the delivery to be counted", func() bool { return pub.Stats().Delivered >= 1 })
 }
 
 // Offer never blocks: a service whose engine goroutine is not running (or

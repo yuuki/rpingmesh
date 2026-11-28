@@ -1231,6 +1231,11 @@ func TestRedactDatabaseURI_AmbiguousForms(t *testing.T) {
 		{"postgres://password=s3cret@db.example/rp", "postgres://(not shown)", "s3cret"},
 		{"postgres://db.example/rp?application_name=password=s3cret", "postgres://(not shown)", "s3cret"},
 		{"postgres://db.example/rp?password=xxxxxs3cret", "postgres://db.example/rp?password=xxxxx", "s3cret"},
+		// Invalid UTF-8 and letters whose lower case is longer must not shift
+		// where a password= is found.
+		{"postgres://db.example/\xda\xda\xdarp?password=s3cret", "postgres://db.example/\xda\xda\xdarp?password=xxxxx", "s3cret"},
+		{"postgres://db.example/Ⱥrp;password=s3cret", "postgres://(not shown)", "s3cret"},
+		{"postgres://db.example/rp?PASSWORD=s3cret\xda", "postgres://db.example/rp?PASSWORD=xxxxx", "s3cret"},
 		// Not a URI scheme before "://".
 		{"://rpm:s3cret@db.example/rpingmesh", "(not shown)", "s3cret"},
 		{"1postgres://rpm:s3cret@db.example/rpingmesh", "(not shown)", "s3cret"},

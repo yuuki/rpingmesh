@@ -552,7 +552,7 @@ func RedactDatabaseURI(uri string) string {
 // end of s, which is how RedactDatabaseURI writes a masked query parameter.
 func hasUnmaskedPasswordKey(s, mask string) bool {
 	const key = "password="
-	lower := strings.ToLower(s)
+	lower := asciiLower(s)
 	for i := strings.Index(lower, key); i >= 0; {
 		after := s[i+len(key):]
 		masked, ok := strings.CutPrefix(after, mask)
@@ -566,6 +566,19 @@ func hasUnmaskedPasswordKey(s, mask string) bool {
 		i += 1 + next
 	}
 	return false
+}
+
+// asciiLower returns s with its ASCII letters lowered and every other byte
+// kept, so that an index into the result is an index into s. strings.ToLower
+// is not used: it changes the length of invalid UTF-8 and of some letters.
+func asciiLower(s string) string {
+	b := []byte(s)
+	for i, c := range b {
+		if 'A' <= c && c <= 'Z' {
+			b[i] = c + 'a' - 'A'
+		}
+	}
+	return string(b)
 }
 
 // validHostList reports whether hosts, the host list of a URI after its user

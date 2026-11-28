@@ -639,8 +639,12 @@ func (s *solver) failed(c int32) []int32 {
 // derivative is convex and decreasing, so Newton's method started left of
 // the root converges to it from the left without overshooting.
 func (s *solver) fit(c int32) (theta, gain float64) {
-	trials := s.trials[c]
-	failed := s.failed(c)
+	return s.fitPaths(s.failed(c), s.trials[c])
+}
+
+// fitPaths is fit for any set of paths: failed lists those with events, and
+// trials is the sum of the trials of all paths of the set.
+func (s *solver) fitPaths(failed []int32, trials float64) (theta, gain float64) {
 	if trials <= 0 || len(failed) == 0 {
 		return 0, 0
 	}

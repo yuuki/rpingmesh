@@ -62,7 +62,11 @@ func TestRule_ThreeRNICPairs(t *testing.T) {
 	requireNone(t, solveLoss(t, nil, repeat(two, 3)...))
 
 	three := append(append([]obs{}, two...), both(0, 9, 1, 1, 1000, 300)...)
-	requireLocalized(t, solveLoss(t, nil, repeat(three, 3)...), KindLoss, "rnic/gid-0-9")
+	findings := solveLoss(t, nil, repeat(three, 3)...)
+	requireLocalized(t, findings, KindLoss, "rnic/gid-0-9")
+	if findings[0].Suspects[0].Component.Silent {
+		t.Error("an RNIC whose own probes are in the span is marked silent")
+	}
 }
 
 // TestRule_TwoFailedMembers pins minFailedMembers, and that a component
@@ -193,6 +197,40 @@ func TestRule_UplinksNeedACleanRestOfScope(t *testing.T) {
 	requireLocalized(t, solveLoss(t, topo, repeat(uplinkWindow(200), 3)...), KindLoss, "tor_uplink/tor-0")
 }
 
+// TestRule_UplinksNeedARestWithoutAHint pins the other half of the same
+// rule: with enough probes on the other paths of the spine group (3600),
+// those paths must be clean. Here they lose 21 probes where the baseline
+// expects 3.6: an excess of 0.48%, a quarter of tor-0's 1.9%, on 19 nats of
+// evidence. That is too little to make the group as a whole a candidate
+// (the confidence alone would name the uplinks, at 0.99), and it is a hint
+// of a fault above: a spine seen through fewer uplinks at tor-0 looks like
+// this. The uplinks are not named; the finding is folded into the group.
+func TestRule_UplinksNeedARestWithoutAHint(t *testing.T) {
+	topo := groupsTopology(t, 0, 0, 1, 1)
+	hint := func(perWindow int) []obs {
+		window := uplinkWindow(200)
+		n := 0
+		// The lost probes of the rest of the scope, on tor-1's six paths.
+		for n < perWindow {
+			for i := range window {
+				if (window[i].srcTor == "tor-1" || window[i].dstTor == "tor-1") && n < perWindow {
+					window[i].failed++
+					n++
+				}
+			}
+		}
+		return window
+	}
+	findings := solveLoss(t, topo, repeat(hint(7), 3)...)
+	f := requireCandidates(t, findings, KindLoss, StateNotLocalizable, "spine_group/g0")
+	// tor-1, whose paths carry the hint, is listed with tor-0.
+	if got := strings.Join(f.Members, ","); got != "tor-0,tor-1" {
+		t.Errorf("members = %s, want tor-0,tor-1", got)
+	}
+	// Without lost probes on the rest, the uplinks are named.
+	requireLocalized(t, solveLoss(t, topo, repeat(hint(0), 3)...), KindLoss, "tor_uplink/tor-0")
+}
+
 // TestRule_UplinksUnderALossyScopeAreFolded pins the rule that a ToR's
 // uplinks are not named under a scope that is itself part of the
 // explanation: every path of the spine group loses 1%, the paths of tor-0
@@ -266,7 +304,10 @@ func TestRule_UnansweringRNICsAreNotEvidence(t *testing.T) {
 	sp = spanOf(t, nil, repeat(silent, 3)...)
 	findings := localize(sp, testParams(), testParams())
 	if len(findings) != 1 || findings[0].Suspects[0].Component.GID != "gid-0-0" {
-		t.Errorf("a silent RNIC that does not answer: want it named, got:%s", describeFindings(findings))
+		t.Fatalf("a silent RNIC that does not answer: want it named, got:%s", describeFindings(findings))
+	}
+	if !findings[0].Suspects[0].Component.Silent {
+		t.Error("an RNIC that sent no probes in the span is not marked silent")
 	}
 }
 
@@ -499,30 +540,103 @@ func TestRule_UnevenLossStaysOneComponent(t *testing.T) {
 }
 
 // TestRule_DirectionIsJudgedPerPathClass pins that the direction rule
-// compares probes of the same kind. The uplinks of tor-0 are dead: every
-// path between tor-0 and the other ToRs fails, in both directions, and the
-// paths under tor-0 are fine. One RNIC of tor-0, gid-0-3, is probed only
-// from under its ToR. The probes of gid-0-0 to it are delivered, which says
-// nothing about the paths that leave the ToR: the RNICs of tor-0 are not
-// taken as "not answering", and the uplinks are reported.
+// compares probes that cross the same tiers. In both cases one RNIC sends
+// most of its probes through tiers the fault does not touch, and is probed
+// mostly through the tiers it does. All of its probes together are nearly
+// clean, and so are the other probes of the RNICs that probe it; within the
+// class of the fault they are not.
 func TestRule_DirectionIsJudgedPerPathClass(t *testing.T) {
-	var window []obs
-	for _, o := range meshWindow(4, 4, 1000, func(st, sr, dt, dr int) uint32 {
-		if (st == 0) != (dt == 0) {
+	// The uplinks of tor-0 are dead: every path between tor-0 and the other
+	// ToRs fails, in both directions, and the paths under tor-0 are fine.
+	// gid-0-0 sends 3000 probes per window under its ToR, all delivered, and
+	// 100 to one RNIC of another ToR, all lost; the 12 RNICs of the other
+	// ToRs send it 12 000, all lost. Its probes under the ToR say nothing
+	// about the paths that leave it: gid-0-0 is not taken as "not
+	// answering", and the uplinks are reported.
+	t.Run("under the ToR and beyond it", func(t *testing.T) {
+		var window []obs
+		for _, o := range meshWindow(4, 4, 1000, func(st, sr, dt, dr int) uint32 {
+			if (st == 0) != (dt == 0) {
+				return 1000
+			}
+			return 0
+		}) {
+			if o.src == "gid-0-0" && o.dstTor != "tor-0" {
+				if o.dst != "gid-1-0" {
+					continue
+				}
+				o.total, o.failed = 100, 100
+			}
+			window = append(window, o)
+		}
+		sp := spanOf(t, nil, repeat(window, 3)...)
+		findings := localize(sp, testParams(), testParams())
+		if sp.unanswering != 0 {
+			t.Errorf("%d RNICs marked as not answering: the probes under the ToR do not vouch for the paths that leave it", sp.unanswering)
+		}
+		requireLocalized(t, findings, KindLoss, "tor_uplink/tor-0")
+	})
+
+	// A core switch drops packets: every path between the two spine groups
+	// loses 30%, in both directions, and the paths within a group are fine.
+	// gid-0-9 is probed by the six RNICs of the other group (1000 probes
+	// each) and sends 100 probes to one of them; it sends 3000 probes within
+	// its group, all delivered. The RNICs of the other group send ten times
+	// as many probes within their group as to this one. The probes within a
+	// group do not cross the cores and say nothing about the paths that do:
+	// no RNIC is taken as "not answering", and the rail is reported.
+	t.Run("within a spine group and beyond it", func(t *testing.T) {
+		topo := groupsTopology(t, 0, 0, 1, 1)
+		window := meshWindow(4, 3, 1000, func(st, sr, dt, dr int) uint32 {
+			if st/2 != dt/2 {
+				return 300
+			}
+			return 0
+		})
+		for i := range window {
+			// Within the other group: 10 000 probes per path.
+			if o := &window[i]; o.srcTor != o.dstTor && (o.srcTor == "tor-2" || o.srcTor == "tor-3") && (o.dstTor == "tor-2" || o.dstTor == "tor-3") {
+				o.total = 10_000
+			}
+		}
+		for r := 0; r < 3; r++ {
+			window = append(window, link(0, 9, 1, r, 1000, 0))
+			for tor := 2; tor < 4; tor++ {
+				window = append(window, link(tor, r, 0, 9, 1000, 300))
+			}
+		}
+		window = append(window, link(0, 9, 2, 0, 100, 30))
+		sp := spanOf(t, topo, repeat(window, 3)...)
+		findings := localize(sp, testParams(), testParams())
+		if sp.unanswering != 0 {
+			t.Errorf("%d RNICs marked as not answering: the probes within a spine group do not vouch for the paths that leave it", sp.unanswering)
+		}
+		requireLocalized(t, findings, KindLoss, "rail/r0")
+	})
+}
+
+// TestRule_UnansweringDespiteAFaultInAnotherClass pins that an RNIC whose
+// responder does not answer is left out also when the network loses probes
+// in another class of its paths. The uplinks of tor-0 lose 30% in both
+// directions. The agent of gid-0-0 has restarted: every probe to it is
+// lost, under its ToR and from the other ToRs, while its own probes under
+// the ToR are delivered. The probes under the ToR show that the responder
+// does not answer; the paths to gid-0-0 are left out, and what remains is
+// the fault of the uplinks, not one of the RNIC.
+func TestRule_UnansweringDespiteAFaultInAnotherClass(t *testing.T) {
+	window := meshWindow(4, 4, 1000, func(st, sr, dt, dr int) uint32 {
+		switch {
+		case dt == 0 && dr == 0:
 			return 1000
+		case (st == 0) != (dt == 0):
+			return 300
 		}
 		return 0
-	}) {
-		// Nobody outside tor-0 probes gid-0-3, and it probes nobody outside.
-		if (o.dst == "gid-0-3" && o.srcTor != "tor-0") || (o.src == "gid-0-3" && o.dstTor != "tor-0") {
-			continue
-		}
-		window = append(window, o)
-	}
+	})
 	sp := spanOf(t, nil, repeat(window, 3)...)
 	findings := localize(sp, testParams(), testParams())
-	if sp.unanswering != 0 {
-		t.Errorf("%d RNICs marked as not answering: the probes under the ToR do not vouch for the paths that leave it", sp.unanswering)
+	if sp.unanswering != 1 {
+		t.Errorf("%d RNICs marked as not answering, want gid-0-0 alone", sp.unanswering)
 	}
 	requireLocalized(t, findings, KindLoss, "tor_uplink/tor-0")
 }

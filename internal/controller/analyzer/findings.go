@@ -361,9 +361,10 @@ const aboveShare = 0.5
 // scope), the silence of the other paths proves nothing.
 //
 // Under a spine group or a rail the facts state, the scope's other paths
-// are those that do not touch the named ToR: the scope is fitted on top of
-// the explanation, which already accounts for the ToR's paths. Under the
-// fabric, for ToRs the facts say nothing about, the tier above is unknown:
+// are those that do not touch the named ToR. An excess is fitted to them on
+// top of the explanation. (Fitting the scope as a whole would not do: the
+// ToR's own paths, already explained, would weigh the excess down.) Under
+// the fabric, for ToRs the facts say nothing about, the tier above is unknown:
 // only the other ToRs without facts can share it, and each of them must
 // have been probed enough to show the fault.
 func (s *solver) aboveWouldShow(g *siblingGroup) bool {
@@ -381,7 +382,17 @@ func (s *solver) aboveWouldShow(g *siblingGroup) bool {
 		if rest*perTrial < powerNats {
 			return false
 		}
-		theta, gain := s.fit(g.scope)
+		// The scope's other paths: those that touch no named ToR.
+		var others []int32
+		for _, f := range s.failed(g.scope) {
+			p := &s.sp.paths[s.fpath[f]]
+			_, src := g.members[s.sp.rnics[p.src].tor]
+			_, dst := g.members[s.sp.rnics[p.dst].tor]
+			if !src && !dst {
+				others = append(others, f)
+			}
+		}
+		theta, gain := s.fitPaths(others, rest)
 		return !(gain >= hintNats && theta >= hintExcessShare*g.minExcess)
 	}
 

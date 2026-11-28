@@ -22,13 +22,27 @@ import "math"
 // markUnanswering finds these RNICs so that the loss solver leaves the paths
 // to them out: they are neither trials nor events. The paths from them stay.
 
-// pathClass separates the paths under one ToR from those between ToRs. A
-// fault can touch one class and spare the other (a ToR's uplinks carry no
-// path under the ToR), so the two directions are compared within a class.
+// The classes of paths, by the tiers a path crosses: under one ToR; between
+// two ToRs that share the tier above them, or whose tiers the facts do not
+// state; between two ToRs of different spine groups, which also crosses the
+// rail above the groups. A fault can touch one class and spare another (a
+// ToR's uplinks carry no path under the ToR, a core switch none within a
+// spine group), so the two directions are compared within a class: only
+// probes that cross the same tiers can vouch for each other.
 const (
 	classMesh = iota
-	classInter
+	classNear
+	classFar
 	numClasses
+)
+
+const (
+	// minLossyPathShare is the share of the paths to an RNIC that must have
+	// lost probes for the RNIC to count as not answering, among the paths
+	// that were probed often enough to expect minExpectedLost lost probes at
+	// the loss rate of all probes to the RNIC.
+	minLossyPathShare = 0.75
+	minExpectedLost   = 3
 )
 
 // tally is the probes and lost probes of a set of paths.
@@ -94,55 +108,71 @@ func (t tally) judge(baseline, excess float64) verdict {
 // loss has at least hintNats of evidence above the baseline. In such a
 // class, the loss is not the network's when
 //
-//   - the RNIC's own probes, to RNICs that are reached normally, are clear
-//     of it; and
-//   - the RNICs whose probes to it are lost are clear of it on their probes
-//     to other RNICs that are reached normally.
+//   - the probes are lost on at least three quarters of the paths to the
+//     RNIC (of those probed often enough to show the loss);
+//   - the RNIC's own probes of that class, to RNICs that others reach
+//     normally, are clear of it; and
+//   - the RNICs whose probes to it are lost are clear of it on their other
+//     probes of that class, to RNICs that others reach normally.
 //
-// The first condition rules out a fault at or near the RNIC, which its own
-// probes would cross. The second rules out a fault at or near the probers:
-// their loss to this RNIC is then not about this RNIC. "Reached normally"
-// leaves out every RNIC with lost inbound probes, so that RNICs that stopped
-// answering at the same time (a rack restarted at once) do not vouch for or
-// against each other.
+// The first condition is what a responder that does not answer looks like:
+// it answers nobody. A fault that some paths cross and others do not (a
+// spine, when each path uses one flow label) loses the probes of some
+// probers and spares the rest, and by chance an RNIC's own few paths can
+// all be spared. The second condition rules out a fault at or near the
+// RNIC, which its own probes would cross. The third rules out a fault at or
+// near the probers: their loss to this RNIC is then not about this RNIC.
 //
-// An RNIC is marked when this holds in at least one class and is
-// contradicted in none: a class in which either set of probes carries the
-// loss speaks for the network. A class without enough probes to tell says
-// nothing (under a ToR whose agents all restarted, no RNIC is reached
-// normally). An RNIC that sends no probes at all (its host is down, or its
-// agent stopped) is therefore not marked: nothing tells its silence from a
-// fault, and the solver names it or its host.
+// "RNICs that others reach normally": a probe to an RNIC that does not
+// answer says nothing about the prober. So a prober's probes to a target
+// count only when the probes of the other RNICs to that target are not
+// lost. When a rack restarts at once, its RNICs then neither vouch for nor
+// against each other, and the probes to the other racks decide. The path of
+// the prober itself is left out of that test on purpose: with it, the test
+// would keep exactly the paths that are not lost.
+//
+// An RNIC is marked when this holds in at least one class. Its responder
+// then does not answer, whatever the probes are sent through, so all paths
+// to it are left out, also those of a class in which the network loses
+// probes as well: that loss still shows on the RNIC's own probes and on its
+// neighbours. A class without enough probes to tell says nothing.
+//
+// An RNIC that sends no probes at all (its host is down, or its agent
+// stopped) is therefore not marked: nothing tells its silence from a fault,
+// and the solver names it or its host. Neither is any RNIC when every agent
+// restarts at once: no target is left that others reach normally.
 func (sp *span) markUnanswering(baseline float64) int {
 	n := len(sp.rnics)
 	if n == 0 || baseline <= 0 {
 		return 0
 	}
 	class := func(p *spanPath) int {
-		if sp.rnics[p.src].tor == sp.rnics[p.dst].tor {
+		src, dst := sp.rnics[p.src].tor, sp.rnics[p.dst].tor
+		if src == dst {
 			return classMesh
 		}
-		return classInter
+		if a, b := &sp.tors[src], &sp.tors[dst]; a.known() && b.known() && a.group != b.group {
+			return classFar
+		}
+		return classNear
 	}
 
-	// Loss of the probes sent to each RNIC.
+	// Per RNIC and class: the probes sent to it.
 	inbound := make([][numClasses]tally, n)
 	for i := range sp.paths {
 		p := &sp.paths[i]
 		inbound[p.dst][class(p)].add(p)
 	}
+	// lossy[c][r]: the probes sent to r in class c are lost.
 	var lossy [numClasses][]bool
-	reached := make([]bool, n) // no class of inbound paths is lossy
 	any := false
 	for c := 0; c < numClasses; c++ {
 		lossy[c] = make([]bool, n)
 	}
 	for r := 0; r < n; r++ {
-		reached[r] = true
 		for c := 0; c < numClasses; c++ {
 			if inbound[r][c].excessNats(baseline) >= hintNats {
 				lossy[c][r] = true
-				reached[r] = false
 				any = true
 			}
 		}
@@ -151,47 +181,77 @@ func (sp *span) markUnanswering(baseline float64) int {
 		return 0
 	}
 
-	// Loss of each RNIC's own probes to the RNICs that are reached normally.
+	// Per RNIC and lossy class: the paths to it that were probed often
+	// enough to show the loss, and those of them with lost probes.
+	inPaths := make([][numClasses]int32, n)
+	inLossy := make([][numClasses]int32, n)
+	for i := range sp.paths {
+		p := &sp.paths[i]
+		c := class(p)
+		if !lossy[c][p.dst] {
+			continue
+		}
+		in := inbound[p.dst][c]
+		if float64(p.probes)*in.failed/in.probes >= minExpectedLost {
+			inPaths[p.dst][c]++
+			if p.failed > 0 {
+				inLossy[p.dst][c]++
+			}
+		}
+	}
+
+	// Per RNIC and class: its own probes to the targets that the other
+	// RNICs reach normally.
+	reachedByOthers := func(p *spanPath, c int) bool {
+		if !lossy[c][p.dst] {
+			return true
+		}
+		others := inbound[p.dst][c]
+		others.probes -= float64(p.probes)
+		others.failed -= float64(min(p.failed, p.probes))
+		return others.excessNats(baseline) < hintNats
+	}
 	own := make([][numClasses]tally, n)
 	for i := range sp.paths {
 		p := &sp.paths[i]
-		if reached[p.dst] {
-			own[p.src][class(p)].add(p)
+		if c := class(p); reachedByOthers(p, c) {
+			own[p.src][c].add(p)
 		}
 	}
-	// The same, summed over the RNICs whose probes to an RNIC are lost.
+	// Per RNIC and class: the same probes of the RNICs whose probes to it
+	// are lost, without their path to this RNIC.
 	probers := make([][numClasses]tally, n)
 	for i := range sp.paths {
 		p := &sp.paths[i]
-		if c := class(p); p.failed > 0 && lossy[c][p.dst] {
-			probers[p.dst][c].probes += own[p.src][c].probes
-			probers[p.dst][c].failed += own[p.src][c].failed
+		c := class(p)
+		if p.failed == 0 || !lossy[c][p.dst] {
+			continue
 		}
+		others := own[p.src][c]
+		if reachedByOthers(p, c) {
+			others.probes -= float64(p.probes)
+			others.failed -= float64(min(p.failed, p.probes))
+		}
+		probers[p.dst][c].probes += others.probes
+		probers[p.dst][c].failed += others.failed
 	}
 
 	marked := 0
 	for r := 0; r < n; r++ {
-		if reached[r] {
-			continue
-		}
-		cleared, contradicted := false, false
 		for c := 0; c < numClasses; c++ {
 			if !lossy[c][r] {
 				continue
 			}
+			if inPaths[r][c] == 0 || float64(inLossy[r][c]) < minLossyPathShare*float64(inPaths[r][c]) {
+				continue
+			}
 			in := inbound[r][c]
 			excess := in.failed/in.probes - baseline
-			a, b := own[r][c].judge(baseline, excess), probers[r][c].judge(baseline, excess)
-			switch {
-			case a == carried || b == carried:
-				contradicted = true
-			case a == clear && b == clear:
-				cleared = true
+			if own[r][c].judge(baseline, excess) == clear && probers[r][c].judge(baseline, excess) == clear {
+				sp.rnics[r].unanswering = true
+				marked++
+				break
 			}
-		}
-		if cleared && !contradicted {
-			sp.rnics[r].unanswering = true
-			marked++
 		}
 	}
 	return marked

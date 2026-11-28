@@ -50,7 +50,6 @@ type simFate struct {
 type simFlow struct {
 	dst      [16]byte
 	label    uint32
-	services []string
 	from, to time.Duration // probed in [from, to); to == 0 means forever
 }
 
@@ -343,14 +342,4 @@ func labelOnMember(m, k, skip int) uint32 {
 			skip--
 		}
 	}
-}
-
-func steers(advs []pathheal.Advisory) int {
-	n := 0
-	for _, a := range advs {
-		if a.Advice == pathheal.AdviceSteer {
-			n++
-		}
-	}
-	return n
 }

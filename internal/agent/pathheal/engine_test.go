@@ -548,7 +548,10 @@ func TestCooldown(t *testing.T) {
 			s.flow(srcA, dst1, label)
 		}
 		// Member 0 fails in windows 2..11 and then recovers; member 1 fails
-		// from window 14 on.
+		// from window 14 on. Flow b was offered to flow a, so it shares a's
+		// cool-down and gets its own steer only when that has passed (about
+		// window 41). Label a is then still within the cool-down after its
+		// last degraded window, and must not be offered.
 		s.fabric = func(p probeInfo) outcome {
 			switch m := member(p.label, 3); {
 			case p.dst != dst1:
@@ -559,7 +562,7 @@ func TestCooldown(t *testing.T) {
 			}
 			return ok
 		}
-		s.run(30)
+		s.run(46)
 		steers := s.steers()
 		if len(steers) != 2 || steers[0].Flow.FlowLabel != a || steers[1].Flow.FlowLabel != b {
 			t.Fatalf("advisories = %v, want a steer for %#x and then one for %#x", reasons(s.advisories), a, b)

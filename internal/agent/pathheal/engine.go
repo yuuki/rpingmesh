@@ -25,6 +25,18 @@ const (
 	// keeps its candidate labels after no flow needs them, so one window
 	// without a verdict does not restart the evidence.
 	candidateReleaseWindows = 2
+
+	// turnsBeforeNone is the number of candidate turns (see admitCandidates)
+	// a degraded flow goes through without a steer before the engine says
+	// "none". One turn is too little: in a fabric with two equal-cost
+	// paths, all four candidates of a turn fall on the failed path once in
+	// sixteen times.
+	turnsBeforeNone = 2
+
+	// maxPathsPerDestination bounds the flow labels tracked toward one
+	// destination RNIC, and with it the work one destination costs per
+	// window.
+	maxPathsPerDestination = 256
 )
 
 // Config holds the engine's settings. The agent derives it from the
@@ -181,9 +193,13 @@ type pathState struct {
 	// State of the traced flow using this label, if any. roundAt is the
 	// window that was running (not the one being evaluated) when the flow,
 	// degraded and outside its cool-down, began to await a decision (-1
-	// when it does not), and decidedAt the time of its last advisory.
+	// when it does not). decidedAt starts the cool-down: it is the time the
+	// flow was last advised to steer, or the time this label was last
+	// offered to a flow as an alternate. noneAt is the time of the flow's
+	// last "none" advisory, which starts no cool-down.
 	roundAt   int64
 	decidedAt time.Time
+	noneAt    time.Time
 	services  []string
 }
 
@@ -223,13 +239,27 @@ type pairState struct {
 	rdmaDevice string
 	netdev     string
 
-	// candidates are the labels the prober is asked to probe; idleWindows
-	// counts the evaluated windows since a flow last needed them, and
-	// admittedAt is the window that was running when they were last
-	// requested (-1 for never).
+	// A destination with a degraded flow gets candidate labels in turns
+	// (see admitCandidates). candidates are the labels of the current turn
+	// and admittedAt the window that was running when it began (-1 without
+	// a turn). probing says that the prober still probes them: it stops a
+	// few windows into the turn, while the turn's windows are still being
+	// evaluated. turns counts the turns of the current episode that ended
+	// without a steer, keep holds the labels of the last one that were
+	// healthy (they are probed again in the next), lastTurnAt orders the
+	// destinations that wait for a turn, and idleWindows counts the
+	// evaluated windows since a flow last needed candidates. noRoom is set
+	// while the destination can get no turn because the path table has no
+	// room for its candidates; its flows are then decided on the evidence
+	// there is.
 	candidates  []uint32
-	idleWindows int
 	admittedAt  int64
+	probing     bool
+	turns       int
+	keep        []uint32
+	lastTurnAt  int64
+	idleWindows int
+	noRoom      bool
 	// suspect is set while a flow of the pair awaits a decision. Only then
 	// does a cluster-monitoring probe toward the destination start a path;
 	// lastSuspect is the newest evaluated window in which it was set (-1
@@ -420,7 +450,7 @@ func (e *Engine) Observe(r *probe.ProbeResult) {
 }
 
 func (e *Engine) newPair(rn *rnicState, dst [16]byte) *pairState {
-	pair := &pairState{dst: dst, paths: make(map[uint32]*pathState), admittedAt: -1, lastSuspect: -1}
+	pair := &pairState{dst: dst, paths: make(map[uint32]*pathState), admittedAt: -1, lastTurnAt: -1, lastSuspect: -1}
 	rn.pairs[dst] = pair
 	return pair
 }
@@ -431,7 +461,7 @@ func (e *Engine) newPair(rn *rnicState, dst [16]byte) *pairState {
 // window that starts after the engine's clock: of earlier windows, results
 // may have arrived before the path existed.
 func (e *Engine) newPath(pair *pairState, label uint32, seen int64) *pathState {
-	if e.nPaths >= e.cfg.MaxPaths {
+	if e.nPaths >= e.cfg.MaxPaths || len(pair.paths) >= maxPathsPerDestination {
 		return nil
 	}
 	path := &pathState{
@@ -592,6 +622,7 @@ func (e *Engine) Advance(now time.Time) Output {
 // evaluate judges window idx for every local RNIC.
 func (e *Engine) evaluate(idx int64, now time.Time, out *Output) {
 	budget := maxAdvisoriesPerWindow
+	running := e.windowOf(now)
 	for _, rn := range e.sortedRnics() {
 		complete := rn.complete(idx, idx+e.settleWindows+1)
 		dev := e.stats.device(rn.device)
@@ -610,12 +641,12 @@ func (e *Engine) evaluate(idx int64, now time.Time, out *Output) {
 		noisy := e.rnicNoisy(rn)
 		var waiting []*pairState
 		for _, pair := range rn.sortedPairs() {
-			if e.evaluatePair(rn, pair, idx, now, noisy, &budget, out) {
+			if e.evaluatePair(rn, pair, idx, running, now, noisy, &budget, out) {
 				waiting = append(waiting, pair)
 			}
 		}
-		e.admitCandidates(rn, waiting, idx, e.windowOf(now))
-		e.expire(rn, idx)
+		e.admitCandidates(rn, waiting, idx, running)
+		e.expire(rn, idx, now)
 	}
 }
 
@@ -703,117 +734,216 @@ func (e *Engine) rnicNoisy(rn *rnicState) bool {
 	return mixed > healthy
 }
 
+// inCooldown reports whether p is within the cool-down that a steer starts,
+// for the flow that was advised and for the labels it was pointed to.
+func (e *Engine) inCooldown(p *pathState, now time.Time) bool {
+	return !p.decidedAt.IsZero() && now.Sub(p.decidedAt) < e.cfg.Cooldown
+}
+
 // evaluatePair decides the traced flows of one destination after window idx
-// and reports whether the destination waits for candidate labels.
-func (e *Engine) evaluatePair(rn *rnicState, pair *pairState, idx int64, now time.Time, noisy bool, budget *int, out *Output) bool {
+// and reports whether the destination wants a turn at candidate probing.
+func (e *Engine) evaluatePair(rn *rnicState, pair *pairState, idx, running int64, now time.Time, noisy bool, budget *int, out *Output) bool {
+	paths := pair.sortedPaths()
+	var summary *pairSummary
 	need := false
-	for _, p := range pair.sortedPaths() {
+	for _, p := range paths {
 		w := p.slot(idx)
 		if w == nil || !w.service || p.degradedStreak == 0 {
 			// Not a traced flow in this window, or not degraded in it.
 			p.roundAt = -1
 			continue
 		}
-		if !p.decidedAt.IsZero() && now.Sub(p.decidedAt) < e.cfg.Cooldown {
+		if e.inCooldown(p, now) {
 			p.roundAt = -1
-			continue // one advisory per flow and cool-down
+			continue
 		}
 		if p.roundAt < 0 {
-			p.roundAt = e.windowOf(now)
+			p.roundAt = running
 		}
 		need = true
 		if !e.degraded(p) || *budget == 0 {
 			continue
 		}
-		if adv, ok := e.decide(rn, pair, p, idx, now, noisy); ok {
-			out.Advisories = append(out.Advisories, adv)
+		if summary == nil {
+			summary = e.summarize(paths, idx)
+		}
+		adv := e.advisory(rn, pair, p, summary, idx, now, noisy)
+		switch {
+		case adv.Advice == AdviceSteer:
+			e.emit(rn, &adv, out, budget)
+			// The cool-down holds for the flow and for the labels it was
+			// pointed to. A consumer that follows the advice reconnects on
+			// one of them; the engine then sees a new flow, and without
+			// this it would advise the same connection again as soon as
+			// the new path looked degraded.
 			p.decidedAt = now
-			*budget--
+			for _, alt := range adv.Alternates {
+				if q := pair.paths[alt.FlowLabel]; q != nil {
+					q.decidedAt = now
+				}
+			}
+		case e.awaitsEvidence(pair, p, idx):
+			// Evidence that began when the flow was found degraded is not
+			// complete yet, or the destination waits for its turn.
+		case e.noneDue(pair, p, idx, now):
+			e.emit(rn, &adv, out, budget)
+			p.noneAt = now
 		}
 	}
-	return e.maintainCandidates(rn, pair, idx, need)
+	return e.maintainCandidates(rn, pair, idx, running, need)
 }
 
-// decide returns the advisory for flow p, degraded in each of the last
-// DegradedWindows windows up to idx, or false while the evidence about its
-// alternates may still arrive.
-func (e *Engine) decide(rn *rnicState, pair *pairState, p *pathState, idx int64, now time.Time, noisy bool) (Advisory, bool) {
-	sport := UDPSourcePort(p.label)
-	ev := Evidence{
-		WindowMs: e.cfg.Window.Milliseconds(),
-		Windows:  e.cfg.DegradedWindows,
-		// The windows are counted on the monotonic clock; subtracting the
-		// window's age from the wall clock of now keeps the timestamp right
-		// when the wall clock was stepped since the engine started.
-		UntilUnixMs: now.Add(-now.Sub(e.windowEnd(idx))).UnixMilli(),
+// emit numbers and counts an advisory and adds it to the output.
+func (e *Engine) emit(rn *rnicState, adv *Advisory, out *Output, budget *int) {
+	e.seq++
+	adv.Seq = e.seq
+	e.stats.countAdvisory(rn.device, adv.Source.Tor, adv.Destination.Tor, adv.Advice, adv.Reason)
+	out.Advisories = append(out.Advisories, *adv)
+	*budget--
+}
+
+// noneDue reports whether a "none" advisory for flow p is due: the flow went
+// through turnsBeforeNone turns of candidate probing (or, without candidate
+// probing, as many evidence periods) without a steer, and got no "none"
+// within the cool-down. A "none" starts no cool-down: the engine keeps
+// looking, and a steer follows as soon as it is justified.
+func (e *Engine) noneDue(pair *pairState, p *pathState, idx int64, now time.Time) bool {
+	if !p.noneAt.IsZero() && now.Sub(p.noneAt) < e.cfg.Cooldown {
+		return false
 	}
-	var alternates []Alternate
-	// ports holds the UDP source ports already taken: the flow's own and
-	// those of the alternates chosen so far.
-	ports := map[uint16]bool{sport: true}
-	for _, q := range pair.sortedPaths() {
-		if q == p || !e.measured(q) {
+	if e.candidatesExpected(pair) {
+		// The current turn ends with this window (see maintainCandidates).
+		return pair.turns+1 >= turnsBeforeNone
+	}
+	return idx >= p.roundAt+int64(turnsBeforeNone)*int64(e.cfg.DegradedWindows+1)
+}
+
+// candidatesExpected reports whether the destination gets candidate labels:
+// candidate probing is on and the path table has room for them.
+func (e *Engine) candidatesExpected(pair *pairState) bool {
+	return e.cfg.CandidateLabels > 0 && !pair.noRoom
+}
+
+// pairSummary is what the windows up to one evaluated window say about the
+// labels of one destination. It is computed once per destination and window
+// and shared by the destination's flows, so the work of a window grows with
+// the number of paths and not with its square.
+type pairSummary struct {
+	// Counts of the labels with a verdict in each of the last
+	// DegradedWindows windows: healthy in all of them, degraded in all of
+	// them, or neither.
+	measured, healthy, degraded, mixed int
+	// alts are the healthy labels that may be offered, one per UDP source
+	// port, lowest mean RTT first. Two labels with one port are one path on
+	// a fabric that hashes the 5-tuple. A label that was degraded within
+	// the cool-down is left out: offering it would send a consumer back to
+	// a path it was just told to leave.
+	alts []Alternate
+}
+
+func (e *Engine) summarize(paths []*pathState, idx int64) *pairSummary {
+	s := &pairSummary{}
+	ports := make(map[uint16]bool)
+	for _, q := range paths {
+		if !e.measured(q) {
 			continue
 		}
-		ev.MeasuredLabels++
+		s.measured++
 		switch {
 		case e.degraded(q):
-			ev.DegradedLabels++
+			s.degraded++
 		case !e.healthy(q):
-			ev.MixedLabels++
+			s.mixed++
 		default:
-			ev.HealthyLabels++
-			// A label with the UDP source port of the flow, or of an
-			// alternate already chosen, is the same path on a fabric that
-			// hashes the 5-tuple: it is no further alternate. A label that
-			// was degraded within the cool-down is not offered either:
-			// that would send a consumer back to a path it was just told
-			// to leave.
+			s.healthy++
 			port := UDPSourcePort(q.label)
 			if ports[port] || (q.lastDegraded >= 0 && idx-q.lastDegraded <= e.cooldownWins) {
 				continue
 			}
 			ports[port] = true
-			alternates = append(alternates, e.alternate(q, idx))
+			s.alts = append(s.alts, e.alternate(q, idx))
 		}
 	}
+	sort.SliceStable(s.alts, func(i, j int) bool {
+		if s.alts[i].RTTMeanNs != s.alts[j].RTTMeanNs {
+			return s.alts[i].RTTMeanNs < s.alts[j].RTTMeanNs
+		}
+		return s.alts[i].FlowLabel < s.alts[j].FlowLabel
+	})
+	return s
+}
 
+// advisory builds the advisory for flow p, which was degraded in each of the
+// last DegradedWindows windows up to idx: to steer when the evidence
+// justifies it, else "none" with the reason. Whether a "none" is published
+// is the caller's decision.
+func (e *Engine) advisory(rn *rnicState, pair *pairState, p *pathState, s *pairSummary, idx int64, now time.Time, noisy bool) Advisory {
+	port := UDPSourcePort(p.label)
+	eligible := 0
+	for i := range s.alts {
+		if s.alts[i].UDPSport != port {
+			eligible++
+		}
+	}
 	adv := Advisory{
-		Seq:        e.seq + 1,
 		TimeUnixMs: now.UnixMilli(),
 		Source:     Source{RdmaDevice: rn.device, GID: probe.FormatGID(rn.gid), Tor: probe.TorMetricLabel(rn.tor)},
 		Destination: Destination{
 			GID: probe.FormatGID(pair.dst), IP: pair.ip, Hostname: pair.hostname, Tor: probe.TorMetricLabel(pair.tor),
 		},
-		Flow:     e.flow(p, idx),
-		Evidence: ev,
+		Flow: e.flow(p, idx),
+		Evidence: Evidence{
+			WindowMs: e.cfg.Window.Milliseconds(),
+			Windows:  e.cfg.DegradedWindows,
+			// The windows are counted on the monotonic clock; subtracting
+			// the window's age from the wall clock of now keeps the
+			// timestamp right when the wall clock was stepped since the
+			// engine started.
+			UntilUnixMs: now.Add(-now.Sub(e.windowEnd(idx))).UnixMilli(),
+			// The flow itself is one of the measured, degraded labels.
+			MeasuredLabels: s.measured - 1,
+			HealthyLabels:  s.healthy,
+			DegradedLabels: s.degraded - 1,
+			MixedLabels:    s.mixed,
+		},
 	}
 	switch {
-	case len(alternates) >= e.cfg.MinHealthyAlternates && ev.MixedLabels == 0 && !noisy:
-		sort.SliceStable(alternates, func(i, j int) bool {
-			if alternates[i].RTTMeanNs != alternates[j].RTTMeanNs {
-				return alternates[i].RTTMeanNs < alternates[j].RTTMeanNs
-			}
-			return alternates[i].FlowLabel < alternates[j].FlowLabel
-		})
-		if len(alternates) > MaxAlternates {
-			alternates = alternates[:MaxAlternates]
-		}
-		adv.Advice, adv.Reason, adv.Alternates = AdviceSteer, ReasonHealthyAlternates, alternates
-	case e.awaitsEvidence(pair, p, idx):
-		return Advisory{}, false
-	case ev.MixedLabels > 0 || noisy:
+	case eligible >= e.cfg.MinHealthyAlternates && s.mixed == 0 && !noisy:
+		adv.Advice, adv.Reason = AdviceSteer, ReasonHealthyAlternates
+		adv.Alternates = offer(s.alts, p.label, port)
+	case s.mixed > 0 || noisy:
 		adv.Advice, adv.Reason = AdviceNone, ReasonNotPathSpecific
-	case ev.MeasuredLabels == 0:
+	case s.measured <= 1:
 		adv.Advice, adv.Reason = AdviceNone, ReasonNoAlternateEvidence
-	case ev.HealthyLabels == 0:
+	case s.healthy == 0:
 		adv.Advice, adv.Reason = AdviceNone, ReasonNoHealthyAlternate
 	default:
 		adv.Advice, adv.Reason = AdviceNone, ReasonTooFewHealthyAlternates
 	}
-	e.seq++
-	e.stats.countAdvisory(rn.device, adv.Source.Tor, adv.Destination.Tor, adv.Advice, adv.Reason)
-	return adv, true
+	return adv
+}
+
+// offer picks up to MaxAlternates of alts for the flow with the given label
+// and UDP source port. Every one of them is healthy. The pick starts at a
+// place that depends on the flow's label and goes round the list from
+// there, so the flows of a destination that are advised together get
+// different first alternates: a consumer that takes the first one does not
+// move every flow onto the same path.
+func offer(alts []Alternate, label uint32, port uint16) []Alternate {
+	n := len(alts)
+	if n == 0 {
+		return nil
+	}
+	out := make([]Alternate, 0, MaxAlternates)
+	// Fibonacci hashing: the high bits of the product depend on every bit
+	// of the label.
+	start := int((label * 2654435761) >> 12 % uint32(n))
+	for i := 0; i < n && len(out) < MaxAlternates; i++ {
+		if alt := alts[(start+i)%n]; alt.UDPSport != port {
+			out = append(out, alt)
+		}
+	}
+	return out
 }
 
 // awaitsEvidence reports whether the decision about flow p must still wait
@@ -826,13 +956,15 @@ func (e *Engine) decide(rn *rnicState, pair *pairState, p *pathState, idx int64,
 // evaluated. Evidence that starts during window w is complete for the
 // DegradedWindows windows after w; one more is allowed. w is the later of
 // the window in which the flow began to await a decision and the window in
-// which the destination got its candidate labels. A destination that has
-// not had its turn at candidate probing waits for it: the turns rotate (see
+// which the destination's current turn at candidate probing began. A
+// destination without a turn waits for one: the turns rotate (see
 // admitCandidates), so the wait is bounded by the destinations ahead of it.
+// A destination that can get no turn, because candidate probing is off or
+// the path table is full, waits for the cluster-monitoring probes only.
 func (e *Engine) awaitsEvidence(pair *pairState, p *pathState, idx int64) bool {
 	from := p.roundAt
-	if e.cfg.CandidateLabels > 0 {
-		if len(pair.candidates) == 0 {
+	if e.candidatesExpected(pair) {
+		if pair.admittedAt < 0 {
 			return true
 		}
 		from = max(from, pair.admittedAt)
@@ -900,42 +1032,99 @@ func (e *Engine) alternate(q *pathState, idx int64) Alternate {
 	}
 }
 
-// maintainCandidates withdraws a destination's candidate labels once no
-// flow has needed them for candidateReleaseWindows windows, and reports
-// whether the destination has a degraded flow awaiting a decision but no
-// candidate labels yet.
-func (e *Engine) maintainCandidates(rn *rnicState, pair *pairState, idx int64, need bool) bool {
+// maintainCandidates moves the destination's turn at candidate probing
+// forward after window idx and reports whether the destination wants a new
+// turn.
+//
+// A turn has two ends. The prober stops probing the turn's labels once it
+// has probed them for DegradedWindows full windows and one more, which
+// frees the turn's share of the probe budget for another destination. The
+// turn itself ends when those windows have been evaluated, Settle later;
+// until then its labels stay candidates, so that the late results of their
+// probes are counted. A turn that ends while a flow still awaits a decision
+// is followed by another, with new labels next to the ones that were
+// healthy.
+func (e *Engine) maintainCandidates(rn *rnicState, pair *pairState, idx, running int64, need bool) bool {
 	pair.suspect = need
-	if need {
-		pair.lastSuspect = idx
-		pair.idleWindows = 0
-		return len(pair.candidates) == 0 && e.cfg.CandidateLabels > 0
-	}
-	if len(pair.candidates) == 0 {
+	if !need {
+		// No flow needs a decision. End the episode after a few windows, so
+		// that one window without a verdict does not restart the evidence.
+		if pair.admittedAt >= 0 || pair.turns > 0 || len(pair.keep) > 0 {
+			if pair.idleWindows++; pair.idleWindows >= candidateReleaseWindows {
+				e.endTurn(rn, pair)
+				pair.turns, pair.keep = 0, nil
+			}
+		}
+		pair.noRoom = false
 		return false
 	}
-	if pair.idleWindows++; pair.idleWindows >= candidateReleaseWindows {
-		rn.candidatePaths -= len(pair.candidates)
-		pair.candidates = nil
-		rn.candidatesDirty = true
+	pair.lastSuspect = idx
+	pair.idleWindows = 0
+	if e.cfg.CandidateLabels == 0 {
+		return false
 	}
-	return false
+	if pair.admittedAt < 0 {
+		return true
+	}
+	span := int64(e.cfg.DegradedWindows) + 1
+	if pair.probing && running > pair.admittedAt+span {
+		e.stopProbing(rn, pair)
+	}
+	if idx < pair.admittedAt+span {
+		return false
+	}
+	// The turn's windows are evaluated and a flow still awaits a decision.
+	pair.keep = pair.keep[:0]
+	for _, label := range pair.candidates {
+		if q := pair.paths[label]; q != nil && e.healthy(q) {
+			pair.keep = append(pair.keep, label)
+		}
+	}
+	e.endTurn(rn, pair)
+	pair.turns++
+	return true
 }
 
-// admitCandidates gives candidate labels to the waiting destinations while
-// the RNIC's candidate budget lasts. Destinations that never had candidates
-// come first, then the ones that had them longest ago, so a budget smaller
-// than the demand rotates over the destinations instead of serving the same
-// ones.
+// stopProbing takes the destination's candidates off the prober's list.
+func (e *Engine) stopProbing(rn *rnicState, pair *pairState) {
+	if !pair.probing {
+		return
+	}
+	pair.probing = false
+	rn.candidatePaths -= len(pair.candidates)
+	rn.candidatesDirty = true
+}
+
+// endTurn ends the destination's current turn, if it has one. The paths of
+// its labels stay until they have been idle (see expire), so results of
+// their probes that are still on the way are counted.
+func (e *Engine) endTurn(rn *rnicState, pair *pairState) {
+	e.stopProbing(rn, pair)
+	pair.candidates = nil
+	pair.admittedAt = -1
+}
+
+// admitCandidates gives a turn at candidate probing to the waiting
+// destinations while the RNIC's candidate budget lasts. Destinations that
+// never had a turn come first, then the ones whose turn began longest ago,
+// so a budget smaller than the demand rotates over the destinations instead
+// of serving the same ones.
 func (e *Engine) admitCandidates(rn *rnicState, waiting []*pairState, idx, running int64) {
-	sort.SliceStable(waiting, func(i, j int) bool { return waiting[i].admittedAt < waiting[j].admittedAt })
+	sort.SliceStable(waiting, func(i, j int) bool { return waiting[i].lastTurnAt < waiting[j].lastTurnAt })
+	k := e.cfg.CandidateLabels
 	for _, pair := range waiting {
-		// A candidate that cannot be recorded is not probed: both the probe
-		// budget and the path bound must have room for the whole set.
-		if rn.candidatePaths+e.cfg.CandidateLabels > e.cfg.MaxCandidatePaths ||
-			e.nPaths+e.cfg.CandidateLabels > e.cfg.MaxPaths {
+		if rn.candidatePaths+k > e.cfg.MaxCandidatePaths {
+			// The probe budget is used up. The destinations that are left
+			// wait for their turn.
 			return
 		}
+		// A candidate that cannot be recorded is not probed: both path
+		// bounds must have room for the whole set.
+		if e.nPaths+k > e.cfg.MaxPaths || len(pair.paths)+k > maxPathsPerDestination {
+			pair.noRoom = true
+			continue
+		}
+		pair.noRoom = false
 		labels := e.pickCandidates(rn, pair, idx)
 		if len(labels) == 0 {
 			continue
@@ -943,21 +1132,33 @@ func (e *Engine) admitCandidates(rn *rnicState, waiting []*pairState, idx, runni
 		// The paths exist before the first probe is sent, so every result
 		// of a candidate probe finds its path, the late timeouts included.
 		for _, label := range labels {
-			e.newPath(pair, label, running)
+			if pair.paths[label] == nil {
+				e.newPath(pair, label, running)
+			}
 		}
-		pair.candidates = labels
-		pair.admittedAt = running
+		pair.candidates, pair.keep = labels, nil
+		pair.admittedAt, pair.lastTurnAt = running, running
+		pair.probing = true
 		rn.candidatePaths += len(labels)
 		rn.candidatesDirty = true
 	}
 }
 
-// pickCandidates chooses CandidateLabels flow labels for a destination:
+// pickCandidates chooses the CandidateLabels flow labels of a destination's
+// next turn. The labels of the last turn that were healthy are kept, so
+// that healthy alternates add up over the turns. The others are new:
 // non-zero, and each with a UDP source port that no tracked label of the
-// destination has, so every candidate is a path the agent does not measure
-// yet. The choice is a hash of the two RNICs and the window, so it differs
-// between episodes and a set that fell on bad paths is not chosen again.
+// destination has, so every new candidate is a path the agent does not
+// measure yet. The choice is a hash of the two RNICs and the window, so it
+// differs between turns and a set that fell on bad paths is not chosen
+// again.
 func (e *Engine) pickCandidates(rn *rnicState, pair *pairState, idx int64) []uint32 {
+	out := make([]uint32, 0, e.cfg.CandidateLabels)
+	for _, label := range pair.keep {
+		if pair.paths[label] != nil && len(out) < e.cfg.CandidateLabels {
+			out = append(out, label)
+		}
+	}
 	used := make(map[uint16]bool, len(pair.paths)+e.cfg.CandidateLabels)
 	for label := range pair.paths {
 		used[UDPSourcePort(label)] = true
@@ -970,7 +1171,6 @@ func (e *Engine) pickCandidates(rn *rnicState, pair *pairState, idx int64) []uin
 	h.Write(b[:])
 	state := h.Sum64()
 
-	out := make([]uint32, 0, e.cfg.CandidateLabels)
 	for tries := 0; len(out) < e.cfg.CandidateLabels && tries < 64*e.cfg.CandidateLabels; tries++ {
 		// splitmix64: a full-period generator, so the labels spread over
 		// the 20-bit space.
@@ -992,6 +1192,9 @@ func (e *Engine) pickCandidates(rn *rnicState, pair *pairState, idx int64) []uin
 func (rn *rnicState) candidateList() []Candidate {
 	out := []Candidate{}
 	for _, pair := range rn.sortedPairs() {
+		if !pair.probing {
+			continue
+		}
 		for _, label := range pair.candidates {
 			out = append(out, Candidate{
 				TargetGID: pair.dst, TargetQPN: pair.qpn, FlowLabel: label,
@@ -1009,20 +1212,22 @@ func (rn *rnicState) candidateList() []Candidate {
 // candidate, and, so that cluster-monitoring probes stay evidence for the
 // whole decision, for as long after the destination was last suspect. A
 // path that was degraded is kept through the cool-down, so that it is not
-// offered as an alternate when it is probed again.
+// offered as an alternate when it is probed again, and so is a path that is
+// in the cool-down of a steer, so that a flow that appears on it inherits
+// the cool-down.
 //
 // Dropping a path drops all of its state. A result that arrives afterwards
 // finds no path; if the label is tracked again, its statistics start with a
 // later window (see newPath), so no window ever mixes results from before
 // and after a gap.
-func (e *Engine) expire(rn *rnicState, idx int64) {
+func (e *Engine) expire(rn *rnicState, idx int64, now time.Time) {
 	for dst, pair := range rn.pairs {
 		suspectLately := pair.lastSuspect >= 0 && idx-pair.lastSuspect < e.ringLen
 		for label, p := range pair.paths {
 			if idx-p.lastSeen < e.ringLen || suspectLately || pair.isCandidate(label) {
 				continue
 			}
-			if p.lastDegraded >= 0 && idx-p.lastDegraded <= e.cooldownWins {
+			if (p.lastDegraded >= 0 && idx-p.lastDegraded <= e.cooldownWins) || e.inCooldown(p, now) {
 				continue
 			}
 			delete(pair.paths, label)

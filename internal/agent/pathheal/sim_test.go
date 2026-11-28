@@ -123,6 +123,10 @@ type sim struct {
 	// holes marks the windows of a local RNIC in which the engine did not
 	// get every result in time, so it cannot have judged them.
 	holes map[truthKey]bool
+	// first is, per path (the key's window is 0), the first window that
+	// began after the path's first probe. The engine has no verdict for an
+	// earlier window of the path.
+	first map[truthKey]int64
 
 	advisories []Advisory
 }
@@ -162,6 +166,7 @@ func newSim(t *testing.T, cfg Config) *sim {
 		candidates:      make(map[[16]byte][]Candidate),
 		truth:           make(map[truthKey]*truth),
 		holes:           make(map[truthKey]bool),
+		first:           make(map[truthKey]int64),
 	}
 }
 
@@ -274,6 +279,9 @@ func (s *sim) send(p simPath, at time.Duration) {
 		r.PinglistType = probe.PinglistInterTor
 	}
 
+	if _, seen := s.first[truthKey{src: p.src, dst: p.dst, label: p.label}]; !seen {
+		s.first[truthKey{src: p.src, dst: p.dst, label: p.label}] = info.window + 1
+	}
 	tr := s.truth[truthKey{p.src, p.dst, p.label, info.window}]
 	if tr == nil {
 		tr = &truth{}
@@ -408,7 +416,7 @@ func (s *sim) checkSteer(a Advisory) {
 			}
 		}
 		for w := last - cooldown; w <= last; w++ {
-			if s.holes[truthKey{src: src, window: w}] {
+			if s.holes[truthKey{src: src, window: w}] || w < s.first[truthKey{src: src, dst: dst, label: alt.FlowLabel}] {
 				continue // the engine had no verdict for this window
 			}
 			if s.trueVerdict(src, dst, alt.FlowLabel, w) == vDegraded {

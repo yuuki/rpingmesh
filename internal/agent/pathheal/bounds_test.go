@@ -151,15 +151,17 @@ func TestDestinationAtItsPathBound(t *testing.T) {
 
 // With a full path table the candidates of a degraded flow could be probed
 // but not recorded. The engine asks for none; the flow gets a "none" that
-// says there is no evidence on alternates, repeated once per cool-down.
+// names the full table as the reason, repeated once per cool-down. When the
+// table has room again, the flow gets its candidates and its steer.
 func TestCandidatesThatCannotBeRecordedAreNotProbed(t *testing.T) {
 	const m, bad = 8, 3
+	const others = 13 * time.Minute // how long the other flows live
 	cfg := defaultEngineConfig()
 	cfg.MaxPaths = 16 // the smallest value the configuration accepts
 	s := newSim(1, cfg)
 	dst := gid(20)
 	for k := 0; k < 15; k++ { // with the flow below, the table is full
-		s.flows = append(s.flows, &simFlow{dst: gid(byte(40 + k)), label: uint32(0x5000 + k)})
+		s.flows = append(s.flows, &simFlow{dst: gid(byte(40 + k)), label: uint32(0x5000 + k), to: others})
 	}
 	s.flows = append(s.flows, &simFlow{dst: dst, label: labelOnMember(m, bad, 0)})
 	s.fabric = func(p simProbe) simFate {
@@ -168,7 +170,7 @@ func TestCandidatesThatCannotBeRecordedAreNotProbed(t *testing.T) {
 		}
 		return simFate{rttNs: 20_000}
 	}
-	s.run(13 * time.Minute)
+	s.run(others)
 
 	if n := s.sent[kindCandidate]; n != 0 {
 		t.Errorf("%d candidate probes sent with a full path table", n)
@@ -180,11 +182,33 @@ func TestCandidatesThatCannotBeRecordedAreNotProbed(t *testing.T) {
 		t.Fatalf("advisories in 12 minutes of a black-holed flow: %v, want a none per cool-down", reasons(s.advisories))
 	}
 	for i, a := range s.advisories {
-		if a.Advice != pathheal.AdviceNone || a.Reason != pathheal.ReasonNoAlternateEvidence {
-			t.Errorf("advisory %d is %s/%s, want none/%s", i, a.Advice, a.Reason, pathheal.ReasonNoAlternateEvidence)
+		if a.Advice != pathheal.AdviceNone || a.Reason != pathheal.ReasonPathTableFull {
+			t.Errorf("advisory %d is %s/%s, want none/%s", i, a.Advice, a.Reason, pathheal.ReasonPathTableFull)
 		}
 		if i > 0 && s.advisoryAt[i]-s.advisoryAt[i-1] < cfg.Cooldown {
 			t.Errorf("advisories %d and %d are %v apart, less than the cool-down", i-1, i, s.advisoryAt[i]-s.advisoryAt[i-1])
+		}
+	}
+
+	// The other flows are gone. Their paths leave the table when the rings
+	// have turned over (100 s), and the flow gets what it lacked. A "none"
+	// that was due while the table was still full may come first.
+	before := len(s.advisories)
+	s.run(6 * time.Minute)
+	if s.sent[kindCandidate] == 0 {
+		t.Error("no candidate probe within 6 minutes of the other flows' end")
+	}
+	n := len(s.advisories)
+	if n == before || n > before+2 || (n == before+2 && s.advisories[before].Reason != pathheal.ReasonPathTableFull) {
+		t.Fatalf("advisories after the other flows' end: %v, want one steer, after at most one none/%s", reasons(s.advisories[before:]), pathheal.ReasonPathTableFull)
+	}
+	last, at := s.advisories[n-1], s.advisoryAt[n-1]-others
+	if last.Advice != pathheal.AdviceSteer || at > 5*time.Minute {
+		t.Errorf("the last advisory is %s/%s, %v after the other flows' end, want a steer within 5 minutes", last.Advice, last.Reason, at)
+	}
+	for _, alt := range last.Alternates {
+		if member(alt.FlowLabel, m) == bad {
+			t.Errorf("alternate %#x is on the failed member", alt.FlowLabel)
 		}
 	}
 }

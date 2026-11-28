@@ -37,6 +37,13 @@ const (
 	// destination RNIC, and with it the work one destination costs per
 	// window.
 	maxPathsPerDestination = 256
+
+	// maxRememberedPerDestination bounds the paths of one destination that
+	// are kept although nothing probes them any more, only because they
+	// were degraded lately or are in the cool-down of a steer (see expire).
+	// Without it a long cool-down, a flapping application or a rotating
+	// pinglist would let such paths pile up to the bound above.
+	maxRememberedPerDestination = 32
 )
 
 // Config holds the engine's settings. The agent derives it from the
@@ -194,9 +201,14 @@ type pathState struct {
 	trackFrom int64
 	// lastSeen is the newest window with a result of a traced flow or of a
 	// candidate probe. Cluster-monitoring probes do not move it: they go on
-	// whether or not the engine wants the path.
+	// whether or not the engine wants the path. lastFed is the newest
+	// window with a result of any kind.
 	lastSeen     int64
+	lastFed      int64
 	lastDegraded int64 // newest window judged degraded; -1 for none
+	// candidateOnly says that the engine made the path for a candidate
+	// label and no traced flow has used the label since.
+	candidateOnly bool
 
 	// Streaks of consecutive evaluated windows ending at the newest one.
 	healthyStreak  int
@@ -513,10 +525,14 @@ func (e *Engine) Observe(r *probe.ProbeResult) {
 	if (service || r.HealingCandidate) && idx > path.lastSeen {
 		path.lastSeen = idx
 	}
+	if idx > path.lastFed {
+		path.lastFed = idx
+	}
 
 	w := path.slotForWrite(idx)
 	if service {
 		w.service = true
+		path.candidateOnly = false
 		path.services = r.Services
 		// The newest probe by send time, not by arrival: the timeout of a
 		// probe sent to a responder that is gone arrives half a minute
@@ -559,7 +575,7 @@ func (e *Engine) newPath(pair *pairState, label uint32, seen int64) *pathState {
 	}
 	path := &pathState{
 		label: label, win: make([]winStats, e.ringLen),
-		trackFrom: e.windowOf(e.now) + 1, lastSeen: seen, lastDegraded: -1, roundAt: -1,
+		trackFrom: e.windowOf(e.now) + 1, lastSeen: seen, lastFed: seen, lastDegraded: -1, roundAt: -1,
 	}
 	for i := range path.win {
 		path.win[i].idx = -1
@@ -1048,6 +1064,8 @@ func (e *Engine) advisory(rn *rnicState, pair *pairState, p *pathState, s *pairS
 		adv.Alternates = offer(s.alts, p.label, port)
 	case s.mixed > 0 || noisy:
 		adv.Advice, adv.Reason = AdviceNone, ReasonNotPathSpecific
+	case s.measured <= 1 && pair.noRoom:
+		adv.Advice, adv.Reason = AdviceNone, ReasonPathTableFull
 	case s.measured <= 1:
 		adv.Advice, adv.Reason = AdviceNone, ReasonNoAlternateEvidence
 	case s.healthy == 0:
@@ -1190,7 +1208,6 @@ func (e *Engine) maintainCandidates(rn *rnicState, pair *pairState, idx, running
 				pair.turns, pair.keep = 0, nil
 			}
 		}
-		pair.noRoom = false
 		return false
 	}
 	pair.lastSuspect = idx
@@ -1247,19 +1264,22 @@ func (e *Engine) endTurn(rn *rnicState, pair *pairState) {
 func (e *Engine) admitCandidates(rn *rnicState, waiting []*pairState, idx, running int64) {
 	sort.SliceStable(waiting, func(i, j int) bool { return waiting[i].lastTurnAt < waiting[j].lastTurnAt })
 	k := e.cfg.CandidateLabels
+	budget := true
 	for _, pair := range waiting {
+		// A candidate that cannot be recorded is not probed: both path
+		// bounds must have room for the whole set. Whether they have is
+		// decided anew at every window for every destination that waits,
+		// so noRoom never outlives the lack of room.
+		pair.noRoom = e.nPaths+k > e.cfg.MaxPaths || len(pair.paths)+k > maxPathsPerDestination
+		if pair.noRoom || !budget {
+			continue
+		}
 		if rn.candidatePaths+k > e.cfg.MaxCandidatePaths {
 			// The probe budget is used up. The destinations that are left
 			// wait for their turn.
-			return
-		}
-		// A candidate that cannot be recorded is not probed: both path
-		// bounds must have room for the whole set.
-		if e.nPaths+k > e.cfg.MaxPaths || len(pair.paths)+k > maxPathsPerDestination {
-			pair.noRoom = true
+			budget = false
 			continue
 		}
-		pair.noRoom = false
 		labels := e.pickCandidates(rn, pair, idx)
 		if len(labels) == 0 {
 			continue
@@ -1268,7 +1288,9 @@ func (e *Engine) admitCandidates(rn *rnicState, waiting []*pairState, idx, runni
 		// of a candidate probe finds its path, the late timeouts included.
 		for _, label := range labels {
 			if pair.paths[label] == nil {
-				e.newPath(pair, label, running)
+				if p := e.newPath(pair, label, running); p != nil {
+					p.candidateOnly = true
+				}
 			}
 		}
 		pair.candidates, pair.keep = labels, nil
@@ -1351,36 +1373,78 @@ func (rn *rnicState) candidateList() []Candidate {
 }
 
 // expire drops the paths of rn that are no longer needed, and the
-// destinations left without a path. A path is kept while a traced flow or a
-// candidate probe used it within the windows the rings hold, while it is a
-// candidate, and, so that cluster-monitoring probes stay evidence for the
-// whole decision, for as long after the destination was last suspect. A
-// path that was degraded is kept through the cool-down, so that it is not
-// offered as an alternate when it is probed again, and so is a path that is
-// in the cool-down of a steer, so that a flow that appears on it inherits
-// the cool-down.
+// destinations left without a path.
+//
+// A path stays for one of these reasons:
+//
+//   - it is a label of the destination's running turn at candidate probing;
+//   - a traced flow or a candidate probe used it within the windows the
+//     rings hold;
+//   - a cluster-monitoring probe used it within those windows and a flow of
+//     the destination awaited a decision within them. Such probes go on
+//     whether or not the engine wants the path, so they keep it only while
+//     it can be evidence;
+//   - memory: it was degraded within the cool-down, so that it is not
+//     offered as an alternate when it is probed again, or it is in the
+//     cool-down of a steer, so that a flow that appears on it inherits the
+//     cool-down.
+//
+// Memory is bounded. A label that was only ever a candidate is not
+// remembered for having been degraded: nothing probes it again, and a
+// destination that cannot be steered draws four new ones every turn. Of the
+// other paths, a destination keeps at most maxRememberedPerDestination for
+// memory alone, the ones that were probed last. So the labels of an old
+// turn leave the table when the rings have turned over, however long the
+// flow waits, and the table has room for the next fault.
 //
 // Dropping a path drops all of its state. A result that arrives afterwards
 // finds no path; if the label is tracked again, its statistics start with a
 // later window (see newPath), so no window ever mixes results from before
 // and after a gap.
 func (e *Engine) expire(rn *rnicState, idx int64, now time.Time) {
+	var remembered []*pathState
 	for dst, pair := range rn.pairs {
 		suspectLately := pair.lastSuspect >= 0 && idx-pair.lastSuspect < e.ringLen
+		remembered = remembered[:0]
 		for label, p := range pair.paths {
-			if idx-p.lastSeen < e.ringLen || suspectLately || pair.isCandidate(label) {
-				continue
+			switch {
+			case pair.isCandidate(label), idx-p.lastSeen < e.ringLen:
+			case suspectLately && idx-p.lastFed < e.ringLen:
+			case e.remembers(p, idx, now):
+				remembered = append(remembered, p)
+			default:
+				e.dropPath(pair, label)
 			}
-			if (p.lastDegraded >= 0 && idx-p.lastDegraded <= e.cooldownWins) || e.inCooldown(p, now) {
-				continue
+		}
+		if len(remembered) > maxRememberedPerDestination {
+			sort.Slice(remembered, func(i, j int) bool {
+				if a, b := remembered[i].lastFed, remembered[j].lastFed; a != b {
+					return a > b
+				}
+				return remembered[i].label < remembered[j].label
+			})
+			for _, p := range remembered[maxRememberedPerDestination:] {
+				e.dropPath(pair, p.label)
 			}
-			delete(pair.paths, label)
-			e.nPaths--
 		}
 		if len(pair.paths) == 0 && len(pair.candidates) == 0 {
 			delete(rn.pairs, dst)
 		}
 	}
+}
+
+// remembers reports whether p, which nothing probes any more, is kept for
+// what the engine knows about it (see expire).
+func (e *Engine) remembers(p *pathState, idx int64, now time.Time) bool {
+	if e.inCooldown(p, now) {
+		return true
+	}
+	return !p.candidateOnly && p.lastDegraded >= 0 && idx-p.lastDegraded <= e.cooldownWins
+}
+
+func (e *Engine) dropPath(pair *pairState, label uint32) {
+	delete(pair.paths, label)
+	e.nPaths--
 }
 
 func (e *Engine) sortedRnics() []*rnicState {

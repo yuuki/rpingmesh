@@ -241,7 +241,8 @@ windows. The reason is what the evidence then shows:
 | Reason | The evidence |
 |--------|--------------|
 | `not_path_specific` | A measured label is mixed, or rule 3 holds: loss or delay is scattered |
-| `no_alternate_evidence` | No other label of the destination has a verdict in every window. Also when the path table has no room for candidate labels |
+| `no_alternate_evidence` | No other label of the destination has a verdict in every window |
+| `path_table_full` | The same, and the destination got no candidate labels because the path table had no room for them |
 | `no_healthy_alternate` | Other labels were measured and none is healthy: the destination, the source, or a link both share. A destination whose agent is stopped looks the same |
 | `too_few_healthy_alternates` | Fewer healthy labels than the configured minimum |
 
@@ -331,9 +332,12 @@ where the engine wants five.
 
 **No probe without a place for its result.** Candidates are requested only
 when the path table (`path_healing_max_paths`, and 256 labels per
-destination) has room for all of them. A destination that can get none for
-lack of room is decided on the evidence there is and gets
-`none`/`no_alternate_evidence`.
+destination) has room for all of them. Whether it has is decided anew at
+every window. A destination that can get none for lack of room is decided
+on the evidence there is; when that is no evidence at all, its `none` says
+`path_table_full`, and the outcome is counted under that name
+(`TestCandidatesThatCannotBeRecordedAreNotProbed`,
+`TestNoneNamesTheBoundOfTheDestination`).
 
 Candidate results are marked `ProbeResult.HealingCandidate`. The results
 fan-in gives them to the engine only. They never reach the metrics or the
@@ -558,12 +562,36 @@ as its socket does.
 
 - **Paths**: at most `path_healing_max_paths` (default 4096, at most
   65536), and at most 256 labels per destination, so that one destination
-  cannot use up the table or the time of a window. A path without results
-  of a flow or a candidate is dropped when the rings have turned over
-  (`windows + settle/window + 2` windows); a path that was degraded, or is
-  in the cool-down of a steer, is kept through the cool-down. Results for
-  paths beyond a bound are counted
+  cannot use up the table or the time of a window. Results for paths beyond
+  a bound are counted
   (`path_healing_results_dropped_total{reason="untracked"}`) and ignored.
+- **What keeps a path in the table** (`Engine.expire`). A path stays while
+  it is a label of the destination's running turn; while a traced flow or a
+  candidate probe used it within the windows the rings hold
+  (`windows + settle/window + 2`, 10 at the defaults); and, for a label
+  that only cluster-monitoring probes use, while those probes go on and a
+  flow of the destination awaited a decision within those windows. Beyond
+  that a path is kept only as memory, through the cool-down: a path that
+  was degraded (so that it is not offered when it is probed again) and a
+  path in the cool-down of a steer. Memory is bounded twice. A label that
+  was only ever a candidate is not remembered for having been degraded:
+  nothing probes it again. Of the other paths a destination keeps at most
+  32 for memory alone, the ones that were probed last
+  (`TestMemoryOfADestinationIsBounded`).
+
+  So the turns of a destination that cannot be steered replace their
+  labels. The version before this rule kept every path of a destination
+  for as long as a flow there awaited a decision: four more labels with
+  every turn, 256 for one destination after 1 h 40 min, and a full table
+  after 1 h 30 min with twenty destinations down, after which a new fault
+  elsewhere got no candidates. Now a destination that is down for three
+  hours holds its flow and at most 12 candidate labels (22 paths with nine
+  other flows on the host,
+  `TestPathTableStaysBoundedForADestinationThatIsDown`), twenty such
+  destinations hold at most 269 of the 4096 paths, and a flow to another
+  destination that loses one ECMP member of eight after 1 h 45 min of that
+  gets its steer after 2 min 55 s, as on a quiet host
+  (`TestNewFaultIsAdvisedAfterHoursOfAnOldOne`).
 - **Memory and time**, measured with one flow per destination and every
   probe lost, which is the worst case for both, on a shared four-core
   machine:
@@ -776,12 +804,15 @@ What follows is not validated, or known not to hold.
   every steer; flows advised together; a two-member fabric; partial loss; a
   mildly lossy member; loss that every path shares, in five patterns; a
   restart of the peer's agent in 252 timings; the delay for 1, 25, 100 and
-  190 destinations; the cost and the behaviour at the path bounds.
+  190 destinations; the cost and the behaviour at the path bounds; a
+  destination that is down for three hours, and a new fault after twenty
+  destinations were down for 1 h 45 min.
 - `rules_test.go`, `responder_test.go`: single rules with results fed by
   hand: the verdict of a window case by case, the runs of windows, rule 3,
   a result missing between two windows, the sequence wrap within a window,
   the budget of 128 advisories and their numbering, the order of the
-  alternates, the comparable responder, the requests to resolve.
+  alternates, the comparable responder, the requests to resolve, and what
+  keeps a path in the table and what drops it.
 - `event_test.go`, `fuzz_test.go`: golden bytes of every message type
   (`testdata/*.json`), field names, the limits, every string field cleaned
   and cut, the truncation mark, a message of an agent without the mark, the

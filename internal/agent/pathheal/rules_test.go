@@ -1104,3 +1104,272 @@ func TestHealthyCandidatesAreKeptForTheNextTurn(t *testing.T) {
 		t.Errorf("the steer's alternates %+v lack %#x, the label kept from the first turn", f.advs[0].Alternates, kept)
 	}
 }
+
+// What keeps a path in the table, and what drops it. The table is the
+// engine's memory bound, so every rule here has a test that fails when the
+// rule keeps more or less than it says.
+
+// The turns of a destination that cannot be steered replace their labels.
+// The labels of a turn that ended leave the table when the rings have
+// turned over, although a flow of the destination still awaits a decision:
+// keeping them for that long once filled the table (four labels per turn).
+func TestOldTurnsLeaveThePathTable(t *testing.T) {
+	f := newFeeder(t, testConfig())
+	most := 0
+	f.run(600, func(int64) { // 100 minutes: 256 labels piled up in that time
+		f.service(dst1, 0x111, 10)
+		f.candidates(10)
+		most = max(most, f.e.nPaths)
+	})
+	// The flow, the running turn's labels, and the labels of the turn
+	// before it, whose results the rings still hold.
+	if most > 1+2*4 {
+		t.Errorf("%d paths tracked at most, want the flow and the labels of two turns", most)
+	}
+	if f.candSets < 58 {
+		t.Errorf("%d candidate sets in 600 windows, want a turn every 10 windows for the whole time", f.candSets)
+	}
+	if len(f.advs) < 19 {
+		t.Errorf("%d advisories in 600 windows, want one per cool-down of 30 windows", len(f.advs))
+	}
+	for i, a := range f.advs {
+		if a.Advice != AdviceNone || a.Reason != ReasonNoHealthyAlternate {
+			t.Fatalf("advisory %d after window %d: %s/%s, want none/%s for the whole time", i, f.at[i], a.Advice, a.Reason, ReasonNoHealthyAlternate)
+		}
+	}
+}
+
+// A label that only cluster-monitoring probes use is tracked while a flow of
+// its destination awaits a decision and the probes go on: without a break,
+// so that its verdicts add up. It is dropped when the probes stop, and when
+// no flow awaits a decision any more, although the probes go on.
+func TestClusterMonitoringLabelIsTrackedWhileAFlowAwaitsADecision(t *testing.T) {
+	cfg := noCandidates()
+	cfg.MinHealthyAlternates = 3 // the labels below never justify a steer
+	f := newFeeder(t, cfg)
+	const flow, steady, rotated = 0x111, 0x777, 0x888
+	fill := func(w int64) {
+		lost := 0
+		if w >= 1 && w < 60 {
+			lost = 10
+		}
+		f.service(dst1, flow, lost)
+		f.probes(dst1, steady, kindPinglist, 10, 0, 20*time.Microsecond)
+		if w < 20 {
+			// The pinglist names another label for a while.
+			f.probes(dst1, rotated, kindPinglist, 10, 0, 20*time.Microsecond)
+		}
+	}
+	pair := func() *pairState { return f.e.rnics[srcA].pairs[dst1] }
+
+	f.run(19, fill)
+	first := pair().paths[steady]
+	if first == nil || pair().paths[rotated] == nil {
+		t.Fatalf("after 19 windows: paths %v; want both pinglist labels tracked", labelsOf(pair()))
+	}
+	f.run(41, fill) // up to window 59: the flow awaits its decision for 59 windows
+	p := pair().paths[steady]
+	if p != first {
+		t.Fatalf("the path of the steady label was dropped and made again while a flow awaited a decision")
+	}
+	if p.healthyStreak < 40 {
+		t.Errorf("the steady label has %d healthy windows in a row, want every window since it was tracked", p.healthyStreak)
+	}
+	if pair().paths[rotated] != nil {
+		t.Errorf("the label the pinglist left 40 windows ago is still tracked")
+	}
+
+	// The flow is healthy from window 60. That window is judged while
+	// window 65 runs; the rings have turned over ten windows later.
+	f.run(14, fill)
+	if pair().paths[steady] == nil {
+		t.Fatalf("the steady label was dropped before the rings had turned over")
+	}
+	f.run(6, fill)
+	if got := labelsOf(pair()); len(got) != 1 || got[0] != flow {
+		t.Errorf("20 windows after the flow recovered: paths %#x; want the flow alone, although the pinglist still probes label %#x", got, steady)
+	}
+}
+
+// Paths that nothing probes are remembered for what the engine knows about
+// them, at most 32 per destination: the ones that were degraded last.
+func TestMemoryOfADestinationIsBounded(t *testing.T) {
+	f := newFeeder(t, noCandidates())
+	const flows = 60
+	fill := func(w int64) {
+		f.service(dst1, 0x111, 0) // a flow that stays
+		for l := uint32(0); l < flows; l++ {
+			// Sixty flows fail and their application leaves: the first
+			// thirty after window 3, the others after window 5.
+			if w >= 1 && (w <= 3 || (w <= 5 && l >= flows/2)) {
+				f.service(dst1, 0x200+l, 10)
+			}
+		}
+	}
+	// Window 5 is judged while window 10 runs, and the rings hold ten
+	// windows: after window 22 the sixty paths are kept as memory alone.
+	f.run(22, fill)
+	pair := f.e.rnics[srcA].pairs[dst1]
+	if n := len(pair.paths); n != 1+maxRememberedPerDestination {
+		t.Fatalf("%d paths after the flows left, want the flow that stays and %d remembered", n, maxRememberedPerDestination)
+	}
+	for l := uint32(0); l < flows; l++ {
+		// The thirty that were degraded last, and of the others the two
+		// with the lowest labels.
+		want := l >= flows/2 || l < 2
+		if got := pair.paths[0x200+l] != nil; got != want {
+			t.Errorf("label %#x remembered: %v, want %v", 0x200+l, got, want)
+		}
+	}
+	// The memory ends with the cool-down of 30 windows.
+	f.run(30, fill)
+	if n := len(pair.paths); n != 1 {
+		t.Errorf("%d paths after the cool-down, want the flow that stays alone", n)
+	}
+}
+
+// A candidate label is not remembered for having been degraded, but a label
+// that a flow moved to is a flow's label from then on: when its path fails
+// and the flow leaves, the engine remembers it for the cool-down like any
+// other, also after the cool-down of the steer that named it.
+func TestCandidateLabelAFlowMovedToIsRemembered(t *testing.T) {
+	f := newFeeder(t, testConfig())
+	var moved uint32 // the alternate the application moved to
+	var since int64  // the first window of the flow on it
+	fill := func(w int64) {
+		f.service(dst1, 0x222, 0) // a flow that stays
+		switch {
+		case moved == 0:
+			lost := 0
+			if w >= 1 {
+				lost = 10
+			}
+			f.service(dst1, 0x111, lost)
+		case w < since+12:
+			f.service(dst1, moved, 10) // the new path fails too; then the flow leaves
+		}
+		f.candidates(0)
+	}
+	for len(f.advs) == 0 && f.window < 40 {
+		f.run(1, fill)
+	}
+	if len(f.advs) != 1 || f.advs[0].Advice != AdviceSteer {
+		t.Fatalf("advisories: %v; want one steer", f.outcomes())
+	}
+	for _, alt := range f.advs[0].Alternates {
+		if alt.Origin == OriginCandidate {
+			moved = alt.FlowLabel
+			break
+		}
+	}
+	if moved == 0 {
+		t.Fatalf("the steer names no candidate label: %+v", f.advs[0].Alternates)
+	}
+	since = f.window
+	pair := f.e.rnics[srcA].pairs[dst1]
+
+	// 36 windows later the cool-down of the steer (30 windows) is over and
+	// the label has been silent for longer than the rings hold. Its last
+	// degraded window, since+11, is 20 judged windows back.
+	f.run(36, fill)
+	if pair.paths[moved] == nil {
+		t.Fatalf("label %#x, degraded while a flow used it, is forgotten within the cool-down", moved)
+	}
+	// 30 windows after its last degraded window was judged, it is dropped.
+	f.run(12, fill)
+	if got := labelsOf(pair); len(got) != 1 || got[0] != 0x222 {
+		t.Errorf("after the cool-down: paths %#x; want the flow that stays alone", got)
+	}
+	if len(f.advs) != 1 {
+		t.Errorf("advisories: %v; want the one steer (the label the flow moved to is in its cool-down)", f.outcomes())
+	}
+}
+
+// A destination at its bound of labels gets no candidates, and its "none"
+// says so. Here 253 flows carry too little traffic to be judged.
+func TestNoneNamesTheBoundOfTheDestination(t *testing.T) {
+	f := newFeeder(t, testConfig())
+	f.run(40, func(int64) {
+		f.service(dst1, 0x111, 10)
+		for l := uint32(0); l < maxPathsPerDestination-3; l++ {
+			f.probes(dst1, 0x1000+l, kindService, 1, 0, 20*time.Microsecond)
+		}
+	})
+	if f.candSets != 0 {
+		t.Errorf("%d candidate sets for a destination without room for them", f.candSets)
+	}
+	if len(f.advs) == 0 {
+		t.Fatal("no advisory in 40 windows")
+	}
+	for i, a := range f.advs {
+		if a.Advice != AdviceNone || a.Reason != ReasonPathTableFull {
+			t.Errorf("advisory %d: %s/%s, want none/%s", i, a.Advice, a.Reason, ReasonPathTableFull)
+		}
+	}
+}
+
+// Whether a destination has room for candidates is decided for every
+// destination that waits for a turn, also for one that the probe budget
+// does not reach in this window: its "none" is not held back until the
+// budget would have reached it.
+func TestRoomIsDecidedForEveryWaitingDestination(t *testing.T) {
+	cfg := testConfig()
+	cfg.MaxCandidatePaths = 4 // the candidates of one destination
+	f := newFeeder(t, cfg)
+	const ahead = 5 // destinations with room; the turns go to them first
+	full := dst2
+	full[13] = ahead + 1
+	// 24 windows: the last one that is judged is window 18. The budget
+	// pays for one turn at a time, a turn's probes last five windows, and
+	// the first destination's "none" would come with window 21 at the
+	// earliest. So the budget reaches the destination without room only
+	// after the fifth turn has begun, while window 27 runs.
+	f.run(24, func(int64) {
+		for d := 1; d <= ahead; d++ {
+			dst := dst2
+			dst[13] = byte(d)
+			f.service(dst, 0x111, 10)
+		}
+		f.service(full, 0x111, 10)
+		for l := uint32(0); l < maxPathsPerDestination-3; l++ {
+			f.probes(full, 0x1000+l, kindService, 1, 0, 20*time.Microsecond)
+		}
+		f.candidates(10)
+	})
+	// The flows are degraded from window 1, found so while window 7 runs,
+	// and a destination without candidates waits twice N + 1 windows.
+	if got := f.outcomes(); len(got) != 1 || got[0] != "none/path_table_full after window 15" || f.advs[0].Destination.GID != probe.FormatGID(full) {
+		t.Errorf("advisories: %v; want one, for the destination without room, after window 15", got)
+	}
+}
+
+// The count of turns belongs to one episode. A flow that recovers and
+// fails again gets its "none" after two turns again, not after one.
+func TestTurnCountEndsWithTheEpisode(t *testing.T) {
+	f := newFeeder(t, testConfig())
+	const second = 100
+	f.run(second+40, func(w int64) {
+		lost := 0
+		if (w >= 1 && w < 30) || w >= second {
+			lost = 10
+		}
+		f.service(dst1, 0x111, lost)
+		f.candidates(10)
+	})
+	// See TestNoneComesAfterTwoTurns: 20 windows after the first degraded one.
+	want := []string{"none/no_healthy_alternate after window 21", fmt.Sprintf("none/no_healthy_alternate after window %d", second+20)}
+	if got := f.outcomes(); len(got) != 2 || got[0] != want[0] || got[1] != want[1] {
+		t.Errorf("advisories: %v; want %v", got, want)
+	}
+}
+
+func labelsOf(pair *pairState) []uint32 {
+	if pair == nil {
+		return nil
+	}
+	out := make([]uint32, 0, len(pair.paths))
+	for _, p := range pair.sortedPaths() {
+		out = append(out, p.label)
+	}
+	return out
+}

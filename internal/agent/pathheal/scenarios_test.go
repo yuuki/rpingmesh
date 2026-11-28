@@ -726,3 +726,109 @@ func TestAlternateOnAMildlyLossyMember(t *testing.T) {
 		t.Errorf("%d of %d steers name an alternate on a lossy member, more than 15%%", onLossy, steers)
 	}
 }
+
+// A destination that is down for hours, while the application keeps its
+// queue pair, is given one turn of candidate labels after the other. The
+// turns must replace labels, not pile them up: the first version of the
+// turns kept every path of a destination for as long as a flow there
+// awaited a decision, so the destination reached its bound of 256 labels
+// after 1 h 40 min, its candidate probing stopped, and its advisories
+// turned from "no healthy alternate" into "no alternate evidence".
+func TestPathTableStaysBoundedForADestinationThatIsDown(t *testing.T) {
+	t.Parallel() // simulated time only
+	s := newSim(1, defaultEngineConfig())
+	down := gid(20)
+	s.flows = append(s.flows, &simFlow{dst: down, label: 0x4321})
+	for k := 0; k < 9; k++ {
+		s.flows = append(s.flows, &simFlow{dst: gid(byte(30 + k)), label: uint32(0x5000 + k)})
+	}
+	s.fabric = func(p simProbe) simFate {
+		if p.dst == down && p.at >= 2*time.Minute {
+			return simFate{lost: true}
+		}
+		return simFate{rttNs: 20_000}
+	}
+	hours := 3
+	if brief() {
+		hours = 2 // the old growth reached the bound after 1 h 40 min
+	}
+	most := 0
+	for s.now < time.Duration(hours)*time.Hour {
+		before := s.sent[kindCandidate]
+		s.run(10 * time.Minute)
+		paths := s.eng.Stats().Devices["mlx5_0"].Paths
+		most = max(most, paths)
+		if s.now >= 20*time.Minute && s.sent[kindCandidate] == before {
+			t.Fatalf("t=%v: no candidate probe in the last 10 minutes; %d paths tracked", s.now, paths)
+		}
+	}
+	// Ten flows, the candidates of the running turn and of the one before.
+	t.Logf("most paths tracked in %d h: %d (10 flows)", hours, most)
+	if most > 30 {
+		t.Errorf("%d paths tracked for ten flows and one destination that is down, want at most 30", most)
+	}
+	if len(s.advisories) < hours*8 {
+		t.Errorf("%d advisories in %d h, want one per cool-down", len(s.advisories), hours)
+	}
+	for i, a := range s.advisories {
+		if a.Advice != pathheal.AdviceNone || a.Reason != pathheal.ReasonNoHealthyAlternate {
+			t.Fatalf("advisory %d at %v: %s/%s, want none/%s for the whole time", i, s.advisoryAt[i], a.Advice, a.Reason, pathheal.ReasonNoHealthyAlternate)
+		}
+	}
+}
+
+// After hours of an old fault the table has room for a new one. Twenty
+// destinations are down; an hour and three quarters later a flow to another
+// destination loses one ECMP member of eight. It gets its steer as it would
+// on a quiet host. With the first version of the turns the twenty
+// destinations had filled the table of 4096 paths after an hour and a half,
+// and the new flow got "no alternate evidence" for as long as it was
+// watched.
+func TestNewFaultIsAdvisedAfterHoursOfAnOldOne(t *testing.T) {
+	t.Parallel() // simulated time only
+	const m, bad, nDown = 8, 3, 20
+	s := newSim(2, defaultEngineConfig())
+	for d := 0; d < nDown; d++ {
+		g := gid(20)
+		g[13], g[14] = 9, byte(d)
+		s.flows = append(s.flows, &simFlow{dst: g, label: uint32(0x4000 + d)})
+	}
+	for k := 0; k < 9; k++ {
+		s.flows = append(s.flows, &simFlow{dst: gid(byte(30 + k)), label: uint32(0x5000 + k)})
+	}
+	victim := gid(99)
+	const victimFrom = time.Hour + 45*time.Minute
+	s.flows = append(s.flows, &simFlow{dst: victim, label: labelOnMember(m, bad, 0), from: victimFrom})
+	s.fabric = func(p simProbe) simFate {
+		if p.dst[13] == 9 && p.at >= 2*time.Minute {
+			return simFate{lost: true} // the rack is down
+		}
+		if p.dst == victim && member(p.label, m) == bad {
+			return simFate{lost: true}
+		}
+		return simFate{rttNs: 20_000}
+	}
+	var first *pathheal.Advisory
+	var firstAt time.Duration
+	s.onAdvisory = func(a pathheal.Advisory, at time.Duration) {
+		if first == nil && a.Destination.GID == "fe80:0000:0000:0000:0000:0000:0000:0063" {
+			first, firstAt = &a, at-victimFrom
+		}
+	}
+	most := 0
+	for s.now < victimFrom+6*time.Minute {
+		s.run(5 * time.Minute)
+		most = max(most, s.eng.Stats().Devices["mlx5_0"].Paths)
+	}
+	t.Logf("%d destinations down for 1 h 45 min: at most %d of 4096 paths tracked", nDown, most)
+	if most > 600 {
+		t.Errorf("%d paths tracked, want far fewer than the table holds", most)
+	}
+	if first == nil {
+		t.Fatal("no advisory for the new flow within 6 minutes")
+	}
+	t.Logf("the new flow's first advisory: %s/%s after %v", first.Advice, first.Reason, firstAt.Round(time.Second))
+	if first.Advice != pathheal.AdviceSteer || firstAt > 4*time.Minute {
+		t.Errorf("the new flow's first advisory is %s/%s after %v, want a steer within 4 minutes", first.Advice, first.Reason, firstAt)
+	}
+}

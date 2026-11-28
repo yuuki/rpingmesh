@@ -292,3 +292,115 @@ func TestService_DefaultAdvanceInterval(t *testing.T) {
 		t.Errorf("advance interval %v (default %v), want 1s", svc.interval, advanceInterval)
 	}
 }
+
+// fastConfig is an engine configuration with windows short enough for a
+// test that runs in real time.
+func fastConfig() Config {
+	return Config{
+		Window: 50 * time.Millisecond, Settle: 100 * time.Millisecond,
+		DegradedWindows: 2, MinProbes: 3, LossRatio: 0.1,
+		MinHealthyAlternates: 2, Cooldown: time.Hour,
+		CandidateLabels: 3, MaxCandidatePaths: 3, MaxPaths: 64,
+	}
+}
+
+// offerLostProbes offers the results of lost probes along one flow until
+// stop is closed.
+func offerLostProbes(svc *Service, stop <-chan struct{}) {
+	ticker := time.NewTicker(3 * time.Millisecond)
+	defer ticker.Stop()
+	for seq := uint64(1); ; seq++ {
+		select {
+		case <-stop:
+			return
+		case <-ticker.C:
+		}
+		svc.Offer(&probe.ProbeResult{
+			SequenceNum: seq, SourceGID: srcA, TargetGID: dst1, TargetQPN: 7, FlowLabel: 0x12345,
+			SourceRdmaDevice: "mlx5_0", PinglistType: probe.PinglistServiceTracing,
+			SentAt: time.Now(), FailureReason: probe.FailureTimeout,
+		})
+	}
+}
+
+// The engine's requests to resolve a destination again reach the sink the
+// agent set: here the destination of a flow whose probes are all lost.
+func TestService_ForwardsResolveRequests(t *testing.T) {
+	engine, err := New(fastConfig(), time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := NewService(engine, nil, nil)
+	got := make(chan ResolveRequest, 16)
+	svc.SetResolveSink(func(requests []ResolveRequest) {
+		for _, r := range requests {
+			select {
+			case got <- r:
+			default:
+			}
+		}
+	})
+	svc.SetAdvanceInterval(10 * time.Millisecond)
+	svc.Start(context.Background())
+	defer svc.Stop()
+	stop := make(chan struct{})
+	defer close(stop)
+	go offerLostProbes(svc, stop)
+
+	select {
+	case r := <-got:
+		if r.SourceGID != srcA || r.TargetGID != dst1 {
+			t.Errorf("request %+v, want the flow's local and remote RNIC", r)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("no request to resolve a destination that answers nothing")
+	}
+}
+
+// Stop returns only when the engine goroutine has ended. The agent closes
+// the socket and destroys the probers right after it, and a callback of the
+// engine that still ran would use them.
+func TestService_StopWaitsForTheEngine(t *testing.T) {
+	engine, err := New(fastConfig(), time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	// The engine hands over candidate labels when the flow is degraded;
+	// this receiver holds the engine goroutine until it is released.
+	svc := NewService(engine, nil, func([16]byte, []Candidate) {
+		once.Do(func() {
+			close(entered)
+			<-release
+		})
+	})
+	svc.SetAdvanceInterval(10 * time.Millisecond)
+	svc.Start(context.Background())
+	stop := make(chan struct{})
+	go offerLostProbes(svc, stop)
+	select {
+	case <-entered:
+	case <-time.After(20 * time.Second):
+		t.Fatal("the engine never handed over candidates")
+	}
+	close(stop)
+
+	stopped := make(chan struct{})
+	go func() {
+		svc.Stop()
+		close(stopped)
+	}()
+	select {
+	case <-stopped:
+		t.Fatal("Stop returned while the engine goroutine was in a callback")
+	case <-time.After(200 * time.Millisecond):
+	}
+	close(release)
+	select {
+	case <-stopped:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Stop did not return after the engine goroutine ended")
+	}
+}

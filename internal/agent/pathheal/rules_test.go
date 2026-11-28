@@ -539,8 +539,10 @@ func TestMeasuredNeedsEveryWindow(t *testing.T) {
 		f.service(dst1, 0x111, 10)
 		f.service(dst1, 0x222, 0)
 		f.service(dst1, 0x333, 0)
-		if w == 3 {
-			f.service(dst1, 0x444, 0) // probed in the third window only
+		// A label that appears in window 2. Its statistics begin with the
+		// window after that, so it has a verdict for window 3 only.
+		if w == 2 || w == 3 {
+			f.service(dst1, 0x444, 0)
 		}
 	})
 	if len(f.advs) != 1 || f.advs[0].Advice != AdviceSteer || f.at[0] != 3 {
@@ -549,6 +551,13 @@ func TestMeasuredNeedsEveryWindow(t *testing.T) {
 	a := f.advs[0]
 	if a.Evidence.MeasuredLabels != 2 || a.Evidence.HealthyLabels != 2 || a.Evidence.MixedLabels != 0 || len(a.Alternates) != 2 {
 		t.Errorf("evidence %+v with %d alternates; want the two labels that were probed in every window", a.Evidence, len(a.Alternates))
+	}
+	var w3 *winStats
+	for _, rn := range f.e.rnics {
+		w3 = rn.pairs[dst1].paths[0x444].slot(3)
+	}
+	if w3 == nil || w3.sent != 10 {
+		t.Fatalf("label 0x444 in window 3: %+v; the test needs it to have a verdict there", w3)
 	}
 }
 
@@ -773,33 +782,36 @@ func TestAdvisoryCause(t *testing.T) {
 // and with it the memory of the degraded windows, is kept that long.
 func TestDegradedLabelIsRememberedThroughTheCooldown(t *testing.T) {
 	f := newFeeder(t, noCandidates())
-	// 37 windows: the last one that is judged is window 32, the last of the
-	// label's cool-down.
-	f.run(37, func(w int64) {
-		// Label 0x999 is degraded in two windows, too few for an advisory
-		// of its own, then silent for longer than the rings hold, then
-		// back and healthy.
+	fill := func(w int64) {
+		// Label 0x999 is degraded in window 2 (window 1 only starts its
+		// path), too little for an advisory of its own. Then it is silent
+		// for longer than the rings hold, and comes back healthy.
 		switch {
 		case w == 1 || w == 2:
 			f.service(dst1, 0x999, 10)
-		case w >= 17:
+		case w >= 19:
 			f.service(dst1, 0x999, 0)
 		}
 		// The flow fails when the label is back.
 		lost := 0
-		if w >= 17 {
+		if w >= 19 {
 			lost = 10
 		}
 		f.service(dst1, 0x111, lost)
 		f.service(dst1, 0x222, 0)
-	})
-	// Two labels are healthy over the flow's degraded windows, but one of
-	// them was degraded in window 2, within the cool-down of 30 windows.
-	if len(f.advs) != 1 || f.advs[0].Advice != AdviceNone || f.advs[0].Reason != ReasonTooFewHealthyAlternates {
-		t.Fatalf("advisories: %v; want one none/%s", f.outcomes(), ReasonTooFewHealthyAlternates)
 	}
-	if ev := f.advs[0].Evidence; ev.HealthyLabels != 2 {
-		t.Errorf("evidence %+v: want both labels counted as healthy, and the one that was degraded not offered", ev)
+	// 37 windows: the last one that is judged is window 32, the last of
+	// the label's cool-down of 30 windows. Two labels are healthy over the
+	// flow's degraded windows, but one of them may not be offered yet, and
+	// a steer needs two.
+	f.run(37, fill)
+	if len(f.advs) != 0 {
+		t.Fatalf("advisories within the label's cool-down: %v; want none", f.outcomes())
+	}
+	// With window 33 the cool-down is over and the label is offered.
+	f.run(3, fill)
+	if len(f.advs) != 1 || f.advs[0].Advice != AdviceSteer || f.at[0] != 33 || len(f.advs[0].Alternates) != 2 {
+		t.Fatalf("advisories: %v; want one steer with two alternates after window 33", f.outcomes())
 	}
 }
 

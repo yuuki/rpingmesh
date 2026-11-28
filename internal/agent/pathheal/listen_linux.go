@@ -23,13 +23,20 @@ const listenBacklog = 16
 // connection attempt before listen(2) is refused, so no consumer is ever
 // accepted under the bits bind(2) derived from the process umask.
 func listenUnix(path string, mode os.FileMode) (net.Listener, error) {
+	return listenSocket(path, mode, unix.SOCK_STREAM)
+}
+
+// listenSocket is listenUnix for a socket type. The agent uses stream
+// sockets only; a test passes a type that cannot listen, to see that a
+// failure after bind(2) leaves no socket file behind.
+func listenSocket(path string, mode os.FileMode, sockType int) (net.Listener, error) {
 	if err := checkSocketDir(filepath.Dir(path)); err != nil {
 		return nil, err
 	}
 	if err := removeStaleSocket(path); err != nil {
 		return nil, err
 	}
-	fd, err := unix.Socket(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC|unix.SOCK_NONBLOCK, 0)
+	fd, err := unix.Socket(unix.AF_UNIX, sockType|unix.SOCK_CLOEXEC|unix.SOCK_NONBLOCK, 0)
 	if err != nil {
 		return nil, fmt.Errorf("create socket: %w", err)
 	}

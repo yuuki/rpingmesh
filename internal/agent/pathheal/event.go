@@ -103,7 +103,8 @@ type Hello struct {
 	AgentID    string `json:"agent_id"`
 	// WindowMs, DegradedWindows and CooldownMs are the engine's settings: an
 	// advisory rests on DegradedWindows consecutive windows of WindowMs, and
-	// the same flow gets at most one advisory per CooldownMs.
+	// after an advisory to steer the flow gets no further one for
+	// CooldownMs.
 	WindowMs        int64 `json:"window_ms"`
 	DegradedWindows int   `json:"degraded_windows"`
 	CooldownMs      int64 `json:"cooldown_ms"`

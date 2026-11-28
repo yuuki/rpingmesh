@@ -815,3 +815,27 @@ func TestPublisher_ReportsLeftOutLogLines(t *testing.T) {
 		t.Errorf("log: %s; want the first line to report 26 left-out lines, once", out.b.String())
 	}
 }
+
+// When a step after bind(2) fails, the socket file that bind created is
+// removed: a file nobody listens on would only be taken for the socket of a
+// dead agent at the next start. A datagram socket binds and cannot listen.
+func TestListen_FailureAfterBindLeavesNoFile(t *testing.T) {
+	path := filepath.Join(socketDir(t), "s.sock")
+	ln, err := listenSocket(path, 0o660, syscall.SOCK_DGRAM)
+	if err == nil {
+		ln.Close()
+		t.Fatal("a datagram socket listened")
+	}
+	if !strings.Contains(err.Error(), "listen on") {
+		t.Errorf("error = %v; want the failure of listen", err)
+	}
+	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the socket file is still there after the failure (err %v)", err)
+	}
+	// The path is free for a real listener.
+	p, err := Listen(path, 0o660, goldenHello())
+	if err != nil {
+		t.Fatalf("Listen after the failure: %v", err)
+	}
+	p.Close()
+}

@@ -1568,10 +1568,11 @@ in windows of `path_healing_window_sec`. When a window of a flow is
 degraded, the agent probes a few extra flow labels toward the same remote
 RNIC. When the flow stayed degraded for `path_healing_degraded_windows`
 windows, it publishes an advisory on a Unix socket as one line of JSON:
-`steer`, with the labels that were healthy over the same windows, or `none`,
-with the reason. A consumer (an NCCL net plugin, a host daemon) reads the
-socket. See [`docs/path-healing.md`](docs/path-healing.md) for the event
-format and how to write a consumer.
+`steer`, with labels that were healthy over the same windows, or, when two
+rounds of extra labels found none, `none`, with the reason. A consumer (an
+NCCL net plugin, a host daemon) reads the socket. See
+[`docs/path-healing.md`](docs/path-healing.md) for the event format and how
+to write a consumer.
 
 Four properties shape it:
 

@@ -14,7 +14,9 @@ service ControllerService {
     // ReportProbeAnalysis reports per-path, window-aggregated probe summaries
     // from an agent so the controller-side analyzer can detect SLO violations
     // and, when fault localization is enabled, name the component that the
-    // degraded paths of all agents share.
+    // degraded paths of all agents share. With the congestion analyzer
+    // enabled, the report also carries the delays of each path and the
+    // hardware congestion counters of the agent's RNICs.
     rpc ReportProbeAnalysis(ProbeAnalysisReport) returns (ProbeAnalysisAck);
     // GetTargetRnicInfo resolves the remote RNICs of the service flows an
     // agent traced (paper section 4.2.2) into probe targets: the agent knows
@@ -77,6 +79,12 @@ message AgentRegistrationResponse {
     // would mix service paths into the cluster evaluation, so an agent must
     // keep service results out of its analysis reports.
     bool service_path_summaries = 5;
+    // congestion_reports is true when the controller's congestion analyzer
+    // is enabled: it then reads PathSummary.delays and
+    // ProbeAnalysisReport.rnic_counters. A controller that predates the
+    // analyzer, or runs without it, leaves it false; an agent then sends
+    // neither and does not read its RNICs' hardware counters.
+    bool congestion_reports = 6;
 }
 
 // PinglistType determines what kind of pinglist to generate, and which
@@ -216,12 +224,86 @@ message PathSummary {
     // evaluates them against the service-network SLO thresholds, apart from
     // the cluster paths (TOR_MESH, INTER_TOR) of the same target RNIC.
     PinglistType pinglist_type  = 16;
+    // delays summarizes the three delays of the 6-timestamp protocol over
+    // the window. It is set only by an agent with congestion_report_enabled
+    // whose controller answered congestion_reports = true. Absent means
+    // unknown, never zero: an older agent, or an agent without the setting,
+    // sends no delays, and the congestion analyzer then has no evidence from
+    // this path.
+    PathDelays delays           = 17;
+}
+
+// PathDelays holds the medians of the three delays of the 6-timestamp
+// protocol over the probes of one path window. They are what the congestion
+// analyzer compares between paths: network_rtt is the time on the wire and
+// in switch queues (both directions), responder_delay the time between the
+// arrival of the probe at the target RNIC and the departure of its first
+// ACK (T4 - T3), prober_delay the time the probe and its ACKs spent on the
+// probing host ((T6 - T1) - (T5 - T2)).
+//
+// A median is the upper bound of the bucket that holds the middle probe, on
+// a ladder of 1, 1.5, 2, 3, 5 and 7.5 per decade from 1 microsecond to 10
+// seconds: at most 50% above the true median. A probe of 10 seconds or more
+// counts as 10 seconds.
+message PathDelays {
+    // samples is the number of probes the medians are taken from: the probes
+    // that returned all six timestamps and whose three delays are not
+    // negative. Unlike probe_success it includes the probes whose delays
+    // exceed the sanity bounds (they are counted in invalid_rtt_count): a
+    // responder that answers after more than a second is exactly what the
+    // congestion analyzer looks for. 0 means that no probe returned delays;
+    // the medians are then 0 and carry no information.
+    uint32 samples                = 1;
+    uint64 network_rtt_p50_ns     = 2;
+    uint64 responder_delay_p50_ns = 3;
+    uint64 prober_delay_p50_ns    = 4;
+}
+
+// RnicCounterDeltas carries the increments of one RNIC's hardware
+// congestion counters over one aggregation window, as read by the RNIC's
+// own agent (congestion_report_enabled). The window is the same aligned
+// window as that of the agent's path summaries.
+//
+// Every counter is optional, and an absent counter is unknown, never zero.
+// The agent leaves a counter out when it could not read it (no such
+// statistic on this driver, no netdev, no permission), when it has no
+// reading from the start of the window (the first window after the agent
+// started, or after a missed reading), or when the counter went backwards
+// (a reset or a wrap). A value that is present is a lower bound of the
+// events in the window.
+message RnicCounterDeltas {
+    string gid                  = 1;   // the RNIC (this agent)
+    string tor_id               = 2;   // the RNIC's ToR
+    uint64 window_start_unix_ns = 3;   // wall-clock start of the window
+    uint32 window_duration_ms   = 4;
+    // tx_pause_frames: pause frames (PFC or global) the RNIC sent. The RNIC
+    // sends them when its receive buffer fills: it could not take the
+    // traffic it was sent.
+    optional uint64 tx_pause_frames = 5;
+    // rx_pause_frames: pause frames the RNIC received from its switch, which
+    // stop it from sending.
+    optional uint64 rx_pause_frames = 6;
+    // np_cnp_sent: congestion notification packets the RNIC sent as the
+    // receiver of ECN-marked RoCE packets (notification point).
+    optional uint64 np_cnp_sent     = 7;
+    // rp_cnp_handled: congestion notification packets the RNIC handled as a
+    // sender (reaction point), slowing its flows down.
+    optional uint64 rp_cnp_handled  = 8;
+    // out_of_buffer: packets dropped because a queue pair had no receive
+    // buffer posted.
+    optional uint64 out_of_buffer   = 9;
 }
 
 // ProbeAnalysisReport is a batch of window summaries reported by one agent.
 message ProbeAnalysisReport {
     string agent_id = 1;
     repeated PathSummary summaries = 2;
+    // rnic_counters holds the hardware counter increments of this agent's
+    // RNICs for windows that ended since the previous report. Set only by an
+    // agent with congestion_report_enabled whose controller answered
+    // congestion_reports = true; older agents never set it, and a controller
+    // without the congestion analyzer ignores it.
+    repeated RnicCounterDeltas rnic_counters = 3;
 }
 
 // ProbeAnalysisAck acknowledges a ProbeAnalysisReport.

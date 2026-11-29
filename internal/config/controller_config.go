@@ -439,6 +439,29 @@ func databaseURIScheme(uri string) string {
 // PostgreSQL's password and the passphrase of its client key.
 var redactedQueryParams = []string{"password", "sslpassword"}
 
+// keywordValueSeparators are the bytes that can end a value of a
+// keyword/value connection string and so start another pair: the whitespace
+// of libpq and pgx, and the single quote that closes a quoted value.
+const keywordValueSeparators = " \t\n\v\f\r'"
+
+// isURIScheme reports whether s is a URI scheme as RFC 3986 defines it: a
+// letter followed by letters, digits, '+', '-' or '.'.
+func isURIScheme(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case 'a' <= c && c <= 'z', 'A' <= c && c <= 'Z':
+		case i > 0 && ('0' <= c && c <= '9' || c == '+' || c == '-' || c == '.'):
+		default:
+			return false
+		}
+	}
+	return true
+}
+
 // RedactDatabaseURI returns uri with its passwords replaced by "xxxxx", for
 // logs and error messages: the password of the user information and the
 // values of the password and sslpassword query parameters.
@@ -449,16 +472,42 @@ var redactedQueryParams = []string{"password", "sslpassword"}
 // passwords holding '#', '?' or ';', and would print them. When an '@' or a
 // '#' remains after the user information, the parsers may disagree on where
 // the password ends (an unescaped '/' in it, say), so only the scheme is
-// shown; of a string without a scheme, nothing is.
+// shown; of a string without a scheme, nothing is. The same holds when the
+// user information has a '?' and the string a '=': net/url starts the query
+// at that '?'.
+//
+// Two mistakes in writing a URI can print a secret that no parser reads as a
+// password, so only the scheme is shown for them too: a port that is not
+// decimal digits (postgres://rpm:s3cret, with "@host" forgotten), and a
+// password= or sslpassword= anywhere but as a query parameter, such as in the
+// path (postgres://db.example/rp;password=s3cret).
+//
+// A string can also read as a keyword/value connection string of libpq and
+// pgx (host=db.example password=s3cret), which has no scheme and in which
+// "://" can appear inside a value. Such a string either has no valid URI
+// scheme before its first "://" (the text there holds a '=' or a space), or
+// it separates its pairs with whitespace or a quoted value. So a string is
+// read as a URI only when the text before "://" is a URI scheme (RFC 3986)
+// and the string has no whitespace and no single quote, which a valid URI
+// does not hold unescaped; otherwise only a valid scheme is shown.
 func RedactDatabaseURI(uri string) string {
 	const mask = "xxxxx"
 	scheme, rest, ok := strings.Cut(uri, "://")
-	if !ok {
+	if !ok || !isURIScheme(scheme) {
 		return "(not shown)"
+	}
+	if strings.ContainsAny(rest, keywordValueSeparators) {
+		return scheme + "://(not shown)"
 	}
 	var b strings.Builder
 	b.WriteString(scheme + "://")
 	if i := strings.IndexAny(rest, "@/"); i >= 0 && rest[i] == '@' {
+		// net/url, which rqlite's client uses, ends the host at a '?': for
+		// it, a query starts inside the user information and runs over
+		// what follows, where a password=... parameter would be printed.
+		if strings.Contains(rest[:i], "?") && strings.Contains(rest, "=") {
+			return scheme + "://(not shown)"
+		}
 		user, _, hasPassword := strings.Cut(rest[:i], ":")
 		b.WriteString(user)
 		if hasPassword {
@@ -470,19 +519,94 @@ func RedactDatabaseURI(uri string) string {
 	if strings.ContainsAny(rest, "@#") {
 		return scheme + "://(not shown)"
 	}
+	// A password typed where a host belongs (postgres://rpm:s3cret, with
+	// "@host" forgotten) reads as an invalid port.
+	if authority, _, _ := strings.Cut(rest, "/"); !validHostList(strings.SplitN(authority, "?", 2)[0]) {
+		return scheme + "://(not shown)"
+	}
 	base, query, hasQuery := strings.Cut(rest, "?")
 	b.WriteString(base)
-	if !hasQuery {
-		return b.String()
+	if hasQuery {
+		params := strings.Split(query, "&")
+		for i, param := range params {
+			rawKey, _, _ := strings.Cut(param, "=")
+			key, err := url.QueryUnescape(rawKey)
+			if err != nil || slices.ContainsFunc(redactedQueryParams, func(secret string) bool { return strings.EqualFold(key, secret) }) {
+				params[i] = rawKey + "=" + mask
+			}
+		}
+		b.WriteString("?" + strings.Join(params, "&"))
 	}
-	params := strings.Split(query, "&")
-	for i, param := range params {
-		rawKey, _, _ := strings.Cut(param, "=")
-		key, err := url.QueryUnescape(rawKey)
-		if err != nil || slices.ContainsFunc(redactedQueryParams, func(secret string) bool { return strings.EqualFold(key, secret) }) {
-			params[i] = rawKey + "=" + mask
+	redacted := b.String()
+	// A password=... written in a wrong place (in the path, after a ';', in
+	// a query value) is not a password for the parsers, but a person meant
+	// one: only the scheme is shown when any password= is not masked.
+	if hasUnmaskedPasswordKey(redacted, mask) {
+		return scheme + "://(not shown)"
+	}
+	return redacted
+}
+
+// hasUnmaskedPasswordKey reports whether s holds a "password=" (of any case,
+// so also "sslpassword=") that is not followed by mask and then a '&' or the
+// end of s, which is how RedactDatabaseURI writes a masked query parameter.
+func hasUnmaskedPasswordKey(s, mask string) bool {
+	const key = "password="
+	lower := asciiLower(s)
+	for i := strings.Index(lower, key); i >= 0; {
+		after := s[i+len(key):]
+		masked, ok := strings.CutPrefix(after, mask)
+		if !ok || (masked != "" && masked[0] != '&') {
+			return true
+		}
+		next := strings.Index(lower[i+1:], key)
+		if next < 0 {
+			break
+		}
+		i += 1 + next
+	}
+	return false
+}
+
+// asciiLower returns s with its ASCII letters lowered and every other byte
+// kept, so that an index into the result is an index into s. strings.ToLower
+// is not used: it changes the length of invalid UTF-8 and of some letters.
+func asciiLower(s string) string {
+	b := []byte(s)
+	for i, c := range b {
+		if 'A' <= c && c <= 'Z' {
+			b[i] = c + 'a' - 'A'
 		}
 	}
-	b.WriteString("?" + strings.Join(params, "&"))
-	return b.String()
+	return string(b)
+}
+
+// validHostList reports whether hosts, the host list of a URI after its user
+// information, is a comma-separated list of hosts in which every port is
+// empty or decimal digits: a host name or an IPv4 address up to its first
+// ':', or an IPv6 address in brackets. A port of other text may be a
+// password whose "user:" and '@' were forgotten.
+func validHostList(hosts string) bool {
+	for _, host := range strings.Split(hosts, ",") {
+		port := ""
+		if strings.HasPrefix(host, "[") {
+			end := strings.IndexByte(host, ']')
+			if end < 0 {
+				return false
+			}
+			after := host[end+1:]
+			if after != "" && after[0] != ':' {
+				return false
+			}
+			port = strings.TrimPrefix(after, ":")
+		} else if _, p, ok := strings.Cut(host, ":"); ok {
+			port = p
+		}
+		for i := 0; i < len(port); i++ {
+			if port[i] < '0' || port[i] > '9' {
+				return false
+			}
+		}
+	}
+	return true
 }

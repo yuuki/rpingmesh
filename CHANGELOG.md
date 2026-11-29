@@ -17,6 +17,16 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- The controller no longer shows a database password in its startup log or
+  its errors for a `database_uri` that libpq and pgx would read as a
+  keyword/value connection string (`host=db.example options=-cx://y
+  password=...`), which the controller rejects, or in which net/url starts
+  the query in the user information (`http://rqlite.example?@x&password=...`).
+  Of such a string only the scheme is shown now, as it is when a port is not
+  decimal digits (`postgres://rpm:...` with `@host` forgotten) or when a
+  `password=` is written outside the query parameters
+  (`postgres://db.example/rp;password=...`). Other URIs are shown as before,
+  with their passwords masked.
 - `PATENTS.md` no longer says that eBPF-based service tracing is not
   implemented; it shipped in 0.9.0. Only topology-aware fault localization
   remains unimplemented.

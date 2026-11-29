@@ -1467,6 +1467,92 @@ func TestReasonWithoutRoomForCandidates(t *testing.T) {
 	}
 }
 
+// The candidates of a destination need room for the whole set, in the table
+// and under the destination's bound of labels. A set that fits exactly is
+// admitted.
+func TestRoomForCandidatesAtTheBorder(t *testing.T) {
+	tests := []struct {
+		name     string
+		maxPaths int
+		others   int // healthy flows to other destinations
+		sameDst  int // flows to the same destination with too few probes to be judged
+		want     bool
+	}{
+		{"the set fills the table exactly", 16, 11, 0, true}, // 1 + 11 + 4 = 16
+		{"one path too many in the table", 16, 12, 0, false},
+		{"the set fills the destination's bound exactly", 4096, 0, maxPathsPerDestination - 5, true}, // 1 + 251 + 4 = 256
+		{"one label too many toward the destination", 4096, 0, maxPathsPerDestination - 4, false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := testConfig()
+			cfg.MaxPaths = tc.maxPaths
+			f := newFeeder(t, cfg)
+			f.run(22, func(int64) { // the last window that is judged is window 16
+				f.service(dst1, 0x111, 10)
+				for d := 0; d < tc.others; d++ {
+					other := dst2
+					other[13] = byte(d + 1)
+					f.service(other, 0x111, 0)
+				}
+				for l := 0; l < tc.sameDst; l++ {
+					f.probes(dst1, uint32(0x1000+l), kindService, 1, 0, 20*time.Microsecond)
+				}
+				f.candidates(0)
+			})
+			want := AdviceNone + "/" + ReasonPathTableFull
+			if tc.want {
+				want = AdviceSteer + "/" + ReasonHealthyAlternates
+			}
+			if (f.candSets > 0) != tc.want || len(f.advs) != 1 || f.advs[0].Advice+"/"+f.advs[0].Reason != want {
+				t.Errorf("%d candidate sets, advisories %v; want candidates: %v, and one %s", f.candSets, f.outcomes(), tc.want, want)
+			}
+		})
+	}
+}
+
+// A path stays for as many windows as the rings hold after its last probe:
+// ten at these settings. A flow that pauses for less (its queue pair is
+// closed and opened again with the same label) keeps its path, so its first
+// window after the pause counts, and it is an alternate in the three
+// windows that justify the steer. After a longer pause the label is a new
+// path, whose statistics begin with the window after its first probe, and
+// the steer comes one window later.
+//
+// The flow's last probe before the pause is in window 5. Window 15 is the
+// first one after which the path is dropped, and it is judged when window 21
+// begins. So the path is still there for a probe in window 20 and gone for
+// one in window 21.
+func TestPathOfAFlowSurvivesAPause(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		back int64 // the window in which the paused flow is back and the other fails
+		want int64 // the window after which the steer comes
+	}{
+		{"back in the last window before the path is dropped", 20, 22},
+		{"back one window later", 21, 24},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFeeder(t, noCandidates())
+			f.run(int(tc.back)+10, func(w int64) {
+				lost := 0
+				if w >= tc.back {
+					lost = 10
+				}
+				f.service(dst1, 0x111, lost)
+				if w <= 5 || w >= tc.back {
+					f.service(dst1, 0x222, 0)
+				}
+				f.service(dst1, 0x333, 0)
+			})
+			want := fmt.Sprintf("steer/healthy_alternates after window %d", tc.want)
+			if got := f.outcomes(); len(got) != 1 || got[0] != want || len(f.advs[0].Alternates) != 2 {
+				t.Errorf("advisories: %v; want one, %q, with the flow that paused as one of two alternates", got, want)
+			}
+		})
+	}
+}
+
 // Whether a destination has room for candidates is decided for every
 // destination that waits for a turn, also for one that the probe budget
 // does not reach in this window: its "none" is not held back until the

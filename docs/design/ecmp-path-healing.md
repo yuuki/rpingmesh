@@ -398,9 +398,11 @@ pinglist labels, or said `none` for every flow of the restarted peer.
   starts anew when a probe of a flow is answered again (or the timeouts
   ended ten windows ago), not when another label is answered.
 
-  A fault of one ECMP member therefore costs one request per destination:
-  until a candidate answers, nothing tells it from a silent responder.
-  Measured with flows that nobody moves for two hours
+  An ECMP member that loses every probe therefore costs at most one
+  request per destination, on a fabric with eight members and while the
+  candidate rate pays for all destinations at once: until a candidate
+  answers, nothing tells the fault from a silent responder. Measured with
+  flows that nobody moves for two hours
   (`TestMemberFailureCostsOneRequestToResolve`):
 
   | Destinations behind the failed member | Requests in 2 h | Controller calls in 2 h |
@@ -423,6 +425,37 @@ pinglist labels, or said `none` for every flow of the restarted peer.
   asks with the next candidate turn or cluster-monitoring probe that goes
   unanswered, not at once; the refresh every
   `pinglist_update_interval_sec` resolves the destination in any case.
+
+  The rule does not hold in three cases. The numbers are requests and
+  controller calls in two hours with flows that nobody moves; the periodic
+  refresh alone makes 24 controller calls in that time.
+
+  - **A member that loses almost every probe, not every one.** One
+    answered probe of the flow ends the run of windows without an answer
+    and starts the interval anew, so the next silence counts as a new one.
+
+    | Loss on the member | Destinations | Requests | Controller calls | Before this rule |
+    |--------------------|--------------|----------|------------------|------------------|
+    | 100 % | 1, 10, 50 | 1, 10, 76 | 1, 1, 3 | 57, 577, 2916 requests in 57, 93, 202 calls |
+    | 99.9 % | 10 | 529 | 340 | 698 in 357 |
+    | 99.9 % | 50 | 1111 | 500 | 3337 in 532 |
+    | 99 % | 10 | 16 | 15 | 16 in 15 |
+    | 99 % | 50 | 2220 | 619 | 2590 in 622 |
+    | 95 % | 50 | 49 | 46 | 49 in 46 |
+
+    Between 99 % and 99.9 % loss the rule saves requests and hardly any
+    controller calls: up to 26 times what the periodic refresh makes. At
+    95 % the flow's own answers show in most windows that the responder is
+    alive.
+  - **Candidate probing switched off** (`path_healing_candidate_labels: 0`).
+    Nothing but the flow is probed, so a member that loses every probe is a
+    silent responder for as long as the flow stays: 26 requests per
+    destination, in 26 controller calls for 1, 10 and 50 destinations, the
+    same as before this rule.
+  - **Few ECMP members.** With two members instead of eight, all four
+    candidates of a turn fall on the failed member once in 16 turns, and
+    every such turn asks again: 1.0 request per destination for one
+    destination, 1.3 to 2.1 for 10 to 40 (eight timings of the fault each).
 - **The destination's identity follows the probe that was sent last**, not
   the result that arrived last. The timeout of a probe to the old responder
   arrives half a minute after the answers of the new one and would bring
@@ -642,6 +675,29 @@ as its socket does.
   destination that loses one ECMP member of eight after 1 h 45 min of that
   gets its steer after 2 min 55 s, as on a quiet host
   (`TestNewFaultIsAdvisedAfterHoursOfAnOldOne`).
+
+  These figures are for destinations that are not on the cluster-monitoring
+  pinglist. A destination with a flow that awaits a decision also holds the
+  labels that the pinglist probes toward it, 64 at the defaults. A
+  destination that is down and on the pinglist holds about 77 paths, not
+  about 13:
+
+  | Destinations down and on the pinglist | Paths at most (of 4096) | A new fault elsewhere after 1 h 30 min |
+  |---------------------------------------|-------------------------|----------------------------------------|
+  | 1 | 91 | steer after 2 min 55 s |
+  | 20 | 1554 | steer after 2 min 55 s |
+  | 45 | 3339 | steer after 2 min 55 s |
+  | 60 | 4094 | `none`/`path_table_full` after 3 min 45 s, steer after 5 min 15 s |
+
+  So `path_healing_max_paths` needs about 80 paths for every pinglist
+  destination whose flows can await a decision at the same time; a host
+  that is down does so for as long as it is down. Those 64 paths buy
+  nothing at the default
+  rates: the pinglist sends 2 probes per second to a destination over 64
+  labels, so one label gets about 0.3 probes per window, where a verdict
+  needs 5. They are evidence only with fewer labels or a higher rate (see
+  the 5 and 13 labels at 10 probes per second under
+  [A restart of the peer's agent](#a-restart-of-the-peers-agent)).
 - **Memory and time**, measured with one flow per destination and every
   probe lost, which is the worst case for both, on a shared four-core
   machine (the slowest step of three runs):
@@ -813,6 +869,21 @@ What follows is not validated, or known not to hold.
   2 min 30 s in the same two cases, where it would get its advisory after
   1 min 10 s (its alternates are measured already). The length of the
   cool-down (`path_healing_cooldown_sec`) bounds the delay.
+- **The memory of degraded labels is capped at 32 per destination.** The
+  engine leaves a label out of the alternates when it was degraded within
+  the cool-down, for as long as it remembers the label. Of the paths that
+  nothing probes any more, a destination keeps the 32 that were probed
+  last; the others are forgotten when the rings have turned over, about
+  160 s after their last probe. A forgotten label that is probed again is
+  offered as soon as it was healthy for N windows. Measured: 40 or 64 flows
+  to one destination on a member that failed were steered and closed, and
+  the steer of a second fault named four of their labels 5 min 0 s after
+  the labels' own loss; with 32 or 33 flows, and before the cap existed, it
+  was 6 min 0 s. In 100 random two-hour scenarios with reused labels and
+  members that fail again and again, no alternate of 13,925 steers had lost
+  a probe in the evidence windows (13,990 before the cap: none either). The
+  alternates that had a degraded window within the cool-down before the
+  evidence were 255 of 48,698 with the cap and 185 of 48,852 before it.
 - **A `none` starts no cool-down.** A flow that cannot be steered (its
   destination is down) gets a `none` about every six minutes at the
   default cool-down, for as long
@@ -831,6 +902,13 @@ What follows is not validated, or known not to hold.
   unknown: usually one to two minutes, at most
   `pinglist_update_interval_sec`. A fault on a path to that destination in
   that time is not advised.
+- **Requests to resolve a destination repeat when a member loses almost
+  every probe.** One request per destination holds for a member that loses
+  every probe. A member that loses 99 % to 99.9 % of them cost 529 to 2220
+  requests and 340 to 619 controller calls in two hours for 10 and 50
+  destinations, where the periodic refresh makes 24 calls. The numbers,
+  and the cases without candidate probing and with two ECMP members, are
+  under [A restart of the peer's agent](#a-restart-of-the-peers-agent).
 - **A peer agent that restarts again and again suppresses the advice for
   its host.** Every restart makes the windows around it unknown. With the
   flow's ECMP member failed for an hour and the peer's agent restarting
@@ -941,6 +1019,12 @@ code and take several times as long under the detector.
   consumer that reconnects, a consumer that uses
   `mlx5dv_modify_qp_udp_sport`.
 - A shorter ACK wait for service and candidate probes, to cut the latency.
+- Track the cluster-monitoring labels of a destination only when their
+  rate can give a verdict: at the defaults they cost 64 paths per
+  destination that awaits a decision and give no evidence.
+- Do not start the interval of the requests to resolve anew for a single
+  answered probe of a flow, so that a member that loses almost every probe
+  costs as little as one that loses every probe.
 - A reference consumer for one real transport (an NCCL net plugin).
 - Let the tracer learn a DEVX port change, so the agent follows a moved
   queue pair.

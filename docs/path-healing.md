@@ -73,10 +73,10 @@ The ranges are checked only when the feature is enabled.
 | `path_healing_degraded_rtt_ns` | `500000` | Network RTT that degrades a window when at least half of its probes reach it. `0` disables the RTT criterion |
 | `path_healing_healthy_rtt_ns` | `250000` | Network RTT that no probe of a healthy window exceeds; at most the degraded RTT |
 | `path_healing_min_healthy_alternates` | `2` | Healthy alternates an advisory to steer names at least; 1 to 4 |
-| `path_healing_cooldown_sec` | `300` | After an advisory to steer, the flow and the labels it was offered get no further advisory for this time, so a consumer that followed is not steered again at once. A flow label that was degraded is not offered as an alternate for as long, and a `none` is repeated at most this often; 60 to 86400 |
+| `path_healing_cooldown_sec` | `300` | After an advisory to steer, the flow and the labels it was offered get no further advisory for this time, so a consumer that followed is not steered again at once. A flow label that was degraded is not offered as an alternate for as long (the agent remembers at most 32 such labels per remote RNIC once nothing probes them; beyond that an older one can be offered earlier), and a `none` is repeated at most this often; 60 to 86400 |
 | `path_healing_candidate_labels` | `4` | Extra flow labels the agent probes toward the remote RNIC of a degraded flow to find alternates; 0 to 16. `0` disables candidate probing; otherwise at least `path_healing_min_healthy_alternates` |
 | `path_healing_candidate_probe_rate_per_second` | `100` | Aggregate rate of the candidate probes per local RNIC; 1 to 10000 |
-| `path_healing_max_paths` | `4096` | Bound on the tracked paths (local RNIC, remote RNIC, flow label), about 1.5 KiB each; 16 to 65536. At most 256 labels are tracked per remote RNIC |
+| `path_healing_max_paths` | `4096` | Bound on the tracked paths (local RNIC, remote RNIC, flow label), about 1.5 KiB each; 16 to 65536. At most 256 labels are tracked per remote RNIC. A remote RNIC with a flow that cannot be steered (the host is down) holds about 13 paths, and about 77 when it is also on the cluster-monitoring pinglist, whose 64 labels are tracked then: allow 80 paths for every such remote RNIC that can be down at the same time (60 of them fill 4096) |
 
 Three values follow from the keys and from the prober:
 
@@ -115,8 +115,17 @@ A path has a verdict for a window only when
 - every probe toward its remote RNIC in that window went to the responder
   that answered last. After the agent on the remote host restarted, its
   responder has a new queue pair number; until every probe uses it, the
-  remote RNIC has no verdict, and the agent resolves it again at once
-  instead of waiting for `pinglist_update_interval_sec`.
+  remote RNIC has no verdict. The agent asks the controller for the new
+  number when it sees that the responder is silent, about a minute after
+  the restart, instead of waiting for `pinglist_update_interval_sec`.
+
+  There is one exception. While a flow sits on a failed ECMP member, its
+  probes are lost in any case, and the agent sees that the responder was
+  replaced only when a probe on another label goes unanswered. With the
+  flow still on the failed member, the agent asked 5 min 5 s after the
+  restart, and the periodic refresh had brought the new number 4 min 50 s
+  after it. When the flow was moved after the restart, the agent never
+  asked, and the periodic refresh repaired it.
 
 Otherwise the window is unknown. Unknown is neither healthy nor degraded.
 A probe counts for the window it was sent in, whenever its result arrives.

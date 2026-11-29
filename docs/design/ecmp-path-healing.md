@@ -241,8 +241,8 @@ windows. The reason is what the evidence then shows:
 | Reason | The evidence |
 |--------|--------------|
 | `not_path_specific` | A measured label is mixed, or rule 3 holds: loss or delay is scattered |
+| `path_table_full` | No label is mixed, and the destination got no candidate labels because the path table had no room for them. It takes the place of the three reasons below |
 | `no_alternate_evidence` | No other label of the destination has a verdict in every window |
-| `path_table_full` | The same, and the destination got no candidate labels because the path table had no room for them |
 | `no_healthy_alternate` | Other labels were measured and none is healthy: the destination, the source, or a link both share. A destination whose agent is stopped looks the same |
 | `too_few_healthy_alternates` | Fewer healthy labels than the configured minimum |
 
@@ -334,10 +334,19 @@ where the engine wants five.
 when the path table (`path_healing_max_paths`, and 256 labels per
 destination) has room for all of them. Whether it has is decided anew at
 every window. A destination that can get none for lack of room is decided
-on the evidence there is; when that is no evidence at all, its `none` says
-`path_table_full`, and the outcome is counted under that name
-(`TestCandidatesThatCannotBeRecordedAreNotProbed`,
-`TestNoneNamesTheBoundOfTheDestination`).
+on the evidence there is. A steer that the flows' own labels and the
+cluster-monitoring labels justify is given. When they justify none, the
+`none` says `path_table_full`, and the outcome is counted under that name:
+what a few labels show without candidates is no diagnosis. Two flows on
+one failed ECMP member are "no healthy alternate" on a fabric with seven
+healthy members, and that reason sends the reader to the destination host.
+The version before said `path_table_full` only when no other label was
+measured at all. Scattered loss stays `not_path_specific` without room,
+because no candidate would lift it
+(`TestReasonWithoutRoomForCandidates`,
+`TestCandidatesThatCannotBeRecordedAreNotProbed`,
+`TestNoneNamesTheBoundOfTheDestination`,
+`TestRoomForCandidatesAtTheBorder`).
 
 Candidate results are marked `ProbeResult.HealingCandidate`. The results
 fan-in gives them to the engine only. They never reach the metrics or the

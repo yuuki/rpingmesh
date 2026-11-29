@@ -287,7 +287,7 @@ type pairState struct {
 	// evaluated windows since a flow last needed candidates. noRoom is set
 	// while the destination can get no turn because the path table has no
 	// room for its candidates; its flows are then decided on the evidence
-	// there is.
+	// there is, and a "none" names the full table as its reason.
 	candidates  []uint32
 	admittedAt  int64
 	probing     bool
@@ -1116,8 +1116,15 @@ func (e *Engine) advisory(rn *rnicState, pair *pairState, p *pathState, s *pairS
 		adv.Advice, adv.Reason = AdviceSteer, ReasonHealthyAlternates
 		adv.Alternates = offer(s.alts, p.label, port)
 	case s.mixed > 0 || noisy:
+		// Scattered loss holds the steer back whatever the candidates
+		// would have shown, so it stays the reason without room for them.
 		adv.Advice, adv.Reason = AdviceNone, ReasonNotPathSpecific
-	case s.measured <= 1 && pair.noRoom:
+	case pair.noRoom:
+		// The flows' own labels and the cluster-monitoring labels do not
+		// justify a steer, and the candidates that could have were not
+		// probed. What those few labels show (none healthy, too few
+		// healthy) is no diagnosis: two flows on one failed ECMP member
+		// are "no healthy alternate" on a fabric with seven healthy ones.
 		adv.Advice, adv.Reason = AdviceNone, ReasonPathTableFull
 	case s.measured <= 1:
 		adv.Advice, adv.Reason = AdviceNone, ReasonNoAlternateEvidence

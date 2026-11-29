@@ -1380,6 +1380,93 @@ func TestNoneNamesTheBoundOfTheDestination(t *testing.T) {
 	}
 }
 
+// The reason of a "none" when the path table has no room for the candidate
+// labels of the destination. Without candidates, what the flows' own labels
+// show is no diagnosis: two flows on one failed ECMP member look like "no
+// healthy alternate", which reads as a fault of the destination, and a flow
+// next to one healthy flow looks like "too few healthy alternates". The
+// reason is the full table in both cases. With room the same evidence keeps
+// the reason it has, and with room and candidate probing the flow gets its
+// steer. A steer that the flows' own labels justify is given without room
+// as well, and scattered loss stays the reason, because no candidate would
+// lift it.
+func TestReasonWithoutRoomForCandidates(t *testing.T) {
+	const bad = 10 // every probe of the window lost
+	const (
+		steer      = AdviceSteer + "/" + ReasonHealthyAlternates
+		tableFull  = AdviceNone + "/" + ReasonPathTableFull
+		noEvidence = AdviceNone + "/" + ReasonNoAlternateEvidence
+		noHealthy  = AdviceNone + "/" + ReasonNoHealthyAlternate
+		tooFew     = AdviceNone + "/" + ReasonTooFewHealthyAlternates
+		scattered  = AdviceNone + "/" + ReasonNotPathSpecific
+	)
+	type flow struct {
+		label uint32
+		lost  int
+	}
+	tests := []struct {
+		name  string
+		flows []flow // toward the destination; the first is the degraded one
+		// The first advisory of the first flow: with a full table; with
+		// room but without candidate probing (the same evidence); with room
+		// and candidate labels that are healthy.
+		full, room, probing string
+	}{
+		{"the only flow", []flow{{0x111, bad}}, tableFull, noEvidence, steer},
+		{"two flows on the failed path", []flow{{0x111, bad}, {0x112, bad}}, tableFull, noHealthy, steer},
+		{"one flow on the failed path, one healthy", []flow{{0x111, bad}, {0x222, 0}}, tableFull, tooFew, steer},
+		{"one flow on the failed path, two healthy", []flow{{0x111, bad}, {0x222, 0}, {0x333, 0}}, steer, steer, steer},
+		{"one flow on the failed path, one with scattered loss", []flow{{0x111, bad}, {0x222, 1}}, scattered, scattered, scattered},
+	}
+	for _, tc := range tests {
+		for _, mode := range []string{"table full", "room, no candidate probing", "room and candidate probing"} {
+			cfg, want, candidates := testConfig(), tc.full, false
+			switch mode {
+			case "table full":
+				cfg.MaxPaths = 16
+			case "room, no candidate probing":
+				cfg, want = noCandidates(), tc.room
+			default:
+				want, candidates = tc.probing, true
+			}
+			t.Run(tc.name+": "+mode, func(t *testing.T) {
+				f := newFeeder(t, cfg)
+				// 30 windows: a "none" after two turns of candidates comes
+				// with window 21, which is judged while window 27 runs.
+				f.run(30, func(w int64) {
+					for _, fl := range tc.flows {
+						lost := fl.lost
+						if w < 1 {
+							lost = 0
+						}
+						f.service(dst1, fl.label, lost)
+					}
+					// Healthy flows to other destinations: with the flows
+					// above, the 16 paths that fill the smallest table.
+					for d := len(tc.flows); d < 16; d++ {
+						other := dst2
+						other[13] = byte(d)
+						f.service(other, 0x111, 0)
+					}
+					f.candidates(0)
+				})
+				if (f.candSets > 0) != candidates {
+					t.Errorf("%d candidate sets requested; want some: %v", f.candSets, candidates)
+				}
+				got := ""
+				for _, a := range f.advs {
+					if a.Flow.FlowLabel == tc.flows[0].label && got == "" {
+						got = a.Advice + "/" + a.Reason
+					}
+				}
+				if got != want {
+					t.Errorf("first advisory of the flow: %q, want %q (all: %v)", got, want, f.outcomes())
+				}
+			})
+		}
+	}
+}
+
 // Whether a destination has room for candidates is decided for every
 // destination that waits for a turn, also for one that the probe budget
 // does not reach in this window: its "none" is not held back until the

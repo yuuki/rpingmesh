@@ -62,10 +62,12 @@ const (
 	// ReasonNoAlternateEvidence: no other flow label to the destination has
 	// enough probes in the evaluated windows.
 	ReasonNoAlternateEvidence = "no_alternate_evidence"
-	// ReasonPathTableFull: as ReasonNoAlternateEvidence, and the agent could
-	// probe no candidate labels toward the destination because its path
-	// table had no room for them: path_healing_max_paths was reached, or
-	// the bound of labels per destination.
+	// ReasonPathTableFull: the labels that were measured do not justify a
+	// steer, and the agent could probe no candidate labels toward the
+	// destination because its path table had no room for them:
+	// path_healing_max_paths was reached, or the bound of labels per
+	// destination. The evidence counts say what was measured; they are no
+	// diagnosis of the fault.
 	ReasonPathTableFull = "path_table_full"
 	// ReasonNoHealthyAlternate: other flow labels were measured and none is
 	// healthy. The fault is then not one ECMP member: it is at the

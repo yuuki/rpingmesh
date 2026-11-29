@@ -191,7 +191,7 @@ build-dc-trace:
 # cmd/agent need the Cgo/RDMA build environment: use `make test-all` (Linux)
 # or `make test-e2e` / `make test-e2e-controller` for the Docker-based suites.
 PURE_GO_TEST_PKGS := ./internal/probe/... ./internal/config/... ./internal/telemetry/... \
-	./internal/lldp/... ./internal/logging/... ./internal/buildinfo/... \
+	./internal/lldp/... ./internal/logging/... ./internal/buildinfo/... ./internal/rnicstat/... \
 	./internal/controller/... ./internal/agent/controller_client/... \
 	./internal/agent/servicetrace/... ./cmd/controller/... ./proto/...
 

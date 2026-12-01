@@ -5,24 +5,24 @@ version: 'v0.0.3'
 workflows:
     '.github/workflows/claude.yml':
         - 'actions/checkout@v7.0.1'
-        - 'anthropics/claude-code-action@v1.0.269'
+        - 'anthropics/claude-code-action@v1.0.289'
     '.github/workflows/complexity.yml':
         - 'actions/checkout@v7.0.1'
         - 'k1low/octocov-action@v1.5.2'
         - 'moznion/cccc-action@v1.1.2'
     '.github/workflows/release.yml':
         - 'actions/checkout@v7.0.1'
-        - 'actions/setup-go@v7.0.0'
+        - 'actions/setup-go@v7.1.0'
         - 'docker/setup-buildx-action@v4.4.1'
         - 'mlugg/setup-zig@v2.2.1'
     '.github/workflows/security.yml':
         - 'actions/checkout@v7.0.1'
-        - 'actions/setup-go@v7.0.0'
-        - 'github/codeql-action@v4.39.3'
+        - 'actions/setup-go@v7.1.0'
+        - 'github/codeql-action@v4.39.4'
         - 'mlugg/setup-zig@v2.2.1'
     '.github/workflows/test.yml':
         - 'actions/checkout@v7.0.1'
-        - 'actions/setup-go@v7.0.0'
+        - 'actions/setup-go@v7.1.0'
         - 'actions/upload-artifact@v7.0.2'
         - 'docker/setup-buildx-action@v4.4.1'
         - 'golangci/golangci-lint-action@v9.3.0'
@@ -43,9 +43,9 @@ dependencies:
         commit: 'sha1-3a2844b7e9c422d3c10d287c895573f7108da1b3'
         owner_id: 44036562
         repo_id: 205262760
-    'actions/setup-go@v7.0.0':
-        ref: 'v7.0.0'
-        commit: 'sha1-b7ad1dad31e06c5925ef5d2fc7ad053ef454303e'
+    'actions/setup-go@v7.1.0':
+        ref: 'v7.1.0'
+        commit: 'sha1-d8cbb8045d7f43706b9177cceb36c1f91a6644d5'
         owner_id: 44036562
         repo_id: 192624594
     'actions/upload-artifact@v7.0.2':
@@ -53,9 +53,9 @@ dependencies:
         commit: 'sha1-cf430e030ddbb5b0abf93d22962f4752f3646cd9'
         owner_id: 44036562
         repo_id: 192625955
-    'anthropics/claude-code-action@v1.0.269':
-        ref: 'v1.0.269'
-        commit: 'sha1-61a9c274fa7110a66dfafc1bbbced03833eb25fe'
+    'anthropics/claude-code-action@v1.0.289':
+        ref: 'v1.0.289'
+        commit: 'sha1-eb56b6666facdbd501035f4a0269d8caee2e7a8b'
         owner_id: 76263028
         repo_id: 986421638
         uses:
@@ -65,9 +65,9 @@ dependencies:
         commit: 'sha1-f87e5991a6d7451dcb8d9637bfbc97413f497069'
         owner_id: 5429470
         repo_id: 288485773
-    'github/codeql-action@v4.39.3':
-        ref: 'v4.39.3'
-        commit: 'sha1-33d7b85da1a04171e211befe2c739303b9a4c066'
+    'github/codeql-action@v4.39.4':
+        ref: 'v4.39.4'
+        commit: 'sha1-1bd86f2fdb4b86187fa4059f16f31a3202acc9ea'
         owner_id: 9919
         repo_id: 259445878
     'golangci/golangci-lint-action@v9.3.0':

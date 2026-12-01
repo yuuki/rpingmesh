@@ -1,0 +1,1 @@
+{"schema":"rpingmesh.path_healing","version":1,"type":"hello","time_unix_ms":1764324000000,"agent_id":"node-a001","window_ms":10000,"degraded_windows":3,"cooldown_ms":300000,"truncated":false}

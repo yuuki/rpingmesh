@@ -298,6 +298,51 @@ type AgentConfig struct {
 	// prefixes and their service metric labels. Empty disables attribution.
 	ServiceTracingServiceLabels []ServiceLabelMapping `mapstructure:"service_tracing_service_labels"`
 
+	// PathHealingEnabled turns on ECMP path healing advice (requires
+	// ServiceTracingEnabled): the agent judges the path of every traced
+	// service flow per flow label and publishes an advisory on a local Unix
+	// socket when the flow's path is degraded, naming flow labels to the
+	// same remote RNIC that are healthy over the same windows. The agent
+	// only advises; the owner of the queue pair moves the flow. See
+	// internal/config/path_healing.go for the defaults and ranges of the
+	// keys below and docs/path-healing.md for the event format.
+	PathHealingEnabled bool `mapstructure:"path_healing_enabled"`
+	// PathHealingSocketPath is the Unix stream socket the events are served
+	// on, and PathHealingSocketMode its permission bits as an octal string.
+	// The socket's directory must belong to the agent's user or root and be
+	// writable by nobody else.
+	PathHealingSocketPath string `mapstructure:"path_healing_socket_path"`
+	PathHealingSocketMode string `mapstructure:"path_healing_socket_mode"`
+	// PathHealingWindowSec is the evaluation window, PathHealingDegradedWindows
+	// the number of consecutive windows a flow must be degraded (and its
+	// alternates healthy) before an advisory, and
+	// PathHealingMinProbesPerWindow the probes a path needs in a window for
+	// that window to count.
+	PathHealingWindowSec          uint32 `mapstructure:"path_healing_window_sec"`
+	PathHealingDegradedWindows    int    `mapstructure:"path_healing_degraded_windows"`
+	PathHealingMinProbesPerWindow int    `mapstructure:"path_healing_min_probes_per_window"`
+	// PathHealingLossRatioThreshold and PathHealingDegradedRTTNs define a
+	// degraded window; PathHealingHealthyRTTNs is the RTT no probe of a
+	// healthy window exceeds. A degraded RTT of 0 disables the RTT criterion.
+	PathHealingLossRatioThreshold float64 `mapstructure:"path_healing_loss_ratio_threshold"`
+	PathHealingDegradedRTTNs      uint64  `mapstructure:"path_healing_degraded_rtt_ns"`
+	PathHealingHealthyRTTNs       uint64  `mapstructure:"path_healing_healthy_rtt_ns"`
+	// PathHealingMinHealthyAlternates is the least number of healthy
+	// alternates an advisory to steer names.
+	PathHealingMinHealthyAlternates int `mapstructure:"path_healing_min_healthy_alternates"`
+	// PathHealingCooldownSec is the least time between two advisories for
+	// one flow, and how long a degraded flow label is not offered again.
+	PathHealingCooldownSec uint32 `mapstructure:"path_healing_cooldown_sec"`
+	// PathHealingCandidateLabels is the number of extra flow labels probed
+	// toward the remote RNIC of a degraded flow (0 disables candidate
+	// probing), and PathHealingCandidateProbeRatePerSecond the aggregate
+	// rate of those probes per local RNIC.
+	PathHealingCandidateLabels             int `mapstructure:"path_healing_candidate_labels"`
+	PathHealingCandidateProbeRatePerSecond int `mapstructure:"path_healing_candidate_probe_rate_per_second"`
+	// PathHealingMaxPaths bounds the paths (local RNIC, remote RNIC, flow
+	// label) the engine tracks.
+	PathHealingMaxPaths int `mapstructure:"path_healing_max_paths"`
+
 	// AnalysisReportEnabled turns on per-path window aggregation and reporting
 	// of PathSummary batches to the controller's analyzer via
 	// ReportProbeAnalysis. Reporting is best-effort and never blocks probing.
@@ -391,6 +436,20 @@ var agentKeys = []keySpec{
 	{key: "service_tracing_probe_rate_per_second", def: DefaultServiceTracingProbeRatePerSecond, help: "Aggregate service-tracing probe rate per RNIC, shared by all of its traced flows"},
 	{key: "service_tracing_probe_interval_ms", def: uint32(DefaultServiceTracingProbeIntervalMS), help: "Minimum interval in milliseconds between two passes over an RNIC's traced flows"},
 	{key: "service_tracing_service_labels", def: []ServiceLabelMapping{}, noFlag: true},
+	{key: "path_healing_enabled", def: DefaultPathHealingEnabled, help: "Publish ECMP path healing advisories for traced service flows on a local Unix socket (requires service-tracing-enabled)"},
+	{key: "path_healing_socket_path", def: DefaultPathHealingSocketPath, help: "Unix socket the path healing advisories are served on"},
+	{key: "path_healing_socket_mode", def: DefaultPathHealingSocketMode, help: "Permission bits of the path healing socket, as an octal string"},
+	{key: "path_healing_window_sec", def: uint32(DefaultPathHealingWindowSec), help: "Path healing evaluation window in seconds (5-300)"},
+	{key: "path_healing_degraded_windows", def: DefaultPathHealingDegradedWindows, help: "Consecutive windows a flow must be degraded, and its alternates healthy, before an advisory (2-10)"},
+	{key: "path_healing_min_probes_per_window", def: DefaultPathHealingMinProbesPerWindow, help: "Probes a path needs in a window for that window to count (3-1000)"},
+	{key: "path_healing_loss_ratio_threshold", def: DefaultPathHealingLossRatioThreshold, help: "Share of lost probes from which a window is degraded (with at least two lost)"},
+	{key: "path_healing_degraded_rtt_ns", def: uint64(DefaultPathHealingDegradedRTTNs), help: "Network RTT (ns) that degrades a window when at least half of its probes reach it (0 disables)"},
+	{key: "path_healing_healthy_rtt_ns", def: uint64(DefaultPathHealingHealthyRTTNs), help: "Network RTT (ns) no probe of a healthy window exceeds"},
+	{key: "path_healing_min_healthy_alternates", def: DefaultPathHealingMinHealthyAlternates, help: "Healthy alternate flow labels an advisory to steer needs (1-4)"},
+	{key: "path_healing_cooldown_sec", def: uint32(DefaultPathHealingCooldownSec), help: "Cool-down in seconds after an advisory to steer, for the flow and the labels it was offered (60-86400)"},
+	{key: "path_healing_candidate_labels", def: DefaultPathHealingCandidateLabels, help: "Extra flow labels probed toward the remote RNIC of a degraded flow (0 disables, at most 16)"},
+	{key: "path_healing_candidate_probe_rate_per_second", def: DefaultPathHealingCandidateProbeRatePerSecond, help: "Aggregate rate per RNIC of the path healing candidate probes"},
+	{key: "path_healing_max_paths", def: DefaultPathHealingMaxPaths, help: "Bound on the paths (local RNIC, remote RNIC, flow label) path healing tracks (16-65536)"},
 	{key: "analysis_report_enabled", def: true, help: "Enable per-path window aggregation and SLO reporting to the controller"},
 	{key: "analysis_window_sec", def: uint32(DefaultAnalysisWindowSec), help: "Per-path aggregation window length in seconds"},
 	{key: "tls_mode", def: TLSModeDisabled, help: "gRPC transport security mode for the controller connection (disabled|tls|mtls)"},
@@ -435,6 +494,12 @@ func LoadAgentConfig(configPath string, flags *pflag.FlagSet) (*AgentConfig, err
 
 	// Parsed strictly: a typo must not silently mean plaintext.
 	otlpTLSEnabled, err := strictBool(v, "otel_collector_tls_enabled")
+	if err != nil {
+		return nil, err
+	}
+
+	// Read as a string only: an unquoted YAML number would be ambiguous.
+	pathHealingSocketMode, err := pathHealingSocketMode(v)
 	if err != nil {
 		return nil, err
 	}
@@ -496,6 +561,22 @@ func LoadAgentConfig(configPath string, flags *pflag.FlagSet) (*AgentConfig, err
 		MaxProcs:                         v.GetInt("max_procs"),
 		ThrottleMemoryRatio:              v.GetFloat64("throttle_memory_ratio"),
 		ThrottleCPUPercent:               v.GetFloat64("throttle_cpu_percent"),
+
+		// ECMP path healing (see path_healing.go).
+		PathHealingEnabled:                     v.GetBool("path_healing_enabled"),
+		PathHealingSocketPath:                  v.GetString("path_healing_socket_path"),
+		PathHealingSocketMode:                  pathHealingSocketMode,
+		PathHealingWindowSec:                   v.GetUint32("path_healing_window_sec"),
+		PathHealingDegradedWindows:             v.GetInt("path_healing_degraded_windows"),
+		PathHealingMinProbesPerWindow:          v.GetInt("path_healing_min_probes_per_window"),
+		PathHealingLossRatioThreshold:          v.GetFloat64("path_healing_loss_ratio_threshold"),
+		PathHealingDegradedRTTNs:               v.GetUint64("path_healing_degraded_rtt_ns"),
+		PathHealingHealthyRTTNs:                v.GetUint64("path_healing_healthy_rtt_ns"),
+		PathHealingMinHealthyAlternates:        v.GetInt("path_healing_min_healthy_alternates"),
+		PathHealingCooldownSec:                 v.GetUint32("path_healing_cooldown_sec"),
+		PathHealingCandidateLabels:             v.GetInt("path_healing_candidate_labels"),
+		PathHealingCandidateProbeRatePerSecond: v.GetInt("path_healing_candidate_probe_rate_per_second"),
+		PathHealingMaxPaths:                    v.GetInt("path_healing_max_paths"),
 	}
 
 	if raw, ok := v.Get("service_tracing_service_labels").(string); ok {
@@ -552,6 +633,9 @@ func (c *AgentConfig) Validate() error {
 		return err
 	}
 	if err := c.validateServiceTracing(); err != nil {
+		return err
+	}
+	if err := c.validatePathHealing(); err != nil {
 		return err
 	}
 	if err := c.validateSelfProtection(); err != nil {

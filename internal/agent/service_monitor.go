@@ -35,6 +35,17 @@ const (
 	// is asked for again, so a peer whose agent registers after the flow
 	// opened is picked up well before the next full refresh.
 	serviceUnresolvedRetry = 60 * time.Second
+
+	// serviceResolveRequestDelay collects the requests of RequestResolve
+	// for this long before the remotes are resolved again, so that several
+	// requests cost one controller round trip and the round trips are at
+	// least this far apart.
+	serviceResolveRequestDelay = 2 * time.Second
+
+	// serviceResolveRequestMax bounds the remotes that wait for a requested
+	// resolution. Requests beyond it are dropped; the refresh interval
+	// resolves every remote anyway.
+	serviceResolveRequestMax = 4096
 )
 
 // serviceTargetResolver is the subset of the controller client the service
@@ -85,6 +96,9 @@ type serviceFlowKey struct {
 type resolvedTarget struct {
 	target     *controller_agent.PingTarget
 	resolvedAt time.Time
+	// stale is set by a request to resolve the GID again (RequestResolve).
+	// The target stays in use until the controller's next answer for it.
+	stale bool
 }
 
 type serviceDeviceState struct {
@@ -135,6 +149,15 @@ type ServiceMonitor struct {
 	// connection set changed; capacity 1 coalesces bursts.
 	changed chan struct{}
 
+	// resolveWanted holds the remote GIDs, per device name, that
+	// RequestResolve asked to resolve again; resolveNow tells the rebuild
+	// loop that there are some, and resolveDelay paces it.
+	resolveMu     sync.Mutex
+	resolveWanted map[string]map[[16]byte]struct{}
+	resolveCount  int
+	resolveNow    chan struct{}
+	resolveDelay  time.Duration
+
 	// procRoot is where process directories are looked up to reap the
 	// contexts of exited processes (see servicetrace.Table.ReapContexts).
 	procRoot        string
@@ -184,6 +207,9 @@ func NewServiceMonitor(
 		debounce:        serviceRebuildDebounce,
 		unresolvedRetry: serviceUnresolvedRetry,
 		changed:         make(chan struct{}, 1),
+		resolveWanted:   make(map[string]map[[16]byte]struct{}),
+		resolveNow:      make(chan struct{}, 1),
+		resolveDelay:    serviceResolveRequestDelay,
 		nowFn:           time.Now,
 		logger:          log.With().Str("component", "service_monitor").Logger(),
 	}
@@ -264,8 +290,64 @@ func (m *ServiceMonitor) signalChanged() {
 	}
 }
 
+// RequestResolve asks the monitor to resolve remoteGID, as probed from the
+// named local device, again soon instead of at the next refresh interval.
+// Path healing calls it when the probes along a traced flow are no longer
+// answered by the responder they are sent to: after a restart of the peer's
+// agent the responder has a new queue pair number, and until the flow's
+// target carries it every service probe to that peer times out.
+//
+// It never blocks and is safe for concurrent use. The current target stays
+// in use until the controller answers. A request for a device or a remote
+// the monitor has no target for does nothing.
+func (m *ServiceMonitor) RequestResolve(device string, remoteGID [16]byte) {
+	m.resolveMu.Lock()
+	wanted := m.resolveWanted[device]
+	_, known := wanted[remoteGID]
+	if !known && m.resolveCount < serviceResolveRequestMax {
+		if wanted == nil {
+			wanted = make(map[[16]byte]struct{})
+			m.resolveWanted[device] = wanted
+		}
+		wanted[remoteGID] = struct{}{}
+		m.resolveCount++
+	}
+	m.resolveMu.Unlock()
+	select {
+	case m.resolveNow <- struct{}{}:
+	default:
+	}
+}
+
+// markRequestedResolves marks the cached targets of the remotes that
+// RequestResolve named as stale, so that the next rebuild asks the
+// controller for them, and reports whether there is any.
+func (m *ServiceMonitor) markRequestedResolves() bool {
+	m.resolveMu.Lock()
+	wanted := m.resolveWanted
+	m.resolveWanted = make(map[string]map[[16]byte]struct{})
+	m.resolveCount = 0
+	m.resolveMu.Unlock()
+
+	marked := false
+	for device, gids := range wanted {
+		d := m.devices[device]
+		if d == nil {
+			continue
+		}
+		for gid := range gids {
+			if entry := d.cache[probe.FormatGID(gid)]; entry != nil && entry.target != nil {
+				entry.stale = true
+				marked = true
+			}
+		}
+	}
+	return marked
+}
+
 // run rebuilds the targets after a debounced change signal, on every refresh
-// interval, and, while some flows are unresolved, after every retry period.
+// interval, while some flows are unresolved after every retry period, and
+// shortly after a request to resolve a remote again.
 func (m *ServiceMonitor) run(ctx context.Context) {
 	defer m.wg.Done()
 	// Stop must interrupt a snapshot or controller RPC as well as the
@@ -313,6 +395,10 @@ func (m *ServiceMonitor) run(ctx context.Context) {
 		}
 	}
 
+	resolveTimer := time.NewTimer(time.Hour)
+	resolveTimer.Stop()
+	resolvePending := false
+
 	for {
 		select {
 		case <-m.stopCh:
@@ -332,6 +418,16 @@ func (m *ServiceMonitor) run(ctx context.Context) {
 			armRetry(m.rebuild(ctx, false))
 		case <-retry.C:
 			armRetry(m.rebuild(ctx, false))
+		case <-m.resolveNow:
+			if !resolvePending {
+				resolvePending = true
+				resolveTimer.Reset(m.resolveDelay)
+			}
+		case <-resolveTimer.C:
+			resolvePending = false
+			if m.markRequestedResolves() {
+				armRetry(m.rebuild(ctx, false))
+			}
 		case <-ticker.C:
 			startRefresh()
 			armRetry(m.rebuild(ctx, true))
@@ -598,9 +694,10 @@ func (m *ServiceMonitor) rebuildDevice(ctx context.Context, d *serviceDeviceStat
 
 // resolveFlows returns one SERVICE_TRACING target per flow whose remote GID
 // the controller resolved, plus the number of flows left unresolved. The
-// device's cache keeps earlier answers; GIDs with no answer, or with a
-// negative answer older than serviceUnresolvedRetry, are asked again, and
-// every GID is asked when resolveAll is set.
+// device's cache keeps earlier answers; GIDs with no answer, with a
+// negative answer older than serviceUnresolvedRetry, or marked stale by a
+// request to resolve them again are asked again, and every GID is asked when
+// resolveAll is set.
 func (m *ServiceMonitor) resolveFlows(ctx context.Context, d *serviceDeviceState, flows map[serviceFlowKey]int, resolveAll bool) ([]*controller_agent.PingTarget, int) {
 	now := m.nowFn()
 	wanted := make(map[string]struct{}, len(flows))
@@ -613,7 +710,7 @@ func (m *ServiceMonitor) resolveFlows(ctx context.Context, d *serviceDeviceState
 		wanted[gid] = struct{}{}
 		entry := d.cache[gid]
 		switch {
-		case resolveAll, entry == nil:
+		case resolveAll, entry == nil, entry.stale:
 			ask = append(ask, gid)
 		case entry.target == nil && now.Sub(entry.resolvedAt) >= m.unresolvedRetry:
 			ask = append(ask, gid)

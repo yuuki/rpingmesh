@@ -94,6 +94,19 @@ type ProbeResult struct {
 	// Services contains the bounded local service names sharing this flow,
 	// captured when sending. It is never reported to the controller.
 	Services []string
+	// SentAt is when the prober handed the probe to the send path. A lost
+	// probe is reported only when its ACK wait expires, tens of seconds
+	// later, so a consumer that compares paths over the same time windows
+	// (path healing) must place results by this time, not by their arrival.
+	// Zero when the emitter does not record it (test fakes).
+	SentAt time.Time
+	// HealingCandidate marks a probe the path-healing engine asked for: it
+	// went to the remote RNIC of a traced flow with a flow label no flow
+	// uses, to learn whether that label is a healthy alternate. Such a
+	// result measures neither the cluster nor the service network; it is
+	// consumed by the engine alone and never reaches the metrics or the
+	// analysis reports.
+	HealingCandidate bool
 }
 
 // UnspecifiedServiceLabel groups unresolved or unconfigured service identities.

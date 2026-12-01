@@ -109,8 +109,17 @@ type Agent struct {
 
 	// serviceMonitor turns traced application connections into service
 	// tracing targets; nil when service tracing is disabled or its eBPF
-	// tracer could not start (see createServiceTracing).
+	// tracer could not start (see createServiceTracing). openTracer starts
+	// that tracer; nil means servicetrace.Open, and tests replace it.
 	serviceMonitor *ServiceMonitor
+	openTracer     func() (serviceTracer, error)
+
+	// healing is the opt-in ECMP path healing advice (the engine and its
+	// event socket); nil when path_healing_enabled is false, when service
+	// tracing does not run or when the socket could not be created (see
+	// createPathHealing). It is set once, after the results fan-in was
+	// created, and the fan-in's goroutines read it for every result.
+	healing atomic.Pointer[pathHealing]
 
 	// metricsResultsActive records whether a metrics consumer will drain
 	// a.results. When false the fan-in never sends on it: a full channel
@@ -271,7 +280,7 @@ func (a *Agent) Initialize(ctx context.Context) error {
 	a.createResultsFanIn()
 	a.createAnalysisReporter()
 	a.createWatchdog()
-	a.createServiceTracing()
+	a.createServiceTracing(ctx)
 
 	if err := a.createResponders(); err != nil {
 		return err
@@ -824,18 +833,39 @@ func (a *Agent) createWatchdog() {
 		Msg("Self-protection watchdog created")
 }
 
-// createServiceTracing starts the eBPF tracer and creates the service
-// monitor that turns traced application connections into SERVICE_TRACING
-// targets for every prober, if service tracing is enabled. A tracer that
-// cannot start (no eBPF on this platform, no kernel BTF, missing CAP_BPF /
-// CAP_PERFMON, ib_uverbs not loaded) is logged and the agent continues
-// without service tracing, the way it continues without metrics. Requires
-// the probers, the gRPC client and the metrics collector.
-func (a *Agent) createServiceTracing() {
+// serviceTracer is the eBPF tracer as the agent uses it; satisfied by
+// *servicetrace.Tracer and by test fakes.
+type serviceTracer interface {
+	serviceEventSource
+	EnableKernelULP() error
+}
+
+// createServiceTracing creates service tracing and, on top of it, path
+// healing, if they are enabled. Path healing judges the probes that service
+// tracing sends and asks its monitor to resolve destinations again, so it
+// is created here, when it is known whether the tracer runs. ctx bounds the
+// path healing engine.
+func (a *Agent) createServiceTracing(ctx context.Context) {
 	if !a.cfg.ServiceTracingEnabled {
 		return
 	}
-	tracer, err := servicetrace.Open()
+	a.createServiceMonitor()
+	a.createPathHealing(ctx)
+}
+
+// createServiceMonitor starts the eBPF tracer and creates the service
+// monitor that turns traced application connections into SERVICE_TRACING
+// targets for every prober. A tracer that cannot start (no eBPF on this
+// platform, no kernel BTF, missing CAP_BPF / CAP_PERFMON, ib_uverbs not
+// loaded) is logged and the agent continues without service tracing, the
+// way it continues without metrics. Requires the probers, the gRPC client
+// and the metrics collector.
+func (a *Agent) createServiceMonitor() {
+	open := a.openTracer
+	if open == nil {
+		open = func() (serviceTracer, error) { return servicetrace.Open() }
+	}
+	tracer, err := open()
 	if err != nil {
 		a.logger.Warn().Err(err).
 			Msg("Service tracing is enabled but the eBPF tracer could not start; continuing without it")
@@ -1084,6 +1114,12 @@ func (a *Agent) Stop(ctx context.Context) {
 	if a.watchdog != nil {
 		a.watchdog.Stop()
 	}
+	// Path healing before the probers too: its engine hands them candidate
+	// targets. Closing its socket here tells consumers at once that advice
+	// has ended.
+	if healing := a.healing.Load(); healing != nil {
+		healing.stop()
+	}
 
 	// Destroy closes each prober's Results() channel, letting the fan-in
 	// goroutines finish once they drained any buffered values.
@@ -1271,13 +1307,7 @@ func (a *Agent) createMetricsCollector(ctx context.Context) {
 		Str("collector_addr", a.cfg.OtelCollectorAddr).
 		Bool("collector_tls", a.cfg.OtelCollectorTLSEnabled).
 		Msg("Creating metrics collector")
-	mc, err := telemetry.NewMetricsCollector(ctx, a.cfg.OTLPExporter(),
-		telemetry.WithTargetRnicLabels(targetRnicLabels(a.cfg)),
-		telemetry.WithCardinalityLimit(a.cfg.MetricsCardinalityLimit),
-		telemetry.WithProberDelayTargetTor(a.cfg.MetricsProberDelayTargetTor),
-		telemetry.WithResponderDelayTargetTor(a.cfg.MetricsResponderDelayTargetTor),
-		telemetry.WithServiceTracing(a.cfg.ServiceTracingEnabled),
-		telemetry.WithServiceLabels(serviceMetricLabels(a.cfg)))
+	mc, err := telemetry.NewMetricsCollector(ctx, a.cfg.OTLPExporter(), metricsCollectorOptions(a.cfg)...)
 	if err != nil {
 		a.logger.Warn().Err(err).
 			Msg("Failed to create metrics collector, continuing without metrics")
@@ -1299,6 +1329,21 @@ func (a *Agent) createMetricsCollector(ctx context.Context) {
 		"responder": func() telemetry.EventRingOccupancy { return takeRingOccupancy(a.responderRings()) },
 	}); err != nil {
 		a.logger.Warn().Err(err).Msg("Failed to register event ring occupancy callback")
+	}
+}
+
+// metricsCollectorOptions maps the configuration onto the options of the
+// metrics collector. The instruments of an opt-in feature are registered
+// only when the feature is enabled, so a disabled feature exports no series.
+func metricsCollectorOptions(cfg *config.AgentConfig) []telemetry.Option {
+	return []telemetry.Option{
+		telemetry.WithTargetRnicLabels(targetRnicLabels(cfg)),
+		telemetry.WithCardinalityLimit(cfg.MetricsCardinalityLimit),
+		telemetry.WithProberDelayTargetTor(cfg.MetricsProberDelayTargetTor),
+		telemetry.WithResponderDelayTargetTor(cfg.MetricsResponderDelayTargetTor),
+		telemetry.WithServiceTracing(cfg.ServiceTracingEnabled),
+		telemetry.WithServiceLabels(serviceMetricLabels(cfg)),
+		telemetry.WithPathHealing(cfg.PathHealingEnabled),
 	}
 }
 
@@ -1389,7 +1434,8 @@ func targetRnicLabels(cfg *config.AgentConfig) telemetry.TargetRnicLabels {
 // analysis reporting is enabled.
 //
 // The tee onto the analysis branch is non-blocking (dropped when full) so a
-// slow aggregator can never stall the metrics path. The metrics send is
+// slow aggregator can never stall the metrics path, and so is the tee to the
+// path healing engine when that is enabled. The metrics send is
 // skipped entirely when no consumer will drain a.results, and otherwise
 // selects on resultsDone so stopResultsFanIn can always unblock it.
 func (a *Agent) createResultsFanIn() {
@@ -1407,6 +1453,17 @@ func (a *Agent) createResultsFanIn() {
 		go func(p *Prober) {
 			defer a.resultsWg.Done()
 			for result := range p.Results() {
+				// Path healing sees every result (it checks the probe
+				// sequence for holes), through a queue that drops when
+				// full. A candidate probe it asked for measures neither
+				// the cluster nor the service network, so it goes nowhere
+				// else: not to the analysis reports, not to the metrics.
+				if healing := a.healing.Load(); healing != nil {
+					healing.service.Offer(result)
+				}
+				if result.HealingCandidate {
+					continue
+				}
 				// Service tracing results are summarized apart from the
 				// cluster paths (the aggregator keys on the pinglist type)
 				// and evaluated against the service-network SLO thresholds

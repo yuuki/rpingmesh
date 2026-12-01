@@ -228,6 +228,9 @@ type collectorOptions struct {
 	// tracer gauges (see WithServiceTracing).
 	serviceTracing bool
 	serviceLabels  map[string]bool
+	// pathHealing registers the rpingmesh.agent.path_healing_* instruments
+	// (see WithPathHealing).
+	pathHealing bool
 }
 
 // serviceMetricPrefix prefixes the instruments that record the probes sent
@@ -338,6 +341,9 @@ type MetricsCollector struct {
 	serviceFlows        metric.Int64ObservableGauge
 	serviceTraceEvents  metric.Int64ObservableCounter
 	serviceTraceDropped metric.Int64ObservableCounter
+	// pathHealing holds the rpingmesh.agent.path_healing_* instruments; nil
+	// unless WithPathHealing enabled them.
+	pathHealing *pathHealingInstruments
 	// proberDelayTargetTor and responderDelayTargetTor keep target_tor on
 	// the delay histograms (see WithProberDelayTargetTor,
 	// WithResponderDelayTargetTor).
@@ -675,6 +681,9 @@ func registerInstruments(provider *sdkmetric.MeterProvider, options collectorOpt
 			"Queue pair lifecycle events the service tracer processed, by kind", "{event}")
 		mc.serviceTraceDropped = r.observableCounter("rpingmesh.agent.service_trace_dropped_total",
 			"Service tracer events lost before they reached the connection table, by reason", "{event}")
+	}
+	if options.pathHealing {
+		mc.pathHealing = newPathHealingInstruments(r)
 	}
 	if r.err != nil {
 		return nil, r.err

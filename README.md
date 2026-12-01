@@ -29,8 +29,10 @@ This implementation keeps the paper's core measurement design:
 
 The RDMA data path is a Zig static library; the agent, controller, and
 telemetry are written in Go. A per-path SLO analyzer (the paper's "Phase 1"
-analysis) runs in the controller. Topology-aware fault localization is not
-implemented (see [Limitations](#limitations)).
+analysis) runs in the controller. An opt-in fault localizer names the
+component that degraded paths share, from an RNIC up to a rail (see
+[Fault localization](#fault-localization) and its
+[Limitations](#limitations)).
 
 ## Contents
 
@@ -52,7 +54,7 @@ implemented (see [Limitations](#limitations)).
                         +----------------------+          +------------+
                         |      Controller      |<-------->| rqlite or  |
                         | registry, pinglists, |          | PostgreSQL |
-                        | Phase 1 analyzer     |          +------------+
+                        | analyzer             |          +------------+
                         +----------+-----------+
                                    ^  gRPC: RegisterAgent, GetPinglist,
                                    |        ReportProbeAnalysis,
@@ -77,7 +79,7 @@ implemented (see [Limitations](#limitations)).
 ```
 
 **Controller** (`cmd/controller`, pure Go, `CGO_ENABLED=0`). Stores the RNIC
-registry in rqlite or PostgreSQL, generates pinglists, and runs the Phase 1
+registry in rqlite or PostgreSQL, generates pinglists, and runs the
 analyzer. It needs no RDMA hardware.
 
 **Agent** (`cmd/agent`, Go with Cgo, `CGO_ENABLED=1`). Runs on every RDMA host.
@@ -109,7 +111,10 @@ in-process analyzer flags windows whose loss ratio or p99 network RTT exceeds
 the configured SLO thresholds, and reports them in logs and OTLP metrics. The
 cluster network (the controller's pinglists) and the service network (the
 paths of traced application flows) are summarized and evaluated apart, each
-against its own thresholds.
+against its own thresholds. With `analyzer_localization_enabled`, the
+analyzer also pools the cluster summaries of all agents and names the
+component that the degraded paths share (see
+[Fault localization](#fault-localization)).
 
 ### Repository layout
 
@@ -126,7 +131,7 @@ against its own thresholds.
 | `internal/lldp/` | LLDP-based ToR discovery |
 | `zig/` | RDMA data-path library and its C ABI header |
 | `proto/` | gRPC service definition (generated code is not committed) |
-| `configs/` | Default agent and controller configuration |
+| `configs/` | Default agent and controller configuration, and an example topology file for fault localization |
 | `packaging/` | systemd units and nfpm package definitions |
 | `dashboards/`, `deploy/observability/` | Grafana dashboards, alert rules, local metrics stack |
 | `scripts/topology/` | Read-only tools for multi-rail ToR maps and QoS (`traffic_class`) facts |
@@ -600,6 +605,12 @@ devices; `summarize_qos_facts.py` reports such ports as override outliers.
 | `analyzer_service_slo_network_rtt_p99_ns` | `500000` | p99 network RTT above which a service-network window violates its SLO; `0` disables the check |
 | `analyzer_window_retention` | `20` | No effect; still accepted and validated (`>= 1`) for compatibility. It sized an in-memory ring of recent windows that nothing read, and the ring was removed |
 | `analyzer_metrics_cardinality_limit` | `20000` | Maximum attribute sets per analyzer metric instrument; extra sets fold into one `otel.metric.overflow="true"` series. `rpingmesh.analyzer.slo_violations_total` can need up to 4 × T × (T−1) series for T ToRs, all at once in a wide outage; the default covers about 70 ToRs. `0` keeps the OTel SDK default (2000); otherwise at least 2000 |
+| `analyzer_localization_enabled` | `false` | Run [fault localization](#fault-localization). Needs `analyzer_enabled`: with localization on and the analyzer off the controller does not start |
+| `analyzer_localization_topology_file` | `""` | File that states the rail and spine group of each ToR ([`configs/topology.yaml`](configs/topology.yaml)). Empty: faults above the ToRs are reported as not localizable. Read once at startup; the controller exits on an invalid file |
+| `analyzer_localization_windows` | `4` | Evidence span: recent closed windows pooled per evaluation, 1 to 64. A fault is reported once a third window confirms it (two adjacent windows can hold one burst); use 3 or more |
+| `analyzer_localization_baseline_loss_ratio` | `0.001` | Loss ratio of a healthy path, in (0, 1). A component is suspected only for loss beyond it |
+| `analyzer_localization_min_confidence` | `0.95` | Posterior probability, in [0.5, 1), that a suspect needs to be reported as localized; below it the finding lists the candidates |
+| `analyzer_localization_max_paths_per_window` | `200000` | Cap on the paths kept per window. It bounds the memory: about 57 bytes per path and retained window for a real fabric, and at most 100 bytes per path of the cap plus 1 MiB per window whatever the reports hold, with at most `analyzer_localization_windows` + 6 windows retained (at most 220 MiB at the defaults). One agent holds at most a quarter of a window, and at most 8192 paths |
 | `otel_collector_addr` | `localhost:4317` | OTLP/gRPC collector for analyzer metrics |
 | `otel_collector_tls_enabled`, `otel_collector_tls_ca_file`, `otel_collector_tls_server_name`, `otel_collector_bearer_token_file` | `false`, `""`, `""`, `""` | As for the agent; see [OTLP export security](#otlp-export-security) |
 | `log_level`, `log_format` | `info`, `console` | As for the agent |
@@ -1136,6 +1147,23 @@ Analyzer metrics, exported by the controller with
 | `rpingmesh.analyzer.path_summaries_total` | Counter | — | Ingested per-path window summaries |
 | `rpingmesh.analyzer.slo_violations_total` | Counter | `network` (`cluster`, `service`), `source_tor`, `target_tor`, `kind` (`loss`, `rtt`) | Detected SLO violations; `network` separates the controller's pinglist paths from the paths of traced service flows |
 
+With `analyzer_localization_enabled`, the analyzer also exports:
+
+| Metric | Type | Attributes | Description |
+|--------|------|-----------|-------------|
+| `rpingmesh.analyzer.localization_suspects` | Gauge | `kind` (`loss`, `rtt`), `state` (`localized`, `ambiguous`, `not_localizable`), `component`, and the `tor`, `spine_group` and `rail` that apply | Components currently suspected. A series exists only while its finding lasts |
+| `rpingmesh.analyzer.localization_suspect_confidence` | Gauge | the same | Highest confidence (0 to 1) among the suspects of the attribute set |
+| `rpingmesh.analyzer.localization_runs_total` | Counter | — | Evaluations, one per change of the evidence |
+| `rpingmesh.analyzer.localization_dropped_paths_total` | Counter | — | Path summaries left out because a window reached `analyzer_localization_max_paths_per_window` or its memory budget, or one agent its share of a window |
+| `rpingmesh.analyzer.localization_refused_summaries_total` | Counter | `reason` (`foreign`, `unrecorded`, `implausible`, `out_of_range`, `unattributable`) | Path summaries refused as evidence. `foreign`: the source RNIC is not registered to the reporting agent with this controller. `unrecorded`: the same while the controller's record of registrations (at most 262144 RNICs) is full, so the reporter may be an agent that could not be recorded. A steady rate means that fault localization gets less evidence than the agents send, or none |
+
+`component` is `rnic`, `host`, `tor`, `tor_uplink`, `spine_group`, `rail`,
+`fabric` or `background`. A suspected RNIC is counted under its ToR, and a
+suspected host carries no location; their GID and agent ID are in the
+finding's log line only. `spine_group` and `rail` take their values from the
+topology file. Without localization enabled, none of these instruments
+exists.
+
 By default no metric carries a GID or any other identity of the destination
 RNIC, because a fabric with thousands of RNICs would produce an unbounded number
 of series. Per-probe detail, including GIDs, flow labels, and all six
@@ -1355,6 +1383,99 @@ only selects labels and never enters a measurement. When `flow_label_count` is
 
 The flow label of each probe appears in debug logs but never as a metric
 attribute.
+
+### Fault localization
+
+The Phase 1 analyzer judges each path against the SLO. That says which ToR
+pairs are bad, not what is broken, and it misses a gray failure altogether:
+one of 16 uplinks that drops 2% of its packets costs each path through it
+about 0.25%, far below a 2% loss SLO. With `analyzer_localization_enabled`
+the controller pools the probes and losses of all cluster paths over the
+last `analyzer_localization_windows` closed windows and asks which component
+explains the excess:
+
+| Component | Paths it is judged on |
+|-----------|-----------------------|
+| `rnic` | every path that starts or ends at the RNIC |
+| `host` | every path of any of the host's RNICs |
+| `tor` | every path that starts or ends under the ToR |
+| `tor_uplink` | every path between the ToR and another ToR |
+| `spine_group` | every path between two ToRs that touches the spine group |
+| `rail` | every path that crosses the tier above the rail's spine groups (or ToRs) |
+
+Every probe that crossed a component and was not lost counts against it, so
+a ToR whose paths to its own RNICs are clean is not blamed for its uplinks,
+and an RNIC is not blamed for a fault of the ToR it shares with clean RNICs.
+The same is done for the windows whose p99 network RTT exceeded
+`analyzer_slo_network_rtt_p99_ns`.
+
+Spine groups and rails come from a topology file
+(`analyzer_localization_topology_file`, see
+[`configs/topology.yaml`](configs/topology.yaml)), because no agent can see
+past its ToR. `scripts/topology/build_device_tor_map.py --format topology`
+writes the ToRs and rails of a rail-optimized fabric. Without the file,
+everything up to a ToR's uplinks is still localized.
+
+A finding has one of three states:
+
+- `localized`: one component, with a confidence of at least
+  `analyzer_localization_min_confidence`. The confidence is the probability
+  that this component, and not another one or none, causes the excess, under
+  the model.
+- `ambiguous`: several components explain the evidence, for example a ToR
+  and its uplinks when no agent under the ToR reports. The finding lists the
+  candidates with their confidences.
+- `not_localizable`: the degradation spans more of a tier than faults in
+  its members would plausibly explain, or the facts to divide it are
+  missing. The finding names the scope (a spine group, a rail, the `fabric`,
+  or the `background` when every path exceeds the baseline) and lists the
+  members.
+
+A finding is logged by the controller when it appears (`warn`, "Fault
+localization finding") and when it clears, and it is exported on
+`rpingmesh.analyzer.localization_suspects` while it lasts.
+
+What is deliberately not reported, or not as `localized`:
+
+- **One burst, or one path that fails on its own.** A fault is reported
+  once it shows in a third window: two adjacent windows can hold one burst,
+  because a lost probe is reported 30 to 40 s after it was sent and agents'
+  clocks differ. With the default 30 s windows a fault is reported about
+  three minutes after it begins.
+- **An agent restart.** A restarted agent answers on a new queue pair, and
+  every agent that probes it loses its probes until it refreshes its
+  pinglist. The controller sees the new queue pair at the agent's
+  registration and leaves the probes to that host out of the evidence until
+  150 s after it. Independently, probes to a host that fail while the
+  host's own probes are delivered are left out: a fault in the network
+  loses both. Agents can be restarted one by one or rack by rack without a
+  finding.
+- **A ToR that only looks worse than its siblings.** A ToR with fewer
+  uplinks than its siblings (one is down) loses more under a spine that
+  drops packets. Its uplinks are therefore not named on their own while the
+  spine group above them is degraded too: the finding names the group and
+  lists the ToR.
+- **The whole of a small deployment.** With one ToR, or one spine group,
+  loss on all paths is `not_localizable`: it is as well a baseline set too
+  low as a fault of that ToR or group.
+
+A `host` or `rnic` finding whose log line has `silent=true` means that the
+host (or RNIC) neither answers probes nor reports any: the host is down or
+rebooting, or its agent is stopped. The data cannot tell these apart. Such
+a finding appears when the silence lasts longer than the evidence span.
+
+Evidence is taken only from the agent that registered the source RNIC of a
+path with this controller. This keeps one report from stating losses for
+other agents' RNICs. It is not authentication: anyone who can reach the
+controller's port can register an agent and report for it, so restrict the
+port to the agents (`tls_mode: mtls`, network policy).
+
+The localizer never says which member of an ECMP stage is faulty: a flow
+label selects one path among several, and the controller does not know
+which. A lossy uplink is a finding on the ToR's uplinks with the loss it
+adds per probe. [The design](docs/design/analyzer-phase2-localization.md)
+gives the model, the definition of the confidence, the rules above with
+their reasons, the bounds and what the simulation covers.
 
 ### Per-pinglist-type probe rates
 
@@ -1620,10 +1741,40 @@ acceptable; GIDs and other destination-RNIC identities are not.
 
 ## Limitations
 
-- **No fault localization.** The analyzer detects per-path SLO violations but
-  does not locate the faulty switch or link (the paper's Phase 2). It keeps
-  summaries only in a bounded in-memory window. See
-  [the Phase 2 design](docs/design/analyzer-phase2-localization.md).
+- **Fault localization is opt-in and validated in simulation only.** It
+  has not run on a real fabric, and its defaults are reasoned, not measured.
+  It names a tier, never the faulty member of an ECMP stage. It needs ToR
+  IDs on the agents, agent clocks within a few seconds of each other, and a
+  topology file for anything above a ToR's uplinks; a tier the file leaves
+  out is reported on the tier above it. It assumes that the ToRs of a spine
+  group have the same number of uplinks.
+  - **One controller.** Its evidence is kept in the memory of one
+    controller. A restart loses it: evidence builds up again from the
+    agents' next registrations (up to 60 s, and 150 s more for the probes
+    to each RNIC), and findings need three windows after that.
+    An agent's registrations and reports must reach the same controller:
+    behind a proxy that balances per call, every summary is refused
+    (`rpingmesh.analyzer.localization_refused_summaries_total{reason="foreign"}`,
+    and a warning in the log) and nothing is reported. With several
+    controllers each sees only its own agents' reports, and a restart of
+    another controller's agent can be reported as a host that does not
+    answer.
+  - **No authentication.** Registration and reports are as trustworthy as
+    whoever can reach the controller's port. A client that registers a fake
+    agent can make the localizer name a healthy component.
+  - **Planned work looks like a fault.** A host that is down, or whose
+    agent is stopped, for longer than the evidence span is reported as
+    `host` or `rnic` (`silent=true`); a ToR that is rebooted as `tor`; a
+    rack whose hosts are all down as `ambiguous` between its ToR and the
+    ToR's uplinks, without the `silent` mark. The findings clear when the
+    agents register again.
+  - **Findings near the detection threshold come and go** as the evidence
+    span slides. There is no hysteresis; alert on a finding that lasts
+    (`for:` in an alert rule).
+  - It does not use flow labels, traffic classes or service-tracing paths.
+    There is no dashboard or alert rule for its metrics yet.
+
+  See [the design](docs/design/analyzer-phase2-localization.md#limitations).
 - **Service tracing covers connected QPs on Linux.** The default tracer
   sees RC, UC and XRC queue pairs created through libibverbs and can recover
   existing user connections from supported mlx5 snapshots. The optional

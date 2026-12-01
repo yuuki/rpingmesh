@@ -26,6 +26,16 @@ listing every ToR's members and consistency warnings:
 
 Use `--format json` to get {hostname: {device: tor}} for other tooling
 (e.g. rtt_tor_check.py).
+
+With the group-rail strategy, `--format topology` writes instead the
+topology file of the controller's fault localization
+(analyzer_localization_topology_file): every ToR ID with the rail it
+belongs to. The facts do not say which ToRs share spines, so a fabric
+whose rails have more than one spine group needs `spine_group` added to
+each ToR by hand:
+
+    python3 build_device_tor_map.py --strategy group-rail --format topology \\
+        --host-groups groups.csv --rail-key device facts/*.json > topology.yaml
 """
 
 import argparse
@@ -34,6 +44,7 @@ import csv
 import ipaddress
 import json
 import sys
+import unicodedata
 
 
 def ipv4_of(port):
@@ -94,43 +105,48 @@ def subnet_tor(host, dev, port, prefixlen, warnings):
     return str(ipaddress.ip_network(f"{ip.ip}/{prefixlen}", strict=False))
 
 
-def group_rail_tor(host, dev, port, args, groups, warnings):
+def group_rail_tor(host, dev, port, args, groups, warnings, rails):
     group = groups.get(short(host))
     if group is None:
         warnings.append(f"{host}: not in --host-groups")
         return None
-    if args.rail_key == "device":
-        return f"{group}-{dev}"
-    rail = subnet_tor(host, dev, port, args.rail_prefixlen, warnings)
-    if rail is None:
-        return None
-    return f"{group}-{rail}"
+    rail = dev
+    if args.rail_key != "device":
+        rail = subnet_tor(host, dev, port, args.rail_prefixlen, warnings)
+        if rail is None:
+            return None
+    tor = f"{group}-{rail}"
+    rails[tor] = rail
+    return tor
 
 
-def rnic_tor(host, dev, port, args, groups, warnings):
+def rnic_tor(host, dev, port, args, groups, warnings, rails):
     """The ToR ID of one RNIC under args.strategy, or a false value (with a
-    warning) when the strategy cannot place it."""
+    warning) when the strategy cannot place it. The group-rail strategy also
+    records the ToR's rail in rails."""
     if args.strategy == "lldp":
         return lldp_tor(host, dev, port, warnings)
     if args.strategy == "subnet":
         return subnet_tor(host, dev, port, args.prefixlen, warnings)
-    return group_rail_tor(host, dev, port, args, groups, warnings)
+    return group_rail_tor(host, dev, port, args, groups, warnings, rails)
 
 
 def map_rnics(args, allowed, groups, warnings):
-    """host -> {device: tor} in input order, and tor -> ["host/device"]."""
+    """host -> {device: tor} in input order, tor -> ["host/device"], and
+    tor -> rail for the strategies that know it."""
     mapping = collections.OrderedDict()   # host -> {device: tor}
     members = collections.defaultdict(list)  # tor -> ["host/device"]
+    rails = {}  # tor -> rail
     for path in args.facts:
         with open(path) as f:
             facts = json.load(f)
         for host, dev, port in rnics(facts, allowed):
-            tor = rnic_tor(host, dev, port, args, groups, warnings)
+            tor = rnic_tor(host, dev, port, args, groups, warnings, rails)
             if not tor:
                 continue
             mapping.setdefault(host, collections.OrderedDict())[dev] = tor
             members[tor].append(f"{short(host)}/{dev}")
-    return mapping, members
+    return mapping, members, rails
 
 
 def consistency_warnings(members):
@@ -158,6 +174,57 @@ def write_mapping(mapping, fmt):
             sys.stdout.write(f'  {dev}: "{tor}"\n')
 
 
+# The limits the controller puts on the names of a topology file
+# (internal/controller/analyzer/topology.go).
+MAX_TOPOLOGY_NAME_BYTES = 255
+RESERVED_TOR_ID = "unspecified"
+
+
+def topology_name_error(name):
+    """Why the controller would reject name in a topology file, or None."""
+    if len(name.encode("utf-8", "surrogatepass")) > MAX_TOPOLOGY_NAME_BYTES:
+        return f"is longer than {MAX_TOPOLOGY_NAME_BYTES} bytes"
+    if name != name.strip():
+        return "has leading or trailing whitespace"
+    if any(unicodedata.category(c) in ("Cc", "Cs") for c in name):
+        return "holds a control character or an unpaired surrogate"
+    return None
+
+
+def yaml_string(name):
+    """name as a double-quoted YAML string. A JSON string is one, except
+    that json.dumps writes a character outside the Basic Multilingual Plane
+    as two \\u escapes, which YAML does not read as one character: such
+    characters are written as they are. The Unicode line breaks are
+    escaped, because YAML folds them inside a quoted string."""
+    text = json.dumps(name, ensure_ascii=False)
+    for c in ("\u0085", "\u2028", "\u2029"):
+        text = text.replace(c, f"\\u{ord(c):04x}")
+    return text
+
+
+def write_topology(rails):
+    """The controller's topology file (version 1): each ToR with its rail.
+    Names are written as quoted strings, so a subnet or a name that YAML
+    would read as a number stays text. A name the controller would reject
+    stops the script before anything is written: a file that the controller
+    refuses at startup is worse than none."""
+    for tor in sorted(rails):
+        for what, name in (("ToR ID", tor), ("rail", rails[tor])):
+            reason = topology_name_error(name)
+            if reason is None and what == "ToR ID" and name == RESERVED_TOR_ID:
+                reason = "is reserved for RNICs without a ToR"
+            if reason:
+                sys.exit(f"ERROR: {what} {name!r} {reason}: the controller rejects it in a topology file")
+    sys.stdout.write(
+        "# Topology facts for the controller (analyzer_localization_topology_file).\n"
+        "# The ToR IDs are those of device_tor_ids. Where a rail has more than one\n"
+        "# spine group, add spine_group to each ToR: the facts do not show it.\n"
+        "version: 1\ntors:\n")
+    for tor in sorted(rails):
+        sys.stdout.write(f"  {yaml_string(tor)}: {{rail: {yaml_string(rails[tor])}}}\n")
+
+
 def write_summary(mapping, members, warnings):
     sys.stderr.write(f"{len(members)} ToRs, {sum(len(m) for m in members.values())} RNICs on {len(mapping)} hosts\n")
     for tor, ms in sorted(members.items()):
@@ -178,7 +245,9 @@ def main():
     ap.add_argument("--rail-prefixlen", type=int, default=24,
                     help="group-rail with --rail-key subnet: per-rail prefix length")
     ap.add_argument("--devices", help="comma-separated device names to include")
-    ap.add_argument("--format", choices=["yaml", "json"], default="yaml")
+    ap.add_argument("--format", choices=["yaml", "json", "topology"], default="yaml",
+                    help="yaml: device_tor_ids per host; json: the same for other tooling; "
+                         "topology: the controller's topology file (group-rail only)")
     args = ap.parse_args()
 
     allowed = set(args.devices.split(",")) if args.devices else None
@@ -189,11 +258,20 @@ def main():
         groups = load_host_groups(args.host_groups)
     if args.strategy == "subnet" and not args.prefixlen:
         ap.error("--prefixlen is required for subnet")
+    if args.format == "topology" and args.strategy != "group-rail":
+        ap.error("--format topology needs --strategy group-rail: no other strategy knows the rail of a ToR")
 
     warnings = []
-    mapping, members = map_rnics(args, allowed, groups, warnings)
+    mapping, members, rails = map_rnics(args, allowed, groups, warnings)
     warnings.extend(consistency_warnings(members))
-    write_mapping(mapping, args.format)
+    if args.format == "topology":
+        # Names are written as they are, not as \u escapes: the file is UTF-8
+        # whatever the locale.
+        if hasattr(sys.stdout, "reconfigure"):
+            sys.stdout.reconfigure(encoding="utf-8")
+        write_topology(rails)
+    else:
+        write_mapping(mapping, args.format)
     write_summary(mapping, members, warnings)
 
 

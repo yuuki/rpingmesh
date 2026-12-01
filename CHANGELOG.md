@@ -4,6 +4,79 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- Fault localization in the controller's analyzer (the paper's Phase 2,
+  #145), off by default (`analyzer_localization_enabled`; it needs
+  `analyzer_enabled`, and the controller does not start with localization
+  on and the analyzer off). It pools the probes and losses of all cluster
+  paths over the last closed windows (`analyzer_localization_windows`,
+  default 4) and names the component that explains the excess over a
+  baseline (`analyzer_localization_baseline_loss_ratio`, default 0.001): an
+  RNIC, a host, a ToR, a ToR's uplinks, a spine group or a rail. It also
+  finds loss that stays below the per-path SLO, such as one lossy uplink
+  among several, and it does the same for windows over the RTT threshold. A
+  finding is `localized` (one component whose confidence, a posterior
+  probability, is at least `analyzer_localization_min_confidence`, default
+  0.95), `ambiguous` (the candidates, when several components explain the
+  evidence) or `not_localizable` (the scope and its degraded members). The
+  localizer never names the faulty member of an ECMP stage. It has been
+  validated against a simulated fabric only. See README "Fault
+  localization" and `docs/design/analyzer-phase2-localization.md`. What it
+  does not report as a fault of a component:
+  - one burst: a fault is reported once a third window confirms it, about
+    three minutes after it begins with the default 30 s windows;
+  - an agent restart: the probes to an RNIC are left out of the evidence
+    until 150 s after its agent registered a new responder queue pair, and
+    probes to an RNIC that fail while the RNIC's own probes are delivered
+    are not network loss either;
+  - the uplinks of a ToR under a spine group that is itself degraded (a ToR
+    with fewer uplinks than its siblings loses more): the group is named,
+    with the ToR as a member;
+  - loss on all paths of a deployment with one ToR or one spine group: it
+    is `not_localizable`.
+
+  A host that is down, or whose agent is stopped, for longer than the
+  evidence span is reported as `host` or `rnic`, with `silent=true` in the
+  finding's log line: it does not answer and does not report.
+- Evidence for fault localization is taken only from the agent that
+  registered a path's source RNIC with the controller process that receives
+  the report. Summaries that fail this, that count more probes than their
+  window has milliseconds, or whose window is not aligned to its length are
+  refused and counted on
+  `rpingmesh.analyzer.localization_refused_summaries_total` (attribute
+  `reason`), with a warning in the controller's log. Behind a proxy that
+  sends an agent's registrations and reports to different controllers,
+  every summary is refused and nothing is reported. This is not
+  authentication: registration is as open as the controller's port. The
+  controller keeps this record of registrations only with fault
+  localization enabled, for at most 262144 RNICs; the reports of agents
+  that register while it is full are refused with `reason="unrecorded"`.
+- `ReportProbeAnalysis` rejects a report whose `agent_id` is longer than
+  255 bytes or holds a NUL byte, as `RegisterAgent` does.
+- An optional topology file for fault localization
+  (`analyzer_localization_topology_file`, example in `configs/topology.yaml`)
+  that states the rail and the spine group of each ToR. Without it, faults
+  above the ToRs are reported as not localizable. The controller reads it
+  once at startup and exits on a file it cannot interpret in full.
+  `scripts/topology/build_device_tor_map.py --format topology` writes the
+  ToRs and rails of a rail-optimized fabric, and stops with an error on a
+  name the controller would reject.
+- Analyzer metrics, exported only with fault localization enabled:
+  `rpingmesh.analyzer.localization_suspects` and
+  `rpingmesh.analyzer.localization_suspect_confidence` (gauges with the
+  attributes `kind`, `state`, `component`, `tor`, `spine_group` and `rail`;
+  a series exists while its finding lasts),
+  `rpingmesh.analyzer.localization_runs_total`,
+  `rpingmesh.analyzer.localization_dropped_paths_total` and
+  `rpingmesh.analyzer.localization_refused_summaries_total`. No attribute
+  carries a GID or a host: those are in the controller's finding logs. The
+  bundled dashboards and alert rules do not use these metrics yet.
+- `analyzer_localization_max_paths_per_window` (default 200000) bounds the
+  memory of fault localization, together with a budget in bytes per window
+  (100 bytes per path of the cap plus 1 MiB) and a share per agent (a
+  quarter of a window, at most 8192 paths).
+
 ### Removed
 
 - The archived previous implementation under `legacy/` (a separate Go
@@ -28,8 +101,8 @@ All notable changes to this project are documented in this file.
   (`postgres://db.example/rp;password=...`). Other URIs are shown as before,
   with their passwords masked.
 - `PATENTS.md` no longer says that eBPF-based service tracing is not
-  implemented; it shipped in 0.9.0. Only topology-aware fault localization
-  remains unimplemented.
+  implemented; it shipped in 0.9.0. It now also says that the optional fault
+  localization is a method of this project, not the paper's.
 
 ## [0.11.0] - 2026-11-11
 

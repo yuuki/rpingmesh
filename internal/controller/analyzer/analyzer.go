@@ -10,14 +10,19 @@
 // cluster paths (TOR_MESH, INTER_TOR) that may lead to the same target RNIC.
 //
 // It is deliberately in-process with the controller (a separate package so it
-// can later be split into a standalone binary): the topology needed for
-// cross-agent fault localization already lives in the controller's registry.
-// Phase 1 does no topology join; switch/link localization is Phase 2.
+// can later be split into a standalone binary). Phase 1 does no topology
+// join.
+//
+// The optional Phase 2 localizer (localizer.go, tomography.go) reads the same
+// summaries across agents and names the component the degraded paths share:
+// an RNIC, a host, a ToR, a ToR's uplinks, a spine group or a rail. It is off
+// unless Config.Localization is set and never changes what Phase 1 does.
 package analyzer
 
 import (
 	"context"
 	"sync"
+	"time"
 
 	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
@@ -64,6 +69,9 @@ type Config struct {
 	// analyzer_window_retention configuration key, which is kept for
 	// compatibility.
 	WindowRetention int
+	// Localization enables the Phase 2 localizer when non-nil. It uses the
+	// Cluster RTT threshold to decide which windows count as RTT violations.
+	Localization *LocalizationConfig
 }
 
 // Analyzer ingests reported summaries and detects SLO violations. It is safe
@@ -76,15 +84,46 @@ type Analyzer struct {
 	// mu serializes Ingest, so the findings of one report are logged
 	// together.
 	mu sync.Mutex
+
+	// loc is the Phase 2 localizer; nil when localization is disabled.
+	loc *localizer
 }
 
 // New creates an Analyzer with the given config and metrics (metrics may be
 // nil, in which case findings are logged but no OTLP metrics are emitted).
 func New(cfg Config, metrics *Metrics) *Analyzer {
-	return &Analyzer{
+	a := &Analyzer{
 		cfg:     cfg,
 		metrics: metrics,
 		logger:  log.With().Str("component", "analyzer").Logger(),
+	}
+	if cfg.Localization != nil {
+		a.loc = newLocalizer(*cfg.Localization, cfg.Cluster.NetworkRTTP99Ns, metrics)
+	}
+	return a
+}
+
+// RunLocalization runs the Phase 2 localizer until ctx is cancelled: it
+// evaluates the evidence whenever a window closes. It returns at once when
+// localization is disabled.
+func (a *Analyzer) RunLocalization(ctx context.Context) {
+	if a.loc == nil {
+		return
+	}
+	a.loc.run(ctx)
+}
+
+// ResponderChanged tells the analyzer that the agent of the given RNICs
+// registered new responder queue pairs at the time at, and had last
+// registered the previous ones at since. Until the agents that probe these
+// RNICs have refreshed their pinglists, their probes go to queue pairs that
+// are gone and are reported as lost. Fault localization leaves the probes
+// to these RNICs out of its evidence for the windows that this affects; the
+// per-path SLO detection is unchanged. It does nothing without
+// localization.
+func (a *Analyzer) ResponderChanged(gids []string, since, at time.Time) {
+	if a.loc != nil {
+		a.loc.responderChanged(gids, since, at)
 	}
 }
 
@@ -99,6 +138,16 @@ func (a *Analyzer) Ingest(ctx context.Context, report *controller_agent.ProbeAna
 	agentID := report.GetAgentId()
 	summaries := report.GetSummaries()
 
+	violatingSummaries := a.ingestSummaries(ctx, agentID, summaries)
+	if a.loc != nil {
+		// After Phase 1 and outside its lock: the localizer has its own.
+		a.loc.observe(ctx, agentID, summaries)
+	}
+	return violatingSummaries
+}
+
+// ingestSummaries is the Phase 1 part of Ingest.
+func (a *Analyzer) ingestSummaries(ctx context.Context, agentID string, summaries []*controller_agent.PathSummary) int {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 

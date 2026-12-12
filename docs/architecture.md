@@ -1,8 +1,27 @@
 # Architecture
 
-[Components](#components) · [Measurement](#measurement) · [Wire format](#wire-format) · [Limitations](#limitations) · [References](#references)
+[Probe lifecycle](#probe-lifecycle) · [Components](#components) · [Measurement](#measurement) · [Wire format](#wire-format) · [Limitations](#limitations) · [References](#references)
 
-![Agents exchange RoCEv2 probes directly and report path summaries to a controller backed by rqlite or PostgreSQL.](architecture.svg)
+## Probe lifecycle
+
+Follow one probe from host A to host B. Both agents can initiate and
+answer probes. The diagram shows one direction and the resulting reports.
+
+![The cluster and service monitors feed a prober on host A. Host B returns two ACKs. Host A exports metrics and sends path summaries to the controller.](architecture-detail.svg)
+
+1. **Select a target.** The cluster monitor fetches pinglists over gRPC.
+   With [service tracing](design-notes.md#service-tracing) enabled, the
+   service monitor also looks up the remote responder for each traced flow.
+2. **Measure a round trip.** The prober sends a datagram to the peer.
+   The [two ACKs](design-notes.md#responder-ack-path) return directly to
+   the prober. Go reads completion events from the
+   [ring buffer](design-notes.md#event-delivery-through-an-spsc-ring)
+   and uses [six timestamps](#6-timestamp-protocol) to separate network
+   latency from host delays.
+3. **Report the result.** The agent combines results across its RNICs.
+   When analysis reporting is enabled, a separate queue feeds the reporter.
+   If that queue fills, the agent drops the analysis copy so the
+   [metrics exporter](observability.md#metrics) can keep up.
 
 ## Components
 

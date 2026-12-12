@@ -18,6 +18,8 @@ are out of sync.
 
 ![Agents exchange RoCEv2 probes directly and report path summaries to a controller backed by rqlite or PostgreSQL.](docs/architecture.svg)
 
+[Follow a probe through the system](docs/architecture.md#probe-lifecycle)
+
 The controller assigns probe targets within and across racks. Agents probe
 those targets directly and report per-path loss and p99 latency. The
 controller flags paths that exceed their thresholds. Identifying the faulty

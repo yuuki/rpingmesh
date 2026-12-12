@@ -4,6 +4,8 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+## [0.11.1] - 2026-12-12
+
 ### Changed
 
 - `rpingmesh.agent.service_flows` has two more `state` values, and

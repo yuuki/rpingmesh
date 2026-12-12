@@ -22,9 +22,9 @@ contributors can take it into account.
 This project is a clean-room reimplementation of selected techniques described
 in the published R-Pingmesh research. It implements RNIC-mesh probing, the
 paper's Phase 1 analysis (per-path SLO evaluation), and eBPF-based service
-tracing (see [Service tracing](README.md#service-tracing)); the paper's
+tracing (see [Service tracing](docs/design-notes.md#service-tracing)); the paper's
 topology-aware fault localization is not implemented (see
-[Limitations](README.md#limitations)). This description of the implementation
+[Limitations](docs/architecture.md#limitations)). This description of the implementation
 is not a patent clearance assessment.
 
 The paper:

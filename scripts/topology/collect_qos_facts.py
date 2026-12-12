@@ -2,10 +2,9 @@
 """Collect read-only QoS facts about this host's RDMA NICs as one JSON object.
 
 Used to choose the agent's `traffic_class` / `service_level` so probes share
-the queue (switch/NIC priority) of the workload, e.g. NCCL (see the README
-section "Choosing `traffic_class` and `service_level`"). Like
-collect_rnic_facts.py it needs no privileges, changes nothing and uses only
-the Python standard library:
+the queue (switch/NIC priority) of the workload, e.g. NCCL (see
+docs/configuration.md). Like collect_rnic_facts.py it needs no privileges,
+changes nothing and uses only the Python standard library:
 
     python3 scripts/topology/collect_qos_facts.py > qos-$(hostname -s).json
     python3 scripts/topology/summarize_qos_facts.py qos-*.json

@@ -70,8 +70,8 @@ func TestServiceLabelsGauges(t *testing.T) {
 	if err := mc.RegisterServiceTracingCallback(func() ServiceTracingSample {
 		return ServiceTracingSample{Devices: []ServiceTracingDevice{
 			{RdmaDevice: "mlx5_0", Service: "training", Connections: 3, FlowsProbed: 1},
-			{RdmaDevice: "mlx5_0", Service: "unknown-a", Connections: 2, FlowsUnresolved: 1},
-			{RdmaDevice: "mlx5_0", Service: "unknown-b", Connections: 4, FlowsProbed: 2},
+			{RdmaDevice: "mlx5_0", Service: "unknown-a", Connections: 2, FlowsUnresolved: 1, FlowsLocal: 1},
+			{RdmaDevice: "mlx5_0", Service: "unknown-b", Connections: 4, FlowsProbed: 2, FlowsLocal: 2, FlowsFamilyMismatch: 1},
 		}}
 	}); err != nil {
 		t.Fatal(err)
@@ -96,8 +96,18 @@ func TestServiceLabelsGauges(t *testing.T) {
 		}
 	}
 	for _, dp := range otelmetrics.Find(rm, "rpingmesh.agent.service_flows").Data.(metricdata.Gauge[int64]).DataPoints {
-		if _, ok := dp.Attributes.Value(attribute.Key("service")); !ok {
+		service, ok := dp.Attributes.Value(attribute.Key("service"))
+		if !ok {
 			t.Fatal("flows missing service")
+		}
+		// The two unknown names fold into one series per state.
+		if service.AsString() != "_unspecified" {
+			continue
+		}
+		state, _ := dp.Attributes.Value(attribute.Key("state"))
+		want := map[string]int64{"probed": 2, "unresolved": 1, "local": 3, "family_mismatch": 1}
+		if dp.Value != want[state.AsString()] {
+			t.Errorf("_unspecified state=%s: %d, want %d", state.AsString(), dp.Value, want[state.AsString()])
 		}
 	}
 }

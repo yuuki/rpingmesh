@@ -29,9 +29,29 @@ With `service_tracing_enabled`, the agent also exports:
 | `rpingmesh.agent.service_trace_active` | Gauge | `1` while the eBPF tracer is attached, `0` when service tracing is degraded |
 | `rpingmesh.agent.service_qps_unbound` | Gauge | Existing connected-transport user QPs without a usable recovered address vector; by `source_rdma_device`, excluded from probe targets |
 | `rpingmesh.agent.service_connections` | Gauge | Connected application queue pairs traced on a local RNIC, by `source_rdma_device` and optional `service` |
-| `rpingmesh.agent.service_flows` | Gauge | Distinct traced flows of a local RNIC, by `source_rdma_device`, optional `service`, and `state` (`probed`, or `unresolved` when the remote RNIC has no registered agent) |
+| `rpingmesh.agent.service_flows` | Gauge | Distinct traced flows by `source_rdma_device`, optional `service`, and `state`. Each flow has one of the four states below |
 | `rpingmesh.agent.service_trace_events_total` | Counter | Queue pair lifecycle events, by `kind` (`create`, `connect`, `reset`, `destroy`, `context_close`, `unknown_qp`) |
 | `rpingmesh.agent.service_trace_dropped_total` | Counter | Events lost before reaching the connection table, by `reason` (`ring_buffer`, `parse`, `decode`) |
+
+The agent classifies each `service_flows` entry in this order.
+
+- `local` covers GIDs of this host, including the source RNIC itself.
+- `family_mismatch` covers other GIDs whose address family differs from
+  the device's probing GID.
+- `probed` means a probe target is available, including a cached target
+  retained after a failed refresh.
+- `unresolved` means no target is available for a remaining flow. The
+  registration may be missing or stale, the controller may have excluded
+  a peer the agent could not identify as local, or the lookup may have
+  failed. The agent retries these flows after one minute.
+
+`probed` and `unresolved` include zero counts. The agent exports `local`
+and `family_mismatch` only for positive counts. Allow up to four series
+per active device and service pair, including `_unspecified` when in use.
+Without service labels, count each device once. For N pairs, a
+`metrics_cardinality_limit` of at least 4 × N + 1 leaves room for the
+SDK's reserved overflow series. For example, 512 pairs can need 2049,
+above the default of 2000. Overflow can cause gauge totals to undercount.
 
 Probe metrics carry these attributes:
 

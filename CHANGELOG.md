@@ -6,6 +6,24 @@ All notable changes to this project are documented in this file.
 
 ### Changed
 
+- `rpingmesh.agent.service_flows` has two more `state` values, and
+  `unresolved` no longer includes them (#155). A traced flow whose remote GID
+  belongs to an RDMA device of the same host is reported as `local`, and one
+  whose remote GID is of another address family than the agent's probing GID
+  as `family_mismatch`. Alerts on `unresolved` may see lower counts. This
+  state still covers missing or stale registrations, controller exclusions
+  the agent missed and failed lookups without a cached target.
+- The two new states are emitted only for positive counts. With service
+  labels enabled, budget up to four `service_flows` series per active
+  device and service pair plus one reserved overflow series. Raise
+  `metrics_cardinality_limit` if needed to avoid losing gauge values.
+- The agent skips controller lookups and retries for local and cross-family
+  flows. It checks the address family of its probing GID and reads the GID
+  tables of all RDMA devices in sysfs at every `pinglist_update_interval_sec`.
+  It keeps the previous set on read errors. The `Rebuilt service tracing
+  targets` log has `local` and `family_mismatch` counts, and the controller's
+  `Resolved service tracing targets` log an `excluded` count next to
+  `unregistered`.
 - The README now links to [guides](README.md#documentation) for setup,
   configuration, deployment, observability, architecture and development.
 

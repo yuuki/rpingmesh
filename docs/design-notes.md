@@ -191,10 +191,16 @@ Soft-RoCE derives the port from the local QPN instead, so this equivalence
 holds on hardware NICs only.
 
 **Targets.** The monitor groups the connections of each local RNIC into flows
-(remote GID and effective label), resolves the remote GIDs through
-`GetTargetRnicInfo` (the controller returns the responder QPN and ToR of
-every registered RNIC; unregistered remotes stay unprobed and are retried),
-and pushes one `SERVICE_TRACING` target per flow to the RNIC's prober.
+by remote GID and effective label. It skips lookups and retries for local
+flows, whose probes might never reach the fabric, and for flows that need
+a different address family at `gid_index`. The agent reads the GID tables
+of all RDMA devices in sysfs at the first rebuild and at every full refresh.
+If a read fails, it keeps the previous set. At startup it uses the readable
+entries and its own probing GIDs.
+
+For the remaining flows, `GetTargetRnicInfo` supplies the responder QPN and
+ToR of each resolved peer. The monitor pushes one `SERVICE_TRACING` target
+per resolved flow to the RNIC's prober.
 Targets are rebuilt about a second after the connection set changes and
 re-resolved every `pinglist_update_interval_sec`, since a restarted peer
 agent has a new responder QPN. Connections that predate the agent are not

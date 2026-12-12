@@ -6,6 +6,9 @@ All notable changes to this project are documented in this file.
 
 ### Changed
 
+- Require Go 1.27.5 or later, the security release of 2026-12-08
+  (`encoding/json`, `encoding/json/v2`, `mime`, `mime/multipart` and
+  `net/http`), and build with Zig 0.17.1.
 - The README now links to [guides](README.md#documentation) for setup,
   configuration, deployment, observability, architecture and development.
 

@@ -29,13 +29,13 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v7.1.0
         with:
-          go-version: '1.27.4'
+          go-version: '1.27.5'
           cache: false
 
       - name: Set up Zig
         uses: mlugg/setup-zig@v2.2.1
         with:
-          version: 0.17.0
+          version: 0.17.1
           use-cache: false
 
       - name: Install system dependencies

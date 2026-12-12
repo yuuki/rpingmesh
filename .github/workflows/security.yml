@@ -55,7 +55,7 @@ jobs:
         if: matrix.language == 'go'
         uses: mlugg/setup-zig@v2.2.1
         with:
-          version: 0.17.0
+          version: 0.17.1
 
       - name: Install system dependencies (protoc, libibverbs, librdmacm)
         if: matrix.language == 'go'

@@ -15,8 +15,8 @@
 
 FROM debian:trixie-slim
 
-ARG GO_VERSION=1.27.4
-ARG ZIG_VERSION=0.17.0
+ARG GO_VERSION=1.27.5
+ARG ZIG_VERSION=0.17.1
 
 # Install runtime and build dependencies
 RUN apt-get update && apt-get install -y --no-install-recommends \

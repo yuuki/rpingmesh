@@ -19,10 +19,9 @@ port that has a netdev:
     samples. These counters include all traffic in that priority, not only
     RoCE, and pause counters move only under congestion.
 
-It only suggests: confirm the choice with the README section "Choosing
-`traffic_class` and `service_level`" and with the network team (switch
-classification and re-marking are not visible from the hosts). Nothing is
-written to any config.
+Check the suggested values against docs/configuration.md and confirm them
+with the network team. Hosts cannot see how switches classify and re-mark
+traffic. This script leaves the configuration unchanged.
 """
 
 import argparse

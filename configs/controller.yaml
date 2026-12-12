@@ -8,8 +8,7 @@ listen_addr: ":50051"
 #   PostgreSQL: postgres://user@host:5432/dbname?sslmode=verify-full
 # Keep a PostgreSQL password out of this file: use PGPASSFILE (see
 # packaging/systemd/rpingmesh-controller.service.d/40-postgresql-pgpass.conf)
-# or RPINGMESH_DATABASE_URI in /etc/rpingmesh/controller.env. See README
-# "Using PostgreSQL".
+# or RPINGMESH_DATABASE_URI in /etc/rpingmesh/controller.env. See docs/deployment.md.
 database_uri: "http://localhost:4001"  # rqlite address
 # Seconds to keep retrying the database connection and schema setup at
 # startup (exponential backoff from 1s up to 30s), so the controller tolerates
@@ -58,7 +57,7 @@ otel_collector_addr: "localhost:4317"    # OTLP endpoint for analyzer metrics
 # authentication. With TLS on, the collector's certificate chain and host name
 # are verified and a failed handshake fails the export (no plaintext
 # fallback). The CA bundle and the token are read once at startup: changing
-# them needs a restart. See README "OTLP export security" for the staged
+# them needs a restart. See docs/configuration.md for the staged
 # migration.
 otel_collector_tls_enabled: false       # true or false only; "yes" is an error
 otel_collector_tls_ca_file: ""          # PEM CA bundle; empty = system roots

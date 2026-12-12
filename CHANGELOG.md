@@ -24,6 +24,8 @@ All notable changes to this project are documented in this file.
   targets` log has `local` and `family_mismatch` counts, and the controller's
   `Resolved service tracing targets` log an `excluded` count next to
   `unregistered`.
+- The README now links to [guides](README.md#documentation) for setup,
+  configuration, deployment, observability, architecture and development.
 
 ### Removed
 

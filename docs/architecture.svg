@@ -1,0 +1,61 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="484" viewBox="0 0 960 484" role="img" aria-labelledby="title desc">
+  <title id="title">R-Pingmesh architecture</title>
+  <desc id="desc">Agents register with the controller over gRPC, receive pinglists and report path summaries. The controller uses rqlite or PostgreSQL. Agents exchange probes and acknowledgments directly over RoCEv2. Both the agents and controller export OTLP metrics.</desc>
+  <defs>
+    <style>
+      text { font: 18px Arial, sans-serif; fill: #33465f; text-anchor: middle }
+      .heading { font-size: 23px; font-weight: bold; fill: #102947 }
+      .agent { fill: #fff; stroke: #68a499; stroke-width: 1.7 }
+      .label { font-size: 18px; font-weight: bold; fill: #1c56a0 }
+      .control { fill: none; stroke: #3069ae; stroke-width: 2.5; marker-start: url(#blue); marker-end: url(#blue) }
+      .metrics { fill: none; stroke: #7356ad; stroke-width: 2.5; stroke-dasharray: 6 5; marker-end: url(#purple) }
+    </style>
+    <marker id="blue" markerWidth="5" markerHeight="6" refX="4" refY="3" orient="auto-start-reverse">
+      <path d="M0 0 5 3 0 6Z" fill="#3069ae"/>
+    </marker>
+    <marker id="purple" markerWidth="5" markerHeight="6" refX="4" refY="3" orient="auto">
+      <path d="M0 0 5 3 0 6Z" fill="#7356ad"/>
+    </marker>
+    <g id="nic" fill="none" stroke="#087569" stroke-width="2.4" stroke-linejoin="round">
+      <rect width="34" height="25" rx="4"/>
+      <path d="M5 6h9v10H5zM20 7h9M20 13h9M8 25v6m6-6v6m6-6v6m6-6v6"/>
+    </g>
+  </defs>
+  <rect width="960" height="484" rx="18" fill="#f6f9fc"/>
+
+  <!-- Control plane and registry -->
+  <rect x="74" y="24" width="432" height="108" rx="13" fill="#e7f1ff" stroke="#769cd0" stroke-width="1.7"/>
+  <text class="heading" x="290" y="70">Controller</text>
+  <text x="290" y="101">Pinglists and per-path SLO analysis</text>
+  <path class="control" d="M512 78H584"/>
+  <rect x="590" y="24" width="296" height="108" rx="13" fill="#fff" stroke="#98aabe" stroke-width="1.7"/>
+  <text class="heading" x="738" y="70">RNIC registry</text>
+  <text x="738" y="101">rqlite or PostgreSQL</text>
+
+  <path class="control" d="M219 138V220"/>
+  <path class="control" d="M422 138V163H741V220"/>
+  <text class="label" x="480" y="192">gRPC</text>
+  <text x="480" y="216">Registration, pinglists and summaries</text>
+
+  <!-- Peer probes stay on the fabric -->
+  <rect class="agent" x="74" y="226" width="290" height="140" rx="13"/>
+  <rect class="agent" x="596" y="226" width="290" height="140" rx="13"/>
+  <use href="#nic" x="101" y="248"/>
+  <use href="#nic" x="623" y="248"/>
+  <text class="heading" x="237" y="270">Agent on host A</text>
+  <text class="heading" x="759" y="270">Agent on host B</text>
+  <text x="219" y="310">Prober and responder</text>
+  <text x="219" y="337">per RNIC</text>
+  <text x="741" y="310">Prober and responder</text>
+  <text x="741" y="337">per RNIC</text>
+  <text x="480" y="273" style="fill:#07685e;font-weight:bold">RoCEv2 · UD</text>
+  <path d="M370 293H588m-12-7 12 7-12 7M590 311H372m12-7-12 7 12 7" fill="none" stroke="#087569" stroke-width="3"/>
+  <text x="480" y="343">Probes and ACKs</text>
+
+  <!-- OTLP export -->
+  <path class="metrics" d="M74 78H34V433H68"/>
+  <path class="metrics" d="M219 366V399"/>
+  <path class="metrics" d="M741 366V399"/>
+  <rect x="74" y="405" width="812" height="56" rx="12" fill="#f0ecfc" stroke="#ad99d5" stroke-width="1.7"/>
+  <text x="480" y="440" style="fill:#533986;font-size:21px;font-weight:bold">OpenTelemetry Collector · OTLP metrics</text>
+</svg>

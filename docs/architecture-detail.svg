@@ -1,0 +1,118 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1040" height="946" viewBox="0 0 1040 946" role="img" aria-labelledby="title desc">
+  <title id="title">R-Pingmesh from target selection to path analysis</title>
+  <desc id="desc">The controller selects targets using the RNIC registry. On host A the cluster monitor and optional service monitor feed a per-RNIC prober. The Zig bridge sends a probe to host B and delivers received ACKs through a ring. The prober sends results to the metrics exporter and the analysis reporter. The reporter sends path summaries to the controller.</desc>
+  <defs>
+    <style>
+      text { font: 19px Arial, sans-serif; text-anchor: middle; fill: #33465f }
+      .title { font-weight: bold; font-size: 23px; fill: #102947 }
+      .zone { font-size: 17px; font-weight: bold; letter-spacing: 1.8px; text-anchor: start; fill: #23538c }
+      .note { font-size: 17px; text-anchor: end }
+      .rpc { font: bold 17px monospace; fill: #1c56a0 }
+      .control { fill: #fff; stroke: #769cd0; stroke-width: 1.6 }
+      .data { fill: #fff; stroke: #52958b; stroke-width: 1.6 }
+      .result { fill: #f4f0ff; stroke: #ad99d5; stroke-width: 1.6 }
+      .blue, .green, .purple { fill: none; stroke-width: 2.6; stroke-linejoin: round }
+      .blue { stroke: #3069ae; marker-end: url(#b) }
+      .green { stroke: #087569; marker-end: url(#g) }
+      .purple { stroke: #7356ad; marker-end: url(#p) }
+    </style>
+    <marker id="b" markerWidth="5" markerHeight="6" refX="4" refY="3" orient="auto-start-reverse">
+      <path d="M0 0 5 3 0 6Z" fill="#3069ae"/>
+    </marker>
+    <marker id="g" markerWidth="5" markerHeight="6" refX="4" refY="3" orient="auto">
+      <path d="M0 0 5 3 0 6Z" fill="#087569"/>
+    </marker>
+    <marker id="p" markerWidth="5" markerHeight="6" refX="4" refY="3" orient="auto">
+      <path d="M0 0 5 3 0 6Z" fill="#7356ad"/>
+    </marker>
+  </defs>
+  <rect width="1040" height="946" rx="16" fill="#f6f9fc"/>
+
+  <!-- Controller and the two kinds of target lookup -->
+  <rect x="16" y="16" width="1008" height="182" rx="15" fill="#e3efff"/>
+  <text class="zone" x="36" y="50">CONTROLLER</text>
+  <text class="note" x="1004" y="50">Agents register their RNICs at startup and every 60 seconds.</text>
+  <rect class="control" x="36" y="69" width="284" height="108" rx="10"/>
+  <text class="title" x="178" y="102">Target selection</text>
+  <text x="178" y="133">Same-rack mesh and</text>
+  <text x="178" y="158">inter-rack samples</text>
+  <path class="blue" d="M372 123H326"/>
+  <rect class="control" x="372" y="69" width="284" height="108" rx="10"/>
+  <text class="title" x="514" y="102">RNIC registry</text>
+  <text x="514" y="133">GIDs, queues and racks</text>
+  <text x="514" y="158">rqlite or PostgreSQL</text>
+  <rect class="result" x="708" y="69" width="296" height="108" rx="10"/>
+  <text class="title" x="856" y="102">SLO analyzer</text>
+  <text x="856" y="133">Loss and p99 network RTT</text>
+  <text x="856" y="158">Logs and OTLP metrics</text>
+
+  <!-- The gRPC labels identify requests and responses. -->
+  <rect x="16" y="264" width="1008" height="476" rx="15" fill="#e1f3ef"/>
+  <text class="zone" x="36" y="295" style="fill:#07685e">HOST A</text>
+  <path class="blue" marker-start="url(#b)" d="M178 183V305"/>
+  <path class="blue" marker-start="url(#b)" d="M514 183V305"/>
+  <path class="blue" d="M856 311V183"/>
+  <g fill="#f6f9fc">
+    <rect x="99" y="213" width="158" height="36"/>
+    <rect x="406" y="213" width="216" height="36"/>
+    <rect x="739" y="213" width="234" height="36"/>
+  </g>
+  <text class="rpc" x="178" y="237">GetPinglist</text>
+  <text class="rpc" x="514" y="237">GetTargetRnicInfo</text>
+  <text class="rpc" x="856" y="237">ReportProbeAnalysis</text>
+
+  <rect class="control" x="36" y="311" width="284" height="110" rx="10"/>
+  <text class="title" x="178" y="346">Cluster monitor</text>
+  <text x="178" y="377">Per-RNIC targets and</text>
+  <text x="178" y="402">ECMP flow labels</text>
+  <rect class="control" x="372" y="311" width="284" height="110" rx="10" stroke-dasharray="7 4"/>
+  <text class="title" x="514" y="346">Service monitor</text>
+  <text x="514" y="377">Optional eBPF tracing</text>
+  <text x="514" y="402">Application flow labels</text>
+  <path class="blue" d="M178 421V457"/>
+  <path class="blue" d="M514 421V457"/>
+
+  <!-- Local data path and two independent consumers of results -->
+  <rect class="data" x="36" y="463" width="620" height="96" rx="10"/>
+  <text class="title" x="346" y="500">Prober · one per RNIC</text>
+  <text x="346" y="533">Paces sends, matches ACK pairs and calculates RTT</text>
+  <rect class="result" x="708" y="311" width="296" height="110" rx="10"/>
+  <text class="title" x="856" y="346">Analysis reporter</text>
+  <text x="856" y="377">Per-path windows for</text>
+  <text x="856" y="402">cluster and service traffic</text>
+  <path class="purple" d="M656 511H702"/>
+  <rect class="result" x="708" y="463" width="296" height="96" rx="10"/>
+  <text class="title" x="856" y="500">Probe results</text>
+  <text x="856" y="533">Shared across RNICs</text>
+  <path class="purple" d="M856 463V427"/>
+  <path class="purple" d="M856 559V605"/>
+  <rect class="result" x="708" y="611" width="296" height="108" rx="10"/>
+  <text class="title" x="856" y="646">OTLP exporter</text>
+  <text x="856" y="677">Counters and histograms</text>
+  <text x="856" y="702">to the collector</text>
+
+  <path class="green" d="M178 559V605"/>
+  <path class="green" d="M514 611V565"/>
+  <text x="104" y="591">C ABI</text>
+  <text x="440" y="591">Events</text>
+  <rect class="data" x="36" y="611" width="620" height="108" rx="10"/>
+  <text class="title" x="346" y="646">Zig RDMA bridge · libibverbs</text>
+  <path d="M346 659V706" stroke="#a7cec7" stroke-width="2"/>
+  <text x="191" y="677">Serialize and post</text>
+  <text x="191" y="702">the UD probe</text>
+  <text x="501" y="677">CQ poller writes to</text>
+  <text x="501" y="702">the SPSC event ring</text>
+
+  <!-- One exchange. The peer can also initiate its own probes. -->
+  <rect x="16" y="800" width="1008" height="130" rx="15" fill="#e1f3ef"/>
+  <path class="green" d="M178 719V817"/>
+  <path class="green" d="M514 823V725"/>
+  <text x="109" y="778" style="fill:#07685e;font-weight:bold">Probe</text>
+  <text x="431" y="778" style="fill:#07685e;font-weight:bold">Two ACKs</text>
+  <text x="856" y="778" style="fill:#07685e;font-weight:bold">RoCEv2 fabric</text>
+  <rect class="data" x="36" y="823" width="620" height="85" rx="10"/>
+  <text class="title" x="346" y="856">Responder · one per RNIC</text>
+  <text x="346" y="887">Go posts ACK 1. Its send completion triggers ACK 2 in Zig.</text>
+  <text class="zone" x="710" y="855" style="fill:#07685e">HOST B</text>
+  <text x="710" y="887" style="text-anchor:start">Peer agent</text>
+</svg>

@@ -85,6 +85,8 @@ func (mc *MetricsCollector) serviceDeviceSamples(samples []ServiceTracingDevice)
 		total.Connections += d.Connections
 		total.FlowsProbed += d.FlowsProbed
 		total.FlowsUnresolved += d.FlowsUnresolved
+		total.FlowsLocal += d.FlowsLocal
+		total.FlowsFamilyMismatch += d.FlowsFamilyMismatch
 		counts[k] = total
 	}
 	out := make([]ServiceTracingDevice, 0, len(counts))

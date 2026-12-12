@@ -31,11 +31,53 @@ const (
 	// it stays below the controller's MaxTargetRnicInfoGIDs.
 	serviceResolveBatch = 1024
 
-	// serviceUnresolvedRetry is how soon a GID the controller did not know
+	// serviceUnresolvedRetry is how soon a GID the controller did not resolve
 	// is asked for again, so a peer whose agent registers after the flow
-	// opened is picked up well before the next full refresh.
+	// opened is picked up well before the next full refresh. GIDs the agent
+	// itself rules out (flowLocal, flowFamilyMismatch) are never asked for,
+	// so they do not keep this retry going.
 	serviceUnresolvedRetry = 60 * time.Second
 )
+
+// flowState is what became of a traced service flow, reported as the state
+// attribute of rpingmesh.agent.service_flows.
+type flowState int
+
+const (
+	// flowProbed: the controller resolved the remote GID and the flow is
+	// probed.
+	flowProbed flowState = iota
+	// flowUnresolved: the controller omitted the GID (missing or stale
+	// registration, or controller exclusion), or a lookup failed without
+	// a cached target. Asked again after serviceUnresolvedRetry.
+	flowUnresolved
+	// flowLocal: the remote GID belongs to an RDMA device of this host, the
+	// flow's own RNIC included. Such a flow is not probed, since the probe
+	// may never reach the fabric, and that does not change with time.
+	flowLocal
+	// flowFamilyMismatch: the remote GID is of another address family than
+	// the agent's probing GID on the device, so no address handle to it can
+	// be created from that GID. It lasts until gid_index is changed.
+	flowFamilyMismatch
+)
+
+// flowCounts counts the distinct flows of one device by state.
+type flowCounts struct {
+	probed, unresolved, local, familyMismatch int
+}
+
+func (c *flowCounts) add(s flowState) {
+	switch s {
+	case flowProbed:
+		c.probed++
+	case flowUnresolved:
+		c.unresolved++
+	case flowLocal:
+		c.local++
+	case flowFamilyMismatch:
+		c.familyMismatch++
+	}
+}
 
 // serviceTargetResolver is the subset of the controller client the service
 // monitor uses, declared here so tests can inject a fake.
@@ -81,7 +123,9 @@ type serviceFlowKey struct {
 }
 
 // resolvedTarget is the controller's answer for one remote GID; a nil target
-// means the GID is not registered (no agent on that RNIC).
+// means the controller left the GID out: it is not registered (no agent on
+// that RNIC), or the controller's own exclusion applied to a GID the agent
+// did not recognize as local.
 type resolvedTarget struct {
 	target     *controller_agent.PingTarget
 	resolvedAt time.Time
@@ -89,6 +133,8 @@ type resolvedTarget struct {
 
 type serviceDeviceState struct {
 	ServiceDevice
+	// family is the address family of the probing GID (probe.GIDFamily).
+	family string
 	// cache holds the resolved targets by remote GID string. Owned by the
 	// monitor goroutine.
 	cache map[string]*resolvedTarget
@@ -96,18 +142,21 @@ type serviceDeviceState struct {
 	// probing GID, so each mismatch is reported once.
 	warnedSGID map[uint8]bool
 	// Last rebuild's counts, for the metrics callback. Guarded by statsMu.
-	connections, flowsProbed, flowsUnresolved int
-	services                                  []telemetry.ServiceTracingDevice
+	connections int
+	flows       flowCounts
+	services    []telemetry.ServiceTracingDevice
 }
 
 // ServiceMonitor turns the tracer's QP lifecycle events into SERVICE_TRACING
 // probe targets (paper section 4.2.2): it folds the events into a connection
 // table, groups the live connections of each local RNIC into flows (remote
-// GID and effective flow label), asks the controller for the responder QPN
-// and ToR of each remote GID, and pushes one target per flow, stamped with
-// the flow's label, to the device's prober. Targets are rebuilt shortly
-// after the connection set changes and re-resolved on every refresh
-// interval, since a peer agent that restarts gets a new responder QPN.
+// GID and effective flow label), sets aside the flows it cannot or must not
+// probe (a remote GID of this host or of another address family), asks the
+// controller for the responder QPN and ToR of each remaining remote GID, and
+// pushes one target per flow, stamped with the flow's label, to the device's
+// prober. Targets are rebuilt shortly after the connection set changes and
+// re-resolved on every refresh interval, since a peer agent that restarts
+// gets a new responder QPN.
 type ServiceMonitor struct {
 	lifecycle
 	agentID     string
@@ -123,13 +172,18 @@ type ServiceMonitor struct {
 	// device that appeared after startup). Publication is guarded by statsMu.
 	devNumbers map[uint32]string
 	sysfsRoot  string
+	// localGIDs holds every GID of the host's RDMA devices: the agent's
+	// probing GIDs plus the sysfs GID tables, read on the first rebuild and
+	// on every full refresh. Owned by the monitor goroutine.
+	localGIDs map[[16]byte]struct{}
 
 	refreshInterval time.Duration
 	debounce        time.Duration
 	// unresolvedRetry is how long a negative or failed resolution is kept
 	// before the remote is asked for again; a rebuild that left flows
 	// unresolved arms a timer for it, so the retry does not depend on
-	// further connection events.
+	// further connection events. Local and cross-family flows are not
+	// unresolved and do not arm it.
 	unresolvedRetry time.Duration
 	// changed is signalled (non-blockingly) by the event handler when the
 	// connection set changed; capacity 1 coalesces bursts.
@@ -190,6 +244,7 @@ func NewServiceMonitor(
 	for _, d := range devices {
 		m.devices[d.Name] = &serviceDeviceState{
 			ServiceDevice: d,
+			family:        probe.GIDFamily(d.GID),
 			cache:         make(map[string]*resolvedTarget),
 			warnedSGID:    make(map[uint8]bool),
 		}
@@ -485,6 +540,62 @@ func (m *ServiceMonitor) connectionsByDevice() (map[string][]servicetrace.Connec
 	return perDevice, other
 }
 
+// loadLocalGIDs (re)builds the set of GIDs that belong to this host: the
+// probing GID of every monitored device and the GID tables of all RDMA
+// devices in sysfs, which also cover devices the agent does not probe from
+// and GIDs at other indexes than gid_index. When sysfs cannot be read the
+// previous set is kept. On the first scan, use whatever was readable
+// together with the probing GIDs.
+func (m *ServiceMonitor) loadLocalGIDs() {
+	tables, err := servicetrace.LocalGIDs(m.sysfsRoot)
+	if err != nil {
+		m.logger.Warn().Err(err).
+			Msg("Could not read all RDMA GID tables in sysfs. Local flow classification may be incomplete or stale")
+		if m.localGIDs != nil {
+			return
+		}
+	}
+	local := make(map[[16]byte]struct{}, len(tables)+len(m.devices))
+	for gid := range tables {
+		local[gid] = struct{}{}
+	}
+	for _, d := range m.devices {
+		if gid, err := probe.ParseGID(d.GID); err == nil {
+			local[gid] = struct{}{}
+		}
+	}
+	m.localGIDs = local
+	m.logger.Debug().Int("gids", len(local)).Msg("Loaded the GIDs of this host")
+}
+
+// excludedFlow reports whether the agent itself rules out probing a flow of
+// d to remote, and why: a GID of this host (checked first, so a local GID of
+// another family is local), or a GID of another address family than d's
+// probing GID. The controller applies the same two rules to the GIDs it has
+// registered (pinglist shouldProbe). Checking here also covers GIDs the
+// controller has never seen.
+func (m *ServiceMonitor) excludedFlow(d *serviceDeviceState, remote [16]byte, remoteStr string) (flowState, bool) {
+	if _, ok := m.localGIDs[remote]; ok {
+		return flowLocal, true
+	}
+	if probe.GIDFamily(remoteStr) != d.family {
+		return flowFamilyMismatch, true
+	}
+	return 0, false
+}
+
+// flowStateOf is the state of a flow of d to remote after resolution.
+func (m *ServiceMonitor) flowStateOf(d *serviceDeviceState, remote [16]byte) flowState {
+	gid := probe.FormatGID(remote)
+	if state, excluded := m.excludedFlow(d, remote, gid); excluded {
+		return state
+	}
+	if entry := d.cache[gid]; entry != nil && entry.target != nil {
+		return flowProbed
+	}
+	return flowUnresolved
+}
+
 // rebuild reconciles the table, groups the live connections into flows per
 // device, resolves their remote GIDs (all of them when resolveAll, else only
 // the unknown ones) and pushes the resulting targets to each device's
@@ -492,6 +603,9 @@ func (m *ServiceMonitor) connectionsByDevice() (map[string][]servicetrace.Connec
 // schedule a retry.
 func (m *ServiceMonitor) rebuild(ctx context.Context, resolveAll bool) (unresolvedLeft bool) {
 	m.reconcile()
+	if resolveAll || m.localGIDs == nil {
+		m.loadLocalGIDs()
+	}
 	perDevice, other := m.connectionsByDevice()
 	var services map[uint64]string
 	if len(m.serviceMapping) > 0 {
@@ -547,18 +661,23 @@ func (m *ServiceMonitor) rebuildDevice(ctx context.Context, d *serviceDeviceStat
 			counts[label].Connections++
 		}
 	}
-	targets, unresolved := m.resolveFlows(ctx, d, flows, resolveAll)
+	targets, flowCount := m.resolveFlows(ctx, d, flows, resolveAll)
 	var targetServices map[*controller_agent.PingTarget][]string
 	if len(flowServices) > 0 {
 		targetServices = make(map[*controller_agent.PingTarget][]string, len(targets))
 	}
 	for key, labels := range flowServices {
-		entry := d.cache[probe.FormatGID(key.remoteGID)]
+		state := m.flowStateOf(d, key.remoteGID)
 		for label := range labels {
-			if entry != nil && entry.target != nil {
+			switch state {
+			case flowProbed:
 				counts[label].FlowsProbed++
-			} else {
+			case flowUnresolved:
 				counts[label].FlowsUnresolved++
+			case flowLocal:
+				counts[label].FlowsLocal++
+			case flowFamilyMismatch:
+				counts[label].FlowsFamilyMismatch++
 			}
 		}
 	}
@@ -576,8 +695,7 @@ func (m *ServiceMonitor) rebuildDevice(ctx context.Context, d *serviceDeviceStat
 
 	m.statsMu.Lock()
 	d.connections = len(conns)
-	d.flowsProbed = len(targets)
-	d.flowsUnresolved = unresolved
+	d.flows = flowCount
 	d.services = nil
 	for _, count := range counts {
 		d.services = append(d.services, *count)
@@ -589,25 +707,34 @@ func (m *ServiceMonitor) rebuildDevice(ctx context.Context, d *serviceDeviceStat
 		Str("device", d.Name).
 		Int("connections", len(conns)).
 		Int("flows", len(flows)).
-		Int("probed", len(targets)).
-		Int("unresolved", unresolved).
+		Int("probed", flowCount.probed).
+		Int("unresolved", flowCount.unresolved).
+		Int("local", flowCount.local).
+		Int("family_mismatch", flowCount.familyMismatch).
 		Bool("resolve_all", resolveAll).
 		Msg("Rebuilt service tracing targets")
-	return unresolved
+	return flowCount.unresolved
 }
 
 // resolveFlows returns one SERVICE_TRACING target per flow whose remote GID
-// the controller resolved, plus the number of flows left unresolved. The
-// device's cache keeps earlier answers; GIDs with no answer, or with a
-// negative answer older than serviceUnresolvedRetry, are asked again, and
-// every GID is asked when resolveAll is set.
-func (m *ServiceMonitor) resolveFlows(ctx context.Context, d *serviceDeviceState, flows map[serviceFlowKey]int, resolveAll bool) ([]*controller_agent.PingTarget, int) {
+// the controller resolved, plus the number of flows in each state. Flows the
+// agent rules out itself (excludedFlow) are counted and neither sent to the
+// controller nor cached. For the others the device's cache keeps earlier
+// answers; GIDs with no answer, or with a negative answer older than
+// serviceUnresolvedRetry, are asked again, and every GID is asked when
+// resolveAll is set.
+func (m *ServiceMonitor) resolveFlows(ctx context.Context, d *serviceDeviceState, flows map[serviceFlowKey]int, resolveAll bool) ([]*controller_agent.PingTarget, flowCounts) {
 	now := m.nowFn()
 	wanted := make(map[string]struct{}, len(flows))
 	var ask []string
 	for key := range flows {
 		gid := probe.FormatGID(key.remoteGID)
 		if _, seen := wanted[gid]; seen {
+			continue
+		}
+		if _, excluded := m.excludedFlow(d, key.remoteGID, gid); excluded {
+			// Not wanted: an answer cached before the GID became local is
+			// dropped below.
 			continue
 		}
 		wanted[gid] = struct{}{}
@@ -628,14 +755,14 @@ func (m *ServiceMonitor) resolveFlows(ctx context.Context, d *serviceDeviceState
 	m.resolve(ctx, d, ask, now)
 
 	targets := make([]*controller_agent.PingTarget, 0, len(flows))
-	unresolved := 0
+	var counts flowCounts
 	for key := range flows {
-		entry := d.cache[probe.FormatGID(key.remoteGID)]
-		if entry == nil || entry.target == nil {
-			unresolved++
+		state := m.flowStateOf(d, key.remoteGID)
+		counts.add(state)
+		if state != flowProbed {
 			continue
 		}
-		t := proto.Clone(entry.target).(*controller_agent.PingTarget)
+		t := proto.Clone(d.cache[probe.FormatGID(key.remoteGID)].target).(*controller_agent.PingTarget)
 		// The flow's own label, and only it: the probe must take the flow's
 		// path, not an ECMP sample.
 		t.FlowLabel = key.flowLabel
@@ -651,7 +778,7 @@ func (m *ServiceMonitor) resolveFlows(ctx context.Context, d *serviceDeviceState
 		}
 		return targets[i].GetFlowLabel() < targets[j].GetFlowLabel()
 	})
-	return targets, unresolved
+	return targets, counts
 }
 
 // resolve asks the controller for gids in batches and records every answer,
@@ -777,10 +904,12 @@ func (m *ServiceMonitor) Stats() telemetry.ServiceTracingSample {
 			continue
 		}
 		s.Devices = append(s.Devices, telemetry.ServiceTracingDevice{
-			RdmaDevice:      name,
-			Connections:     d.connections,
-			FlowsProbed:     d.flowsProbed,
-			FlowsUnresolved: d.flowsUnresolved,
+			RdmaDevice:          name,
+			Connections:         d.connections,
+			FlowsProbed:         d.flows.probed,
+			FlowsUnresolved:     d.flows.unresolved,
+			FlowsLocal:          d.flows.local,
+			FlowsFamilyMismatch: d.flows.familyMismatch,
 		})
 	}
 	return s

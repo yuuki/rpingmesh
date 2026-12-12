@@ -1077,9 +1077,8 @@ type ServiceTracingDevice struct {
 	// device.
 	Connections int
 	// The distinct service flows (remote GID and flow label) by state; each
-	// flow is in exactly one. FlowsProbed and FlowsUnresolved are the flows
-	// whose remote RNIC the controller did or did not resolve to a probe
-	// target (unresolved: no agent registered behind the remote GID).
+	// flow is in exactly one. FlowsProbed have a target. FlowsUnresolved
+	// have none after a controller omission or a failed lookup.
 	// FlowsLocal are the flows to a GID of the same host, and
 	// FlowsFamilyMismatch those to a GID of another address family than the
 	// agent's probing GID; the agent never asks the controller for either.
@@ -1151,16 +1150,19 @@ func (mc *MetricsCollector) RegisterServiceTracingCallback(read func() ServiceTr
 					attrs = append(attrs, attribute.String("service", d.Service))
 				}
 				o.ObserveInt64(mc.serviceConnections, int64(d.Connections), metric.WithAttributes(attrs...))
-				for _, f := range []struct {
-					state string
-					n     int
-				}{
-					{"probed", d.FlowsProbed},
-					{"unresolved", d.FlowsUnresolved},
-					{"local", d.FlowsLocal},
-					{"family_mismatch", d.FlowsFamilyMismatch},
-				} {
-					o.ObserveInt64(mc.serviceFlows, int64(f.n), withAttribute(attrs, "state", f.state))
+				// Keep the original zero-valued series. Empty exclusions would
+				// double the series count and can overflow the SDK's gauge limit.
+				o.ObserveInt64(mc.serviceFlows, int64(d.FlowsProbed),
+					withAttribute(attrs, "state", "probed"))
+				o.ObserveInt64(mc.serviceFlows, int64(d.FlowsUnresolved),
+					withAttribute(attrs, "state", "unresolved"))
+				if d.FlowsLocal > 0 {
+					o.ObserveInt64(mc.serviceFlows, int64(d.FlowsLocal),
+						withAttribute(attrs, "state", "local"))
+				}
+				if d.FlowsFamilyMismatch > 0 {
+					o.ObserveInt64(mc.serviceFlows, int64(d.FlowsFamilyMismatch),
+						withAttribute(attrs, "state", "family_mismatch"))
 				}
 			}
 			for _, e := range []labelledCount{

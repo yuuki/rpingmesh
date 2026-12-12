@@ -47,9 +47,9 @@ const (
 	// flowProbed: the controller resolved the remote GID and the flow is
 	// probed.
 	flowProbed flowState = iota
-	// flowUnresolved: the controller returned no target for the remote GID,
-	// because no agent is registered behind it (or its registration is
-	// stale), or the request failed. Asked again after serviceUnresolvedRetry.
+	// flowUnresolved: the controller omitted the GID (missing or stale
+	// registration, or controller exclusion), or a lookup failed without
+	// a cached target. Asked again after serviceUnresolvedRetry.
 	flowUnresolved
 	// flowLocal: the remote GID belongs to an RDMA device of this host, the
 	// flow's own RNIC included. Such a flow is not probed, since the probe
@@ -544,12 +544,13 @@ func (m *ServiceMonitor) connectionsByDevice() (map[string][]servicetrace.Connec
 // probing GID of every monitored device and the GID tables of all RDMA
 // devices in sysfs, which also cover devices the agent does not probe from
 // and GIDs at other indexes than gid_index. When sysfs cannot be read the
-// previous set is kept, or, without one, the probing GIDs alone are used.
+// previous set is kept. On the first scan, use whatever was readable
+// together with the probing GIDs.
 func (m *ServiceMonitor) loadLocalGIDs() {
 	tables, err := servicetrace.LocalGIDs(m.sysfsRoot)
 	if err != nil {
 		m.logger.Warn().Err(err).
-			Msg("Cannot read the RDMA GID tables in sysfs; flows to GIDs of this host other than the probing GIDs may be reported as unresolved")
+			Msg("Could not read all RDMA GID tables in sysfs. Local flow classification may be incomplete or stale")
 		if m.localGIDs != nil {
 			return
 		}
@@ -571,8 +572,8 @@ func (m *ServiceMonitor) loadLocalGIDs() {
 // d to remote, and why: a GID of this host (checked first, so a local GID of
 // another family is local), or a GID of another address family than d's
 // probing GID. The controller applies the same two rules to the GIDs it has
-// registered (pinglist shouldProbe); deciding here covers GIDs it has not,
-// and keeps what the controller leaves out to mean "no agent behind it".
+// registered (pinglist shouldProbe). Checking here also covers GIDs the
+// controller has never seen.
 func (m *ServiceMonitor) excludedFlow(d *serviceDeviceState, remote [16]byte, remoteStr string) (flowState, bool) {
 	if _, ok := m.localGIDs[remote]; ok {
 		return flowLocal, true

@@ -1,6 +1,7 @@
 package servicetrace
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -57,9 +58,9 @@ func UverbsDevices(sysfsRoot string) (map[uint32]string, error) {
 // (/sys/class/infiniband/<device>/ports/<port>/gids/<index>), whether or not
 // the agent probes from the device: the set a flow's remote GID is compared
 // with to tell that its peer is on this host. Empty table slots (the all-zero
-// GID) and entries that cannot be read or parsed are skipped, as is a device
-// that disappears during the scan; only a missing class directory is an
-// error.
+// GID), malformed entries and devices that disappear during the scan are
+// skipped. Other read failures return the readable subset and the first
+// error so the monitor can retain its previous snapshot.
 func LocalGIDs(sysfsRoot string) (map[[16]byte]struct{}, error) {
 	if sysfsRoot == "" {
 		sysfsRoot = DefaultSysfsRoot
@@ -70,21 +71,30 @@ func LocalGIDs(sysfsRoot string) (map[[16]byte]struct{}, error) {
 		return nil, err
 	}
 	out := make(map[[16]byte]struct{})
+	var readErr error
+	recordError := func(err error) {
+		if readErr == nil && !errors.Is(err, os.ErrNotExist) {
+			readErr = err
+		}
+	}
 	for _, dev := range devices {
 		portsDir := filepath.Join(classDir, dev.Name(), "ports")
 		ports, err := os.ReadDir(portsDir)
 		if err != nil {
+			recordError(err)
 			continue
 		}
 		for _, port := range ports {
 			gidsDir := filepath.Join(portsDir, port.Name(), "gids")
 			entries, err := os.ReadDir(gidsDir)
 			if err != nil {
+				recordError(err)
 				continue
 			}
 			for _, e := range entries {
 				b, err := os.ReadFile(filepath.Join(gidsDir, e.Name()))
 				if err != nil {
+					recordError(err)
 					continue
 				}
 				gid, err := probe.ParseGID(strings.TrimSpace(string(b)))
@@ -95,7 +105,7 @@ func LocalGIDs(sysfsRoot string) (map[[16]byte]struct{}, error) {
 			}
 		}
 	}
-	return out, nil
+	return out, readErr
 }
 
 // PortGID reads the GID at index of an RDMA device port from sysfs

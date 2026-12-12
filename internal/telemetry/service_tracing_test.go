@@ -1,11 +1,13 @@
 package telemetry
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/yuuki/rpingmesh/internal/probe"
 	"github.com/yuuki/rpingmesh/internal/testutil/otelmetrics"
 	"go.opentelemetry.io/otel/attribute"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 )
 
@@ -180,6 +182,40 @@ func TestUnboundQPsHaveOnlyDeviceLabels(t *testing.T) {
 		attrs := dp.Attributes
 		if attrs.Len() != 1 || !otelmetrics.HasAttributes(attrs, map[string]string{"source_rdma_device": "mlx5_0"}) {
 			t.Fatalf("unbound QP attributes = %v", attrs.ToSlice())
+		}
+	}
+}
+
+// With 512 active device/service pairs, emitting four states unconditionally
+// would overflow the SDK's default 2000-series limit even with no exclusions.
+func TestServiceFlowsCardinality(t *testing.T) {
+	var sample ServiceTracingSample
+	var labels []string
+	for i := range 64 {
+		service := fmt.Sprintf("service-%d", i)
+		labels = append(labels, service)
+		for j := range 8 {
+			sample.Devices = append(sample.Devices, ServiceTracingDevice{
+				RdmaDevice: fmt.Sprintf("mlx5_%d", j), Service: service, Connections: 1, FlowsProbed: 1,
+			})
+		}
+	}
+	mc, reader := newTestCollectorOn(t, []sdkmetric.Option{sdkmetric.WithCardinalityLimit(2000)},
+		WithServiceTracing(true), WithServiceLabels(labels))
+	if err := mc.RegisterServiceTracingCallback(func() ServiceTracingSample { return sample }); err != nil {
+		t.Fatal(err)
+	}
+	flows := gaugeValues(t, otelmetrics.Collect(t, reader), "rpingmesh.agent.service_flows")
+	if len(flows) != 2*len(sample.Devices) {
+		t.Fatalf("got %d series, want only probed and unresolved for each pair", len(flows))
+	}
+	for _, d := range sample.Devices {
+		for state, want := range map[string]int64{"probed": 1, "unresolved": 0} {
+			key := attrKey(attribute.NewSet(attribute.String("source_rdma_device", d.RdmaDevice),
+				attribute.String("service", d.Service), attribute.String("state", state)))
+			if got, ok := flows[key]; !ok || got != want {
+				t.Fatalf("%s = %d (present %v), want %d", key, got, ok, want)
+			}
 		}
 	}
 }

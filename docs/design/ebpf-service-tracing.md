@@ -186,10 +186,11 @@ the controller, so the monitor decides them before it asks:
 - **Local.** The remote GID is a GID of this host: one of the agent's probing
   GIDs, or an entry of the GID table of any RDMA device in sysfs
   (`/sys/class/infiniband/<device>/ports/<port>/gids/<index>`). The tables
-  are read at the first rebuild and at every full refresh; if they cannot be
-  read, the last set is kept, or the probing GIDs alone are used. The
-  controller makes the same exclusion by the registered hostname (the
-  pinglist generator's `shouldProbe`), but only for GIDs in the registry: a
+  are read at the first rebuild and at every full refresh. A device or
+  entry that disappears is skipped. On other read errors the agent keeps
+  the previous set. The first scan uses any readable entries plus the
+  probing GIDs. The controller makes the same exclusion by the registered
+  hostname in `shouldProbe`, but only for GIDs in the registry. A
   GID of a device the agent does not probe from, or at another index than
   `gid_index`, is not registered, and the controller cannot tell it from an
   RNIC without an agent.
@@ -197,18 +198,21 @@ the controller, so the monitor decides them before it asks:
   (`probe.GIDFamily`) than the probing GID of the flow's device. No address
   handle to it can be created from that GID, whatever the controller answers.
 
-Such flows are counted in `service_flows` under `state="local"` and
-`state="family_mismatch"`, are not sent to the controller, are not cached as
-negative answers and do not arm the retry timer. What the controller then
-leaves out of a response means that no agent is registered behind the GID
-(`state="unresolved"`), which is the case the one-minute retry exists for.
-A local GID of another family is local. The controller keeps its own
-exclusion for agents that predate this split; its `Resolved service tracing
-targets` log counts those GIDs as `excluded`.
+The local check takes precedence over the family check. Neither kind of
+flow triggers a controller lookup, a negative cache entry or a retry.
+The agent exports `local` and `family_mismatch` only for positive counts.
 
-A GID that becomes local between two refreshes is sent to the controller
-once more and is `unresolved` until the next refresh; one that stops being
-local is resolved again at the next refresh.
+The remaining flows are `probed` if a target is available and `unresolved`
+otherwise. A missing or stale registration and a controller exclusion
+both produce an omitted GID. The controller still checks older agents'
+requests and can identify same-host peers invisible to the agent. Its
+`Resolved service tracing targets` log counts exclusions separately.
+A failed lookup keeps any previous target. Flows without a target trigger
+the one-minute retry.
+
+Changes to the host's GIDs take effect on the next successful full
+refresh. Until then the agent may keep probing a cached target or retry
+an unresolved GID that has become local.
 
 ### QPs that predate the agent
 

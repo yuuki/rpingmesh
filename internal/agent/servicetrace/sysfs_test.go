@@ -109,3 +109,20 @@ func TestLocalGIDsMissingClass(t *testing.T) {
 		t.Fatal("expected an error without the infiniband class")
 	}
 }
+
+func TestLocalGIDsPartialScan(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "class/infiniband/mlx5_0/ports/1/gids")
+	// Reading slot 0 as a file fails. Slot 1 must still be available at startup.
+	if err := os.MkdirAll(filepath.Join(dir, "0"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(dir, "1"), "fe80::1\n")
+	gids, err := LocalGIDs(root)
+	if err == nil {
+		t.Fatal("expected an error for an incomplete scan")
+	}
+	if _, ok := gids[[16]byte{0xfe, 0x80, 15: 1}]; !ok {
+		t.Fatal("missing readable GID after a read error")
+	}
+}

@@ -841,3 +841,34 @@ func TestServiceMonitor_LocalGIDsWithoutSysfs(t *testing.T) {
 		t.Errorf("after sysfs became unreadable: stats = %+v, want the last set kept", d)
 	}
 }
+
+// Simulate a read error even when the tests run as root. Unlike ENOENT
+// (device removal), a symlink loop must not invalidate a known local GID.
+func TestServiceMonitor_PartialGIDReadFailure(t *testing.T) {
+	for _, path := range []string{"ports", "ports/1/gids", "ports/1/gids/3"} {
+		t.Run(path, func(t *testing.T) {
+			resolver := &fakeResolver{}
+			m := newTestServiceMonitor(t, resolver, &fakeEventSource{}, &fakeServiceProber{})
+			m.loadDeviceNumbers()
+			flowsTo(m, mustParseGID(t, "0000:0000:0000:0000:0000:ffff:0a00:0009"))
+			m.rebuild(t.Context(), true)
+
+			blocked := filepath.Join(m.sysfsRoot, "class/infiniband/mlx5_9", path)
+			if err := os.Rename(blocked, filepath.Join(m.sysfsRoot, "hidden")); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(filepath.Base(blocked), blocked); err != nil {
+				t.Fatal(err)
+			}
+			if m.rebuild(t.Context(), true) || resolver.callCount() != 0 || m.Stats().Devices[0].FlowsLocal != 1 {
+				t.Fatal("a partial read failure must keep the flow local without a lookup or retry")
+			}
+			if err := os.Remove(blocked); err != nil {
+				t.Fatal(err)
+			}
+			if !m.rebuild(t.Context(), true) || resolver.callCount() != 1 || m.Stats().Devices[0].FlowsUnresolved != 1 {
+				t.Fatal("a successful scan after removal must resolve the GID again")
+			}
+		})
+	}
+}

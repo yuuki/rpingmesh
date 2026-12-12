@@ -1113,9 +1113,29 @@ With `service_tracing_enabled`, the agent also exports:
 | `rpingmesh.agent.service_trace_active` | Gauge | `1` while the eBPF tracer is attached, `0` when service tracing is degraded |
 | `rpingmesh.agent.service_qps_unbound` | Gauge | Existing connected-transport user QPs without a usable recovered address vector; by `source_rdma_device`, excluded from probe targets |
 | `rpingmesh.agent.service_connections` | Gauge | Connected application queue pairs traced on a local RNIC, by `source_rdma_device` and optional `service` |
-| `rpingmesh.agent.service_flows` | Gauge | Distinct traced flows of a local RNIC, by `source_rdma_device`, optional `service`, and `state`: `probed`; `unresolved` when the controller has no registered agent behind the remote GID; `local` when the remote GID belongs to an RDMA device of the same host (the flow's own RNIC included); `family_mismatch` when the remote GID is of another address family than the agent's probing GID. Each flow is in exactly one state |
+| `rpingmesh.agent.service_flows` | Gauge | Distinct traced flows by `source_rdma_device`, optional `service`, and `state`. Each flow has one of the four states below |
 | `rpingmesh.agent.service_trace_events_total` | Counter | Queue pair lifecycle events, by `kind` (`create`, `connect`, `reset`, `destroy`, `context_close`, `unknown_qp`) |
 | `rpingmesh.agent.service_trace_dropped_total` | Counter | Events lost before reaching the connection table, by `reason` (`ring_buffer`, `parse`, `decode`) |
+
+The agent classifies each `service_flows` entry in this order.
+
+- `local` covers GIDs of this host, including the source RNIC itself.
+- `family_mismatch` covers other GIDs whose address family differs from
+  the device's probing GID.
+- `probed` means a probe target is available, including a cached target
+  retained after a failed refresh.
+- `unresolved` means no target is available for a remaining flow. The
+  registration may be missing or stale, the controller may have excluded
+  a peer the agent could not identify as local, or the lookup may have
+  failed. The agent retries these flows after one minute.
+
+`probed` and `unresolved` include zero counts. The agent exports `local`
+and `family_mismatch` only for positive counts. Allow up to four series
+per active device and service pair, including `_unspecified` when in use.
+Without service labels, count each device once. For N pairs, a
+`metrics_cardinality_limit` of at least 4 × N + 1 leaves room for the
+SDK's reserved overflow series. For example, 512 pairs can need 2049,
+above the default of 2000. Overflow can cause gauge totals to undercount.
 
 Probe metrics carry these attributes:
 
@@ -1437,18 +1457,16 @@ Soft-RoCE derives the port from the local QPN instead, so this equivalence
 holds on hardware NICs only.
 
 **Targets.** The monitor groups the connections of each local RNIC into flows
-(remote GID and effective label), resolves the remote GIDs through
-`GetTargetRnicInfo` (the controller returns the responder QPN and ToR of
-every registered RNIC; unregistered remotes stay unprobed and are retried),
-and pushes one `SERVICE_TRACING` target per flow to the RNIC's prober.
-Two kinds of flows are set aside before the controller is asked, and never
-retried: flows to a GID of the same host (`state="local"` in
-`service_flows`), whose probes might not reach the fabric, and flows to a GID
-of another address family than the one the agent probes from
-(`state="family_mismatch"`), which cannot be probed until `gid_index` selects
-a GID of the family the applications use. The agent reads the host's GIDs
-from the GID tables of all RDMA devices in sysfs, including devices it does
-not probe from, at every `pinglist_update_interval_sec`.
+by remote GID and effective label. It skips lookups and retries for local
+flows, whose probes might never reach the fabric, and for flows that need
+a different address family at `gid_index`. The agent reads the GID tables
+of all RDMA devices in sysfs at the first rebuild and at every full refresh.
+If a read fails, it keeps the previous set. At startup it uses the readable
+entries and its own probing GIDs.
+
+For the remaining flows, `GetTargetRnicInfo` supplies the responder QPN and
+ToR of each resolved peer. The monitor pushes one `SERVICE_TRACING` target
+per resolved flow to the RNIC's prober.
 Targets are rebuilt about a second after the connection set changes and
 re-resolved every `pinglist_update_interval_sec`, since a restarted peer
 agent has a new responder QPN. Connections that predate the agent are not

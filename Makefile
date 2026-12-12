@@ -64,11 +64,11 @@ AGENT_GLIBC_FLOOR := 2.34
 
 # Tool versions. CI pins the same versions (.github/workflows/test.yml and
 # security.yml); bump them together.
-GOLANGCI_LINT_VERSION      ?= v2.15.0
-GOVULNCHECK_VERSION        ?= v1.9.0
+GOLANGCI_LINT_VERSION      ?= v2.16.0
+GOVULNCHECK_VERSION        ?= v1.11.0
 ACTIONLINT_VERSION         ?= v1.7.12
-ZIZMOR_VERSION             ?= 1.32.0
-GH_ACTIONS_LOCK_VERSION    ?= v0.4.1
+ZIZMOR_VERSION             ?= 1.33.1
+GH_ACTIONS_LOCK_VERSION    ?= v0.5.1
 # protoc-gen-go follows google.golang.org/protobuf in go.mod; the gRPC plugin
 # is a separate module and is pinned here.
 PROTOC_GEN_GO_GRPC_VERSION ?= v1.6.2

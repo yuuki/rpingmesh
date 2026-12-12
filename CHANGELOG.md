@@ -9,6 +9,12 @@ All notable changes to this project are documented in this file.
 - Require Go 1.27.5 or later, the security release of 2026-12-08
   (`encoding/json`, `encoding/json/v2`, `mime`, `mime/multipart` and
   `net/http`), and build with Zig 0.17.1.
+- Update Go module dependencies: OpenTelemetry Go v1.48.0 (semantic
+  conventions v1.45.0 for the resource, as the SDK requires),
+  `go.opentelemetry.io/proto/otlp` v1.12.0, `google.golang.org/grpc` v1.86.0,
+  `github.com/jackc/pgx/v5` v5.13.0 and `golang.org/x/sys` v0.51.0. The
+  development tools pinned in the `Makefile` move to golangci-lint v2.16.0,
+  govulncheck v1.11.0, zizmor 1.33.1 and gh-actions-lock v0.5.1.
 - The README now links to [guides](README.md#documentation) for setup,
   configuration, deployment, observability, architecture and development.
 

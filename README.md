@@ -1113,7 +1113,7 @@ With `service_tracing_enabled`, the agent also exports:
 | `rpingmesh.agent.service_trace_active` | Gauge | `1` while the eBPF tracer is attached, `0` when service tracing is degraded |
 | `rpingmesh.agent.service_qps_unbound` | Gauge | Existing connected-transport user QPs without a usable recovered address vector; by `source_rdma_device`, excluded from probe targets |
 | `rpingmesh.agent.service_connections` | Gauge | Connected application queue pairs traced on a local RNIC, by `source_rdma_device` and optional `service` |
-| `rpingmesh.agent.service_flows` | Gauge | Distinct traced flows of a local RNIC, by `source_rdma_device`, optional `service`, and `state` (`probed`, or `unresolved` when the remote RNIC has no registered agent) |
+| `rpingmesh.agent.service_flows` | Gauge | Distinct traced flows of a local RNIC, by `source_rdma_device`, optional `service`, and `state`: `probed`; `unresolved` when the controller has no registered agent behind the remote GID; `local` when the remote GID belongs to an RDMA device of the same host (the flow's own RNIC included); `family_mismatch` when the remote GID is of another address family than the agent's probing GID. Each flow is in exactly one state |
 | `rpingmesh.agent.service_trace_events_total` | Counter | Queue pair lifecycle events, by `kind` (`create`, `connect`, `reset`, `destroy`, `context_close`, `unknown_qp`) |
 | `rpingmesh.agent.service_trace_dropped_total` | Counter | Events lost before reaching the connection table, by `reason` (`ring_buffer`, `parse`, `decode`) |
 
@@ -1441,6 +1441,14 @@ holds on hardware NICs only.
 `GetTargetRnicInfo` (the controller returns the responder QPN and ToR of
 every registered RNIC; unregistered remotes stay unprobed and are retried),
 and pushes one `SERVICE_TRACING` target per flow to the RNIC's prober.
+Two kinds of flows are set aside before the controller is asked, and never
+retried: flows to a GID of the same host (`state="local"` in
+`service_flows`), whose probes might not reach the fabric, and flows to a GID
+of another address family than the one the agent probes from
+(`state="family_mismatch"`), which cannot be probed until `gid_index` selects
+a GID of the family the applications use. The agent reads the host's GIDs
+from the GID tables of all RDMA devices in sysfs, including devices it does
+not probe from, at every `pinglist_update_interval_sec`.
 Targets are rebuilt about a second after the connection set changes and
 re-resolved every `pinglist_update_interval_sec`, since a restarted peer
 agent has a new responder QPN. Connections that predate the agent are not

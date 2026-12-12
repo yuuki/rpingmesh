@@ -634,3 +634,210 @@ func TestServiceMonitorResolvesNetlinkOwnerThreadGroup(t *testing.T) {
 		t.Fatalf("unknown owner TGID = %d", got)
 	}
 }
+
+// flowsTo opens one RC connection per GID on the monitored device, from the
+// source GID index the agent probes from.
+func flowsTo(m *ServiceMonitor, gids ...[16]byte) {
+	for i, gid := range gids {
+		handle := uint32(i + 1)
+		m.handleEvent(createRC(0x1000, testUverbsDev, handle, 0x100+handle))
+		m.handleEvent(connectTo(0x1000, handle, 0x200+handle, 0, gid, 3))
+	}
+}
+
+func mustParseGID(t *testing.T, s string) [16]byte {
+	t.Helper()
+	gid, err := probe.ParseGID(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return gid
+}
+
+// TestServiceMonitor_LocalFlowsNotResolved verifies that flows whose remote
+// GID belongs to this host are reported as local and kept away from the
+// controller: the device's own probing GID, another GID index of the device,
+// and a GID of an RDMA device the agent does not probe from (which the
+// controller, knowing only registered GIDs, would call unregistered). They
+// are not sent on a full refresh either, and do not ask for a retry.
+func TestServiceMonitor_LocalFlowsNotResolved(t *testing.T) {
+	resolver := &fakeResolver{targets: map[string]*controller_agent.PingTarget{
+		remoteGIDStr: {TargetGid: remoteGIDStr, TargetQpn: 77},
+	}}
+	prober := &fakeServiceProber{}
+	m := newTestServiceMonitor(t, resolver, &fakeEventSource{}, prober)
+	m.loadDeviceNumbers()
+	ctx := context.Background()
+
+	flowsTo(m,
+		mustParseGID(t, localGIDStr),
+		mustParseGID(t, "0000:0000:0000:0000:0000:ffff:c0a8:0001"), // mlx5_0, GID index 1
+		mustParseGID(t, "0000:0000:0000:0000:0000:ffff:0a00:0009"), // mlx5_9, not probed from
+		remoteGID,
+	)
+	for _, resolveAll := range []bool{false, true} {
+		if m.rebuild(ctx, resolveAll) {
+			t.Errorf("resolveAll=%v: local flows left the rebuild asking for a retry", resolveAll)
+		}
+		targets, _ := prober.last()
+		if len(targets) != 1 || targets[0].GetTargetGid() != remoteGIDStr {
+			t.Fatalf("resolveAll=%v: targets = %v, want only the remote flow", resolveAll, targets)
+		}
+		d := m.Stats().Devices[0]
+		if d.Connections != 4 || d.FlowsProbed != 1 || d.FlowsLocal != 3 || d.FlowsUnresolved != 0 || d.FlowsFamilyMismatch != 0 {
+			t.Errorf("resolveAll=%v: stats = %+v", resolveAll, d)
+		}
+	}
+	if len(resolver.calls) != 2 {
+		t.Fatalf("resolver called %d times, want 2 (the first rebuild and the full refresh)", len(resolver.calls))
+	}
+	for _, call := range resolver.calls {
+		if len(call) != 2 || call[1] != remoteGIDStr {
+			t.Errorf("resolver was asked for %v, want only %s", call[1:], remoteGIDStr)
+		}
+	}
+	if n := len(m.devices["mlx5_0"].cache); n != 1 {
+		t.Errorf("cache holds %d GIDs, want 1 (local GIDs are not cached)", n)
+	}
+}
+
+// TestServiceMonitor_FamilyMismatchNotResolved verifies that a flow to a GID
+// of another address family than the probing GID, which cannot be probed
+// from that GID, is reported as such and never sent to the controller.
+func TestServiceMonitor_FamilyMismatchNotResolved(t *testing.T) {
+	resolver := &fakeResolver{targets: map[string]*controller_agent.PingTarget{}}
+	prober := &fakeServiceProber{}
+	m := newTestServiceMonitor(t, resolver, &fakeEventSource{}, prober)
+	m.loadDeviceNumbers()
+	ctx := context.Background()
+
+	flowsTo(m, mustParseGID(t, "2001:0db8:0000:0000:0000:0000:0000:0002"))
+	for _, resolveAll := range []bool{false, true} {
+		if m.rebuild(ctx, resolveAll) {
+			t.Errorf("resolveAll=%v: a cross-family flow left the rebuild asking for a retry", resolveAll)
+		}
+		if targets, _ := prober.last(); len(targets) != 0 {
+			t.Fatalf("resolveAll=%v: a cross-family flow produced targets: %v", resolveAll, targets)
+		}
+		d := m.Stats().Devices[0]
+		if d.FlowsFamilyMismatch != 1 || d.FlowsUnresolved != 0 || d.FlowsLocal != 0 || d.FlowsProbed != 0 {
+			t.Errorf("resolveAll=%v: stats = %+v", resolveAll, d)
+		}
+	}
+	if resolver.callCount() != 0 {
+		t.Errorf("resolver was asked for a cross-family GID: %v", resolver.calls)
+	}
+}
+
+// TestServiceMonitor_LocalGIDOfOtherFamilyIsLocal verifies the order of the
+// two checks: a GID of this host is local whatever its address family.
+func TestServiceMonitor_LocalGIDOfOtherFamilyIsLocal(t *testing.T) {
+	resolver := &fakeResolver{targets: map[string]*controller_agent.PingTarget{}}
+	m := newTestServiceMonitor(t, resolver, &fakeEventSource{}, &fakeServiceProber{})
+	const linkLocal = "fe80:0000:0000:0000:0202:c9ff:fe00:0001"
+	path := filepath.Join(m.sysfsRoot, "class/infiniband/mlx5_0/ports/1/gids/0")
+	if err := os.WriteFile(path, []byte(linkLocal+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	m.loadDeviceNumbers()
+
+	flowsTo(m, mustParseGID(t, linkLocal))
+	m.rebuild(context.Background(), false)
+	if d := m.Stats().Devices[0]; d.FlowsLocal != 1 || d.FlowsFamilyMismatch != 0 {
+		t.Errorf("stats = %+v, want the flow counted as local", d)
+	}
+}
+
+// TestServiceMonitor_LocalGIDsRefreshed verifies that the host's GIDs are
+// re-read on a full refresh and only then: a GID that becomes local stops
+// being unresolved (and its cached negative answer is dropped), and one that
+// is no longer local is asked for again.
+func TestServiceMonitor_LocalGIDsRefreshed(t *testing.T) {
+	resolver := &fakeResolver{targets: map[string]*controller_agent.PingTarget{}}
+	prober := &fakeServiceProber{}
+	m := newTestServiceMonitor(t, resolver, &fakeEventSource{}, prober)
+	m.loadDeviceNumbers()
+	ctx := context.Background()
+
+	flowsTo(m, remoteGID)
+	if !m.rebuild(ctx, false) {
+		t.Fatal("an unresolved remote must ask for a retry")
+	}
+	if d := m.Stats().Devices[0]; d.FlowsUnresolved != 1 || d.FlowsLocal != 0 {
+		t.Fatalf("stats = %+v", d)
+	}
+
+	// The address is configured on another RDMA device of this host.
+	path := filepath.Join(m.sysfsRoot, "class/infiniband/mlx5_9/ports/1/gids/5")
+	if err := os.WriteFile(path, []byte(remoteGIDStr+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// An event-driven rebuild does not re-read sysfs.
+	if !m.rebuild(ctx, false) {
+		t.Error("the GID tables were re-read outside a full refresh")
+	}
+	calls := resolver.callCount()
+	if m.rebuild(ctx, true) {
+		t.Error("a flow to a GID that became local still asks for a retry")
+	}
+	if d := m.Stats().Devices[0]; d.FlowsLocal != 1 || d.FlowsUnresolved != 0 {
+		t.Errorf("after the address appeared: stats = %+v", d)
+	}
+	if resolver.callCount() != calls {
+		t.Errorf("the controller was asked for a GID of this host: %v", resolver.calls[calls:])
+	}
+	if n := len(m.devices["mlx5_0"].cache); n != 0 {
+		t.Errorf("cache holds %d GIDs, want 0 (the negative answer of a local GID is dropped)", n)
+	}
+
+	// The address moves to another host.
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if !m.rebuild(ctx, true) {
+		t.Error("a GID that is no longer local must be resolved again")
+	}
+	if d := m.Stats().Devices[0]; d.FlowsLocal != 0 || d.FlowsUnresolved != 1 {
+		t.Errorf("after the address left: stats = %+v", d)
+	}
+	if resolver.callCount() != calls+1 {
+		t.Errorf("resolver called %d more times, want 1", resolver.callCount()-calls)
+	}
+}
+
+// TestServiceMonitor_LocalGIDsWithoutSysfs verifies that without readable GID
+// tables the agent's own probing GIDs are still local, and that a later
+// failure keeps the last set that was read.
+func TestServiceMonitor_LocalGIDsWithoutSysfs(t *testing.T) {
+	resolver := &fakeResolver{targets: map[string]*controller_agent.PingTarget{}}
+	m := newTestServiceMonitor(t, resolver, &fakeEventSource{}, &fakeServiceProber{})
+	m.loadDeviceNumbers()
+	ctx := context.Background()
+	classDir := filepath.Join(m.sysfsRoot, "class/infiniband")
+	hidden := classDir + ".hidden"
+	if err := os.Rename(classDir, hidden); err != nil {
+		t.Fatal(err)
+	}
+
+	otherDevice := mustParseGID(t, "0000:0000:0000:0000:0000:ffff:0a00:0009")
+	flowsTo(m, mustParseGID(t, localGIDStr), otherDevice)
+	m.rebuild(ctx, false)
+	if d := m.Stats().Devices[0]; d.FlowsLocal != 1 || d.FlowsUnresolved != 1 {
+		t.Errorf("without sysfs: stats = %+v, want the probing GID local and the other GID unresolved", d)
+	}
+
+	if err := os.Rename(hidden, classDir); err != nil {
+		t.Fatal(err)
+	}
+	m.rebuild(ctx, true)
+	if d := m.Stats().Devices[0]; d.FlowsLocal != 2 || d.FlowsUnresolved != 0 {
+		t.Errorf("with sysfs: stats = %+v", d)
+	}
+	if err := os.Rename(classDir, hidden); err != nil {
+		t.Fatal(err)
+	}
+	m.rebuild(ctx, true)
+	if d := m.Stats().Devices[0]; d.FlowsLocal != 2 || d.FlowsUnresolved != 0 {
+		t.Errorf("after sysfs became unreadable: stats = %+v, want the last set kept", d)
+	}
+}

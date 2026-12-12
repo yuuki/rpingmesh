@@ -146,13 +146,14 @@ reads the flow's GID from sysfs and warns once per device and index.
   goroutine, rebuilds targets about one second after the connection set
   changed (coalescing a job start that opens thousands of QPs) and every
   `pinglist_update_interval_sec`. A rebuild groups each monitored device's
-  connections into flows keyed by (remote GID, effective flow label), asks
-  the controller for the remotes it has not resolved yet (or all of them on
-  the periodic refresh; unregistered remotes are retried after a minute by
-  a timer of their own, so the retry does not wait for the next connection
-  event), and pushes one `SERVICE_TRACING` `PingTarget` per flow, with
-  `flow_label` set to the flow's label and `flow_label_count` 1, to the
-  device's prober. Connections on devices the agent does not probe from are
+  connections into flows keyed by (remote GID, effective flow label), sets
+  aside the flows it rules out itself (see "Flows the agent does not
+  resolve" below), asks the controller for the remotes it has not resolved
+  yet (or all of them on the periodic refresh; unregistered remotes are
+  retried after a minute by a timer of their own, so the retry does not
+  wait for the next connection event), and pushes one `SERVICE_TRACING`
+  `PingTarget` per flow, with `flow_label` set to the flow's label and
+  `flow_label_count` 1, to the device's prober. Connections on devices the agent does not probe from are
   ignored. Before each rebuild the monitor reconciles the table against
   `/proc`: the ring buffer can drop events under load, and a lost context
   close would otherwise keep an exited process's connections forever, so
@@ -176,6 +177,38 @@ reads the flow's GID from sysfs and warns once per device and index.
   `service_trace_dropped_total`. The results fan-in tees them to the
   analysis reporter as well, once the controller has reported
   `service_path_summaries` at registration (see below).
+
+### Flows the agent does not resolve
+
+Two facts about a flow are known to the agent and not, or only in part, to
+the controller, so the monitor decides them before it asks:
+
+- **Local.** The remote GID is a GID of this host: one of the agent's probing
+  GIDs, or an entry of the GID table of any RDMA device in sysfs
+  (`/sys/class/infiniband/<device>/ports/<port>/gids/<index>`). The tables
+  are read at the first rebuild and at every full refresh; if they cannot be
+  read, the last set is kept, or the probing GIDs alone are used. The
+  controller makes the same exclusion by the registered hostname (the
+  pinglist generator's `shouldProbe`), but only for GIDs in the registry: a
+  GID of a device the agent does not probe from, or at another index than
+  `gid_index`, is not registered, and the controller cannot tell it from an
+  RNIC without an agent.
+- **Family mismatch.** The remote GID is of another address family
+  (`probe.GIDFamily`) than the probing GID of the flow's device. No address
+  handle to it can be created from that GID, whatever the controller answers.
+
+Such flows are counted in `service_flows` under `state="local"` and
+`state="family_mismatch"`, are not sent to the controller, are not cached as
+negative answers and do not arm the retry timer. What the controller then
+leaves out of a response means that no agent is registered behind the GID
+(`state="unresolved"`), which is the case the one-minute retry exists for.
+A local GID of another family is local. The controller keeps its own
+exclusion for agents that predate this split; its `Resolved service tracing
+targets` log counts those GIDs as `excluded`.
+
+A GID that becomes local between two refreshes is sent to the controller
+once more and is `unresolved` until the next refresh; one that stops being
+local is resolved again at the next refresh.
 
 ### QPs that predate the agent
 
@@ -363,8 +396,9 @@ without controller-side evaluation. The analyzer now evaluates both, apart:
   overview table lands on the SLIs of the service paths, not only on the
   cluster ones.
 - The controller's `GetTargetRnicInfo` looks each GID up in the registry and
-  applies the pinglist generator's self and same-host exclusion. The request
-  is capped at 4096 GIDs; the agent batches at 1024.
+  applies the pinglist generator's self, same-host and address-family
+  exclusion (a safety net for older agents: a current agent does not send
+  such GIDs). The request is capped at 4096 GIDs; the agent batches at 1024.
 
 ### Build and packaging
 

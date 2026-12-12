@@ -4,6 +4,25 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- `rpingmesh.agent.service_flows` has two more `state` values, and
+  `unresolved` no longer includes them (#155). A traced flow whose remote GID
+  belongs to an RDMA device of the same host is reported as `local`, and one
+  whose remote GID is of another address family than the agent's probing GID
+  as `family_mismatch`. Both were `unresolved` before, together with the
+  flows whose peer has no registered agent, which is all `unresolved` means
+  now. A dashboard or alert on `state="unresolved"` sees lower values on
+  hosts with such flows; the sum over `state` is unchanged.
+- The agent no longer asks the controller about those flows. It recognizes
+  them itself, from the GID tables of all RDMA devices in sysfs (read at
+  every `pinglist_update_interval_sec`) and from the family of its probing
+  GID, so they are left out of `GetTargetRnicInfo` and no longer keep the
+  one-minute retry of unresolved flows running. The `Rebuilt service tracing
+  targets` log has `local` and `family_mismatch` counts, and the controller's
+  `Resolved service tracing targets` log an `excluded` count next to
+  `unregistered`.
+
 ### Removed
 
 - The archived previous implementation under `legacy/` (a separate Go

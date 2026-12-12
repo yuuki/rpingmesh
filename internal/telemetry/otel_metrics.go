@@ -670,7 +670,7 @@ func registerInstruments(provider *sdkmetric.MeterProvider, options collectorOpt
 		mc.serviceQPsUnbound = r.gauge("rpingmesh.agent.service_qps_unbound",
 			"Existing user QPs without a usable recovered address vector", "{qp}")
 		mc.serviceFlows = r.gauge("rpingmesh.agent.service_flows",
-			"Distinct traced service flows of a local RNIC, by whether their remote RNIC resolved to a probe target", "{flow}")
+			"Distinct traced service flows of a local RNIC, by state: probed, or the reason they are not (unresolved, local, family_mismatch)", "{flow}")
 		mc.serviceTraceEvents = r.observableCounter("rpingmesh.agent.service_trace_events_total",
 			"Queue pair lifecycle events the service tracer processed, by kind", "{event}")
 		mc.serviceTraceDropped = r.observableCounter("rpingmesh.agent.service_trace_dropped_total",
@@ -1076,11 +1076,17 @@ type ServiceTracingDevice struct {
 	// Connections is the number of connected application QPs traced on the
 	// device.
 	Connections int
-	// FlowsProbed and FlowsUnresolved count the distinct service flows
-	// (remote GID and flow label) whose remote RNIC the controller did or
-	// did not resolve to a probe target.
-	FlowsProbed     int
-	FlowsUnresolved int
+	// The distinct service flows (remote GID and flow label) by state; each
+	// flow is in exactly one. FlowsProbed and FlowsUnresolved are the flows
+	// whose remote RNIC the controller did or did not resolve to a probe
+	// target (unresolved: no agent registered behind the remote GID).
+	// FlowsLocal are the flows to a GID of the same host, and
+	// FlowsFamilyMismatch those to a GID of another address family than the
+	// agent's probing GID; the agent never asks the controller for either.
+	FlowsProbed         int
+	FlowsUnresolved     int
+	FlowsLocal          int
+	FlowsFamilyMismatch int
 }
 
 // ServiceTracingSample is one reading of the service tracer's state for
@@ -1117,7 +1123,8 @@ type labelledCount struct {
 // RegisterServiceTracingCallback registers an OTel callback reporting the
 // service tracer's state: rpingmesh.agent.service_trace_active,
 // service_connections and service_flows (by source_rdma_device and, for the
-// flows, by state probed/unresolved), service_trace_events_total (by kind)
+// flows, by state probed/unresolved/local/family_mismatch),
+// service_trace_events_total (by kind)
 // and service_trace_dropped_total (by reason), plus service_qps_unbound
 // (by source_rdma_device only). read must be cheap; it runs
 // once per collection cycle. It is an error to call this without
@@ -1144,10 +1151,17 @@ func (mc *MetricsCollector) RegisterServiceTracingCallback(read func() ServiceTr
 					attrs = append(attrs, attribute.String("service", d.Service))
 				}
 				o.ObserveInt64(mc.serviceConnections, int64(d.Connections), metric.WithAttributes(attrs...))
-				o.ObserveInt64(mc.serviceFlows, int64(d.FlowsProbed),
-					withAttribute(attrs, "state", "probed"))
-				o.ObserveInt64(mc.serviceFlows, int64(d.FlowsUnresolved),
-					withAttribute(attrs, "state", "unresolved"))
+				for _, f := range []struct {
+					state string
+					n     int
+				}{
+					{"probed", d.FlowsProbed},
+					{"unresolved", d.FlowsUnresolved},
+					{"local", d.FlowsLocal},
+					{"family_mismatch", d.FlowsFamilyMismatch},
+				} {
+					o.ObserveInt64(mc.serviceFlows, int64(f.n), withAttribute(attrs, "state", f.state))
+				}
 			}
 			for _, e := range []labelledCount{
 				{"create", s.Creates}, {"connect", s.Connects}, {"reset", s.Resets},

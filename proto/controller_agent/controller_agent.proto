@@ -19,7 +19,9 @@ service ControllerService {
     // agent traced (paper section 4.2.2) into probe targets: the agent knows
     // only the destination GID of each flow and needs the responder QPN and
     // ToR the controller registered for that RNIC. Unknown GIDs (an RNIC
-    // without a running agent) are left out of the response.
+    // without a running agent) are left out of the response. Agents do not
+    // ask for GIDs of their own host or of another address family than
+    // requester_gid; agents up to v0.11.0 do.
     rpc GetTargetRnicInfo(TargetRnicInfoRequest) returns (TargetRnicInfoResponse);
 }
 
@@ -167,7 +169,8 @@ message TargetRnicInfoRequest {
     string agent_id = 1;
     // requester_gid is the GID of the local RNIC the flows belong to. The
     // controller excludes the requester's own host, as GetPinglist does,
-    // because a same-host probe never reaches the fabric.
+    // because a same-host probe may never reach the fabric, and GIDs of
+    // another address family, which cannot be probed from requester_gid.
     string requester_gid = 2;
     // target_gids are the destination GIDs to resolve, in the canonical
     // colon-separated hex form the registry stores. Duplicates are ignored.
@@ -176,8 +179,9 @@ message TargetRnicInfoRequest {
 
 // TargetRnicInfoResponse carries one PingTarget per resolved GID, with
 // pinglist_type SERVICE_TRACING and no flow-label set: the agent stamps the
-// service flow's own label. GIDs that are not registered, or that belong to
-// the requester's host, are omitted.
+// service flow's own label. GIDs that are not registered, that belong to the
+// requester's host, or that are of another address family than requester_gid
+// are omitted, without saying which of these applied.
 message TargetRnicInfoResponse {
     repeated PingTarget targets = 1;
 }

@@ -68,3 +68,44 @@ func TestPortGID(t *testing.T) {
 		t.Fatal("expected a parse error")
 	}
 }
+
+// TestLocalGIDs verifies that the GIDs of every device, port and index are
+// collected, and that empty slots and unparseable entries are not.
+func TestLocalGIDs(t *testing.T) {
+	root := t.TempDir()
+	writeFile(t, filepath.Join(root, "class/infiniband/mlx5_0/ports/1/gids/0"), "fe80:0000:0000:0000:0202:c9ff:fe00:0001\n")
+	writeFile(t, filepath.Join(root, "class/infiniband/mlx5_0/ports/1/gids/3"), "0000:0000:0000:0000:0000:ffff:0a00:0001\n")
+	// The RoCE v1 and v2 entries of one address hold the same GID.
+	writeFile(t, filepath.Join(root, "class/infiniband/mlx5_0/ports/1/gids/2"), "0000:0000:0000:0000:0000:ffff:0a00:0001\n")
+	writeFile(t, filepath.Join(root, "class/infiniband/mlx5_0/ports/1/gids/4"), "0000:0000:0000:0000:0000:0000:0000:0000\n")
+	writeFile(t, filepath.Join(root, "class/infiniband/mlx5_0/ports/1/gids/5"), "not a gid\n")
+	writeFile(t, filepath.Join(root, "class/infiniband/mlx5_0/ports/2/gids/0"), "0000:0000:0000:0000:0000:ffff:0a00:0101\n")
+	writeFile(t, filepath.Join(root, "class/infiniband/mlx5_1/ports/1/gids/3"), "0000:0000:0000:0000:0000:ffff:0a00:0201\n")
+	// A device without a ports directory is skipped.
+	writeFile(t, filepath.Join(root, "class/infiniband/mlx5_2/node_type"), "1: CA\n")
+
+	gids, err := LocalGIDs(root)
+	if err != nil {
+		t.Fatalf("LocalGIDs: %v", err)
+	}
+	want := map[[16]byte]struct{}{
+		{0: 0xfe, 1: 0x80, 8: 0x02, 9: 0x02, 10: 0xc9, 11: 0xff, 12: 0xfe, 15: 0x01}: {},
+		{10: 0xff, 11: 0xff, 12: 10, 15: 1}:                                          {},
+		{10: 0xff, 11: 0xff, 12: 10, 14: 1, 15: 1}:                                   {},
+		{10: 0xff, 11: 0xff, 12: 10, 14: 2, 15: 1}:                                   {},
+	}
+	if len(gids) != len(want) {
+		t.Fatalf("got %d GIDs, want %d: %v", len(gids), len(want), gids)
+	}
+	for gid := range want {
+		if _, ok := gids[gid]; !ok {
+			t.Errorf("missing GID %x", gid)
+		}
+	}
+}
+
+func TestLocalGIDsMissingClass(t *testing.T) {
+	if _, err := LocalGIDs(t.TempDir()); err == nil {
+		t.Fatal("expected an error without the infiniband class")
+	}
+}

@@ -53,6 +53,51 @@ func UverbsDevices(sysfsRoot string) (map[uint32]string, error) {
 	return out, nil
 }
 
+// LocalGIDs returns every GID in the GID tables of the host's RDMA devices
+// (/sys/class/infiniband/<device>/ports/<port>/gids/<index>), whether or not
+// the agent probes from the device: the set a flow's remote GID is compared
+// with to tell that its peer is on this host. Empty table slots (the all-zero
+// GID) and entries that cannot be read or parsed are skipped, as is a device
+// that disappears during the scan; only a missing class directory is an
+// error.
+func LocalGIDs(sysfsRoot string) (map[[16]byte]struct{}, error) {
+	if sysfsRoot == "" {
+		sysfsRoot = DefaultSysfsRoot
+	}
+	classDir := filepath.Join(sysfsRoot, "class", "infiniband")
+	devices, err := os.ReadDir(classDir)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[[16]byte]struct{})
+	for _, dev := range devices {
+		portsDir := filepath.Join(classDir, dev.Name(), "ports")
+		ports, err := os.ReadDir(portsDir)
+		if err != nil {
+			continue
+		}
+		for _, port := range ports {
+			gidsDir := filepath.Join(portsDir, port.Name(), "gids")
+			entries, err := os.ReadDir(gidsDir)
+			if err != nil {
+				continue
+			}
+			for _, e := range entries {
+				b, err := os.ReadFile(filepath.Join(gidsDir, e.Name()))
+				if err != nil {
+					continue
+				}
+				gid, err := probe.ParseGID(strings.TrimSpace(string(b)))
+				if err != nil || gid == ([16]byte{}) {
+					continue
+				}
+				out[gid] = struct{}{}
+			}
+		}
+	}
+	return out, nil
+}
+
 // PortGID reads the GID at index of an RDMA device port from sysfs
 // (/sys/class/infiniband/<device>/ports/<port>/gids/<index>), the source GID
 // a connection's sgid_index refers to.

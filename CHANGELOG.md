@@ -4,6 +4,11 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- The README now links to [guides](README.md#documentation) for setup,
+  configuration, deployment, observability, architecture and development.
+
 ### Removed
 
 - The archived previous implementation under `legacy/` (a separate Go

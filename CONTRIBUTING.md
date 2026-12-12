@@ -17,7 +17,7 @@ requests are welcome.
 make check   # lint, workflow audit, race-enabled unit tests, Zig and script tests
 ```
 
-`make check` needs Linux with Go, Zig 0.17.0, protoc, libibverbs-dev and
+`make check` needs Linux with Go, Zig 0.17.1, protoc, libibverbs-dev and
 librdmacm-dev; [AGENTS.md](AGENTS.md) lists the extra checks for changes to
 the eBPF programs, the Zig library or the protobuf API.
 

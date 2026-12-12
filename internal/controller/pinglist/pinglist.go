@@ -234,7 +234,7 @@ func (g *PinglistGenerator) GenerateTorMeshPinglist(
 
 	if unspecified && g.unspecifiedMeshMax > 0 && len(targets) > g.unspecifiedMeshMax {
 		eligible := len(targets)
-		rand.Shuffle(len(targets), func(i, j int) { //nolint:gosec // G404: sampling a mesh subset, not security
+		rand.Shuffle(len(targets), func(i, j int) {
 			targets[i], targets[j] = targets[j], targets[i]
 		})
 		targets = targets[:g.unspecifiedMeshMax]

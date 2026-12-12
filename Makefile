@@ -1,5 +1,5 @@
 # R-Pingmesh - Build System
-# Requires: Go 1.27.4+, Zig 0.17.0 (the version verified in e2e/CI), protoc,
+# Requires: Go 1.27.5+, Zig 0.17.1 (the version verified in e2e/CI), protoc,
 # clang, libibverbs-dev, librdmacm-dev
 
 .PHONY: all build build-zig build-go build-controller build-agent build-dc-trace \
@@ -64,11 +64,11 @@ AGENT_GLIBC_FLOOR := 2.34
 
 # Tool versions. CI pins the same versions (.github/workflows/test.yml and
 # security.yml); bump them together.
-GOLANGCI_LINT_VERSION      ?= v2.15.0
-GOVULNCHECK_VERSION        ?= v1.9.0
+GOLANGCI_LINT_VERSION      ?= v2.16.0
+GOVULNCHECK_VERSION        ?= v1.11.0
 ACTIONLINT_VERSION         ?= v1.7.12
-ZIZMOR_VERSION             ?= 1.32.0
-GH_ACTIONS_LOCK_VERSION    ?= v0.4.1
+ZIZMOR_VERSION             ?= 1.33.1
+GH_ACTIONS_LOCK_VERSION    ?= v0.5.1
 # protoc-gen-go follows google.golang.org/protobuf in go.mod; the gRPC plugin
 # is a separate module and is pinned here.
 PROTOC_GEN_GO_GRPC_VERSION ?= v1.6.2
@@ -546,7 +546,7 @@ help:
 	@echo "  obs-logs             Tail observability stack logs"
 	@echo ""
 	@echo "Requirements:"
-	@echo "  Go 1.27.4+, Zig 0.17.0, protoc, libibverbs-dev, librdmacm-dev"
+	@echo "  Go 1.27.5+, Zig 0.17.1, protoc, libibverbs-dev, librdmacm-dev"
 	@echo "  For generate-bpf/check-bpf: clang >= 14 with the BPF backend"
 	@echo "  For test-e2e: colima running, run 'make setup-colima' first"
 	@echo "  For package: nfpm (https://nfpm.goreleaser.com/install/)"

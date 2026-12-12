@@ -414,7 +414,7 @@ func (p *Prober) passTargetsLocked(ptype controller_agent.PinglistType) []*contr
 			out = append(out, t)
 		}
 	}
-	rand.Shuffle(len(out), func(i, j int) { out[i], out[j] = out[j], out[i] }) //nolint:gosec // G404: probe order spreading, not security
+	rand.Shuffle(len(out), func(i, j int) { out[i], out[j] = out[j], out[i] })
 	return out
 }
 

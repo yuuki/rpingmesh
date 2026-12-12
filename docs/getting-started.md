@@ -9,8 +9,8 @@ units, see [Deployment](deployment.md#packages).
 
 | Dependency | Version | Needed for |
 |------------|---------|------------|
-| Go | 1.27.4+ | Both binaries |
-| Zig | 0.17.0 | librdmabridge (the version used in CI and e2e) |
+| Go | 1.27.5+ | Both binaries |
+| Zig | 0.17.1 | librdmabridge (the version used in CI and e2e) |
 | protoc, protoc-gen-go, protoc-gen-go-grpc | protoc 3.x | gRPC code generation |
 | libibverbs-dev, librdmacm-dev | any | Agent build (Linux only) |
 | rqlite or PostgreSQL | rqlite 10.x or PostgreSQL 15+ | Controller runtime (the RNIC registry) |

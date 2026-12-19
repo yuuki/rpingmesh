@@ -22,8 +22,10 @@ are out of sync.
 
 The controller assigns probe targets within and across racks. Agents probe
 those targets directly and report per-path loss and p99 latency. The
-controller flags paths that exceed their thresholds. Identifying the faulty
-switch or link remains a [design proposal](docs/architecture.md#limitations).
+controller flags paths that exceed their thresholds. When enabled,
+[experimental packet-loss localization](docs/architecture.md#fault-localization) uses reports
+from multiple agents to identify components that lossy paths share,
+from an RNIC up to a rail.
 
 Optional [eBPF service tracing](docs/design-notes.md#service-tracing) lets
 agents probe the ECMP paths used by application traffic.

@@ -26,7 +26,7 @@ answer probes. The diagram shows one direction and the resulting reports.
 ## Components
 
 **Controller** (`cmd/controller`, pure Go, `CGO_ENABLED=0`). Stores the RNIC
-registry in rqlite or PostgreSQL, generates pinglists, and runs the Phase 1
+registry in rqlite or PostgreSQL, generates pinglists, and runs the
 analyzer. It needs no RDMA hardware.
 
 **Agent** (`cmd/agent`, Go with Cgo, `CGO_ENABLED=1`). Runs on every RDMA host.
@@ -59,7 +59,102 @@ in-process analyzer flags windows whose loss ratio or p99 network RTT exceeds
 the configured SLO thresholds, and reports them in logs and OTLP metrics. The
 cluster network (the controller's pinglists) and the service network (the
 paths of traced application flows) are summarized and evaluated apart, each
-against its own thresholds.
+against its own thresholds. With `analyzer_localization_enabled`, the
+analyzer also pools the cluster summaries of all agents and names the
+component that the lossy paths share (see
+[Fault localization](#fault-localization)).
+
+### Fault localization
+
+The Phase 1 analyzer judges each path against the SLO. That says which ToR
+pairs are bad, not what is broken, and it misses a gray failure altogether:
+one of 16 uplinks that drops 2% of its packets costs each path through it
+about 0.25%, far below a 2% loss SLO. With `analyzer_localization_enabled`
+the controller pools the probes and losses of all cluster paths over the
+last `analyzer_localization_windows` closed windows and asks which component
+explains the excess:
+
+| Component | Paths it is judged on |
+|-----------|-----------------------|
+| `rnic` | every path that starts or ends at the RNIC |
+| `host` | every path of any of the host's RNICs |
+| `tor` | every path that starts or ends under the ToR |
+| `tor_uplink` | every path between the ToR and another ToR |
+| `spine_group` | every path between two ToRs that touches the spine group |
+| `rail` | every path that crosses the tier above the rail's spine groups (or ToRs) |
+
+Every probe that crossed a component and was not lost counts against it, so
+a ToR whose paths to its own RNICs are clean is not blamed for its uplinks,
+and an RNIC is not blamed for a fault of the ToR it shares with clean RNICs.
+RTT violations remain per-path SLO findings. Only packet loss contributes
+to localization.
+
+Spine groups and rails come from a topology file
+(`analyzer_localization_topology_file`, see
+[`configs/topology.yaml`](../configs/topology.yaml)), because no agent can see
+past its ToR. `scripts/topology/build_device_tor_map.py --format topology`
+writes the ToRs and rails of a rail-optimized fabric. Without the file,
+everything up to a ToR's uplinks is still localized.
+
+A finding has one of three states:
+
+- `localized`: one component, with a confidence of at least
+  `analyzer_localization_min_confidence`. Confidence ranks the fitted alternatives.
+  A score of 0.95 does not establish a 95% chance of hardware failure.
+- `ambiguous`: several components explain the evidence, for example a ToR
+  and its uplinks when no agent under the ToR reports. The finding lists the
+  candidates with their confidences.
+- `not_localizable`: the degradation spans more of a tier than faults in
+  its members would plausibly explain, or the facts to divide it are
+  missing. The finding names the scope (a spine group, a rail, the `fabric`,
+  or the `background` when every path exceeds the baseline) and lists the
+  members.
+
+A finding is logged by the controller when it appears (`warn`, "Fault
+localization finding") and when it clears, and it is exported on
+`rpingmesh.analyzer.localization_suspects` while it lasts.
+
+What is deliberately not reported, or not as `localized`:
+
+- **One burst, or one path that fails on its own.** A fault is reported
+  once it shows in a third window: two adjacent windows can hold one burst,
+  because a lost probe is reported 30 to 40 s after it was sent and agents'
+  clocks differ. With the default 30 s windows a fault is reported about
+  three minutes after it begins.
+- **An agent restart.** A restarted agent answers on a new queue pair, and
+  every agent that probes it loses its probes until it refreshes its
+  pinglist. The controller sees the new queue pair at the agent's
+  registration and leaves the probes to that host out of the evidence until
+  150 s after it. Independently, probes to a host that fail while the
+  host's own probes are delivered are left out: a fault in the network
+  loses both. Agents can be restarted one by one or rack by rack without a
+  finding.
+- **A ToR that only looks worse than its siblings.** A ToR with fewer
+  uplinks than its siblings (one is down) loses more under a spine that
+  drops packets. Its uplinks are therefore not named on their own while the
+  spine group above them is degraded too: the finding names the group and
+  lists the ToR.
+- **The whole of a small deployment.** With one ToR, or one spine group,
+  loss on all paths is `not_localizable`: it is as well a baseline set too
+  low as a fault of that ToR or group.
+
+A `host` or `rnic` finding whose log line has `silent=true` means that the
+host (or RNIC) neither answers probes nor reports any: the host is down or
+rebooting, or its agent is stopped. The data cannot tell these apart. Such
+a finding appears when the silence lasts longer than the evidence span.
+
+Evidence is taken only from the agent that registered the source RNIC of a
+path with this controller. This keeps one report from stating losses for
+other agents' RNICs. It is not authentication: anyone who can reach the
+controller's port can register an agent and report for it, so restrict the
+port to the agents (`tls_mode: mtls`, network policy).
+
+The localizer never says which member of an ECMP stage is faulty: a flow
+label selects one path among several, and the controller does not know
+which. A lossy uplink is a finding on the ToR's uplinks with the loss it
+adds per probe. [The design](design/analyzer-phase2-localization.md)
+gives the model, the definition of the confidence, the rules above with
+their reasons, the bounds and what the simulation covers.
 
 ## Measurement
 
@@ -155,9 +250,40 @@ before an agent restart cannot match probes sent after it.
 
 ## Limitations
 
-- **No fault localization.** The analyzer detects per-path SLO violations but
-  does not locate the faulty switch or link (the paper's Phase 2). See
-  [the Phase 2 design](design/analyzer-phase2-localization.md).
+- **Fault localization is opt-in and validated in simulation only.** It
+  has not run on a real fabric, and its defaults are reasoned, not measured.
+  It names a tier, never the faulty member of an ECMP stage. It needs ToR
+  IDs on the agents, agent clocks within a few seconds of each other, and a
+  topology file for anything above a ToR's uplinks; a tier the file leaves
+  out is reported on the tier above it. It assumes that the ToRs of a spine
+  group have the same number of uplinks.
+  - **One controller.** Its evidence is kept in the memory of one
+    controller. A restart loses it: evidence builds up again from the
+    agents' next registrations (up to 60 s, and 150 s more for the probes
+    to each RNIC), and findings need three windows after that.
+    An agent's registrations and reports must reach the same controller:
+    behind a proxy that balances per call, every summary is refused
+    (`rpingmesh.analyzer.localization_refused_summaries_total{reason="foreign"}`,
+    and a warning in the log) and nothing is reported. With several
+    controllers each sees only its own agents' reports, and a restart of
+    another controller's agent can be reported as a host that does not
+    answer.
+  - **No authentication.** Registration and reports are as trustworthy as
+    whoever can reach the controller's port. A client that registers a fake
+    agent can make the localizer name a healthy component.
+  - **Planned work looks like a fault.** A host that is down, or whose
+    agent is stopped, for longer than the evidence span is reported as
+    `host` or `rnic` (`silent=true`); a ToR that is rebooted as `tor`; a
+    rack whose hosts are all down as `ambiguous` between its ToR and the
+    ToR's uplinks, without the `silent` mark. The findings clear when the
+    agents register again.
+  - **Findings near the detection threshold come and go** as the evidence
+    span slides. There is no hysteresis; alert on a finding that lasts
+    (`for:` in an alert rule).
+  - It does not use flow labels, traffic classes or service-tracing paths.
+    There is no dashboard or alert rule for its metrics yet.
+
+  See [the design](design/analyzer-phase2-localization.md#limitations).
 - **Service tracing covers connected QPs on Linux.** The default tracer
   sees RC, UC and XRC queue pairs created through libibverbs and can recover
   existing user connections from supported mlx5 snapshots. The optional

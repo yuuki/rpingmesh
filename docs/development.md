@@ -19,7 +19,7 @@ conventions.
 | `internal/lldp/` | LLDP-based ToR discovery |
 | `zig/` | RDMA data-path library and its C ABI header |
 | `proto/` | gRPC service definition (generated code is not committed) |
-| `configs/` | Default agent and controller configuration |
+| `configs/` | Default agent and controller configuration, and an example topology file for fault localization |
 | `packaging/` | systemd units and nfpm package definitions |
 | `dashboards/`, `deploy/observability/` | Grafana dashboards, alert rules, local metrics stack |
 | `scripts/topology/` | Read-only tools for multi-rail ToR maps and QoS (`traffic_class`) facts |

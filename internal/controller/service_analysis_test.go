@@ -449,3 +449,32 @@ func TestRegisterAgent_ReportsChangedResponders(t *testing.T) {
 	now = now.Add(time.Minute)
 	register(5, 6)
 }
+
+func TestTargetQPNRegistrationLifetime(t *testing.T) {
+	now := time.Unix(1700000000, 0)
+	svc := newTestService(&fakeRegistry{})
+	svc.now = func() time.Time { return now }
+	svc.TrackSources()
+	register := func(qpn uint32) {
+		svc.recordSources("agent-a", []*controller_agent.RnicInfo{{Gid: "fe80::1", Qpn: qpn}}, nil)
+	}
+	check := func(start time.Time, want uint32) {
+		t.Helper()
+		if got := svc.TargetQPN("fe80:0:0:0:0:0:0:1", uint64(start.UnixNano())); got != want {
+			t.Fatalf("QPN %d, want %d", got, want)
+		}
+	}
+	check(now, 0)
+	register(1)
+	old := now
+	now = now.Add(time.Minute)
+	register(2)
+	changed := now
+	now = now.Add(time.Minute)
+	register(2)
+	check(old, 0)
+	check(changed, 2)
+	check(now, 2)
+	now = now.Add(sourceOwnerTTL + time.Second)
+	check(now, 0)
+}

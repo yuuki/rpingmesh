@@ -139,6 +139,9 @@ func TestLocalizationConfig_VerifiesSourcesAgainstRegistrations(t *testing.T) {
 		t.Error("an RNIC is confirmed before its agent registered")
 	}
 	register(svc)
+	if loc.TargetQPN == nil || loc.TargetQPN(gid, ^uint64(0)) != 1 {
+		t.Fatal("target QPN lookup missing after registration")
+	}
 	if !loc.VerifySource("agent-1", gid) || loc.VerifySource("agent-2", gid) {
 		t.Error("after the registration: want the RNIC confirmed for agent-1 and for no other agent")
 	}

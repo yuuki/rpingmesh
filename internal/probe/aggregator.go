@@ -238,6 +238,10 @@ func (p *PathAggregator) AddResult(r *ProbeResult, recvUnixNs uint64) {
 	if acc == nil {
 		acc = newPathAccumulator(ws, r.SourceTorID, r.TargetTorID, r.TargetQPN)
 		p.paths[key] = acc
+	} else if r.TargetQPN != 0 && acc.targetQPN != r.TargetQPN {
+		// Late timeouts can share a window with successes on a new queue.
+		// Preserve all SLO counts but never label a mixed window as current.
+		acc.targetQPN = 0
 	}
 
 	acc.total++

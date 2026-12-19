@@ -8,7 +8,7 @@ import (
 	"github.com/yuuki/rpingmesh/proto/controller_agent"
 )
 
-// The localizer keeps its own evidence: every path of a window and only four
+// The localizer keeps its own evidence: every path of a window and only two
 // numbers of each. Phase 1 keeps no windows (it evaluates each summary as it
 // arrives), so the store belongs to the localizer alone, and enabling
 // localization changes nothing in Phase 1.
@@ -64,13 +64,8 @@ const (
 	windowBytesPerPath = 100
 	windowBytesFloor   = 1 << 20
 
-	// staleAfterRestartNs is how long after an agent registered a new
-	// responder queue pair the probes to its RNIC can still be reported as
-	// lost for that reason alone. The agents that probe it send to the old
-	// queue pair until they refresh their pinglist: after three timeouts in
-	// a row (the ACK timeout of 30 s and a sweep every 10 s) and at most
-	// once per 30 s, so up to about 70 s; the last of those probes is
-	// reported 40 s later. 150 s leaves room for clocks that differ.
+	// Exclude the restart and initial refresh period. Pinglist backoff can
+	// last longer, so the localizer also checks each reported target QPN.
 	staleAfterRestartNs = uint64(150 * 1_000_000_000)
 )
 
@@ -94,6 +89,7 @@ type windowRNIC struct {
 	// RNIC was a path's source). It then wins over the ToR a prober copied
 	// from its pinglist, which can lag a re-registration.
 	torFromSource bool
+	torConflict   bool // multiple ToRs in one window
 }
 
 // windowEvidence holds the evidence of one aggregation window. GIDs and ToR
@@ -135,7 +131,8 @@ type snapshotRNIC struct {
 	// restarted: the RNIC's responder changed in or shortly before this
 	// window (see evidenceStore.responderChanged). The probes sent to it in
 	// this window are not evidence.
-	restarted bool
+	restarted   bool
+	torConflict bool
 }
 
 // restartSpan is the time during which the probes to an RNIC can be lost
@@ -173,7 +170,7 @@ func (w *windowEvidence) snapshot(agents map[string]agentRecord, restarts map[st
 		pathEv:   append([]pathEvidence(nil), w.pathEv...),
 	}
 	for i, r := range w.rnics {
-		snap.rnics[i] = snapshotRNIC{gid: r.gid, tor: w.tors[r.tor], agent: agents[r.gid].agentID}
+		snap.rnics[i] = snapshotRNIC{gid: r.gid, tor: w.tors[r.tor], agent: agents[r.gid].agentID, torConflict: r.torConflict}
 		if len(restarts) == 0 {
 			continue
 		}
@@ -189,7 +186,13 @@ func (w *windowEvidence) endNs() uint64 { return w.startNs + w.durNs }
 // closedAt reports whether the window is closed at nowNs: its end plus the
 // grace period has passed, so the agents' reports for it have arrived.
 func (w *windowEvidence) closedAt(nowNs uint64) bool {
-	return w.endNs()+w.durNs+closeMarginNs <= nowNs
+	return w.endNs()+w.durNs+w.marginNs() <= nowNs
+}
+
+// Leave space inside the six extra windows for collection, clock skew
+// and an open window even for one-second reports.
+func (w *windowEvidence) marginNs() uint64 {
+	return min(closeMarginNs, 2*w.durNs)
 }
 
 // hasPath reports whether the window already holds the path src -> dst.
@@ -260,7 +263,11 @@ func (w *windowEvidence) internRNIC(gid, tor string, isSource bool) uint32 {
 		w.rnicIdx[gid] = idx
 		return idx
 	}
-	if r := &w.rnics[idx]; isSource || !r.torFromSource {
+	r := &w.rnics[idx]
+	if r.tor != torID {
+		r.torConflict = true
+	}
+	if isSource || !r.torFromSource {
 		r.tor = torID
 		r.torFromSource = r.torFromSource || isSource
 	}
@@ -292,7 +299,8 @@ type evidenceStats struct {
 	// foreign: summaries whose source RNIC another agent reports, or whose
 	// reporter the controller could not match with the RNIC's registration
 	// (LocalizationConfig.VerifySource).
-	foreign uint64
+	foreign  uint64
+	staleQPN uint64 // target queue differs from the registered responder
 	// unrecorded: summaries that would count as foreign, refused while the
 	// controller's record of registrations was full: the reporter may be
 	// an agent whose registration could not be recorded
@@ -307,7 +315,7 @@ type evidenceStats struct {
 
 // refused is the number of summaries refused as evidence.
 func (s evidenceStats) refused() uint64 {
-	return s.unattributable + s.outOfRange + s.implausible + s.foreign + s.unrecorded
+	return s.unattributable + s.outOfRange + s.implausible + s.foreign + s.unrecorded + s.staleQPN
 }
 
 // evidenceStore keeps the per-window path evidence of the most recent
@@ -590,7 +598,7 @@ func (s *evidenceStore) span(nowNs uint64) (out []*windowEvidence, otherPaths in
 	}
 	// The newest closed window is at most one window length behind the
 	// closing horizon while agents report; allow one more for a late batch.
-	if newest.endNs()+3*newest.durNs+closeMarginNs < nowNs {
+	if newest.endNs()+3*newest.durNs+newest.marginNs() < nowNs {
 		return nil, otherPaths
 	}
 	spanNs := uint64(s.spanWindows) * newest.durNs

@@ -374,6 +374,7 @@ func setupAnalyzer(cfg *config.ControllerConfig, svc *controller.ControllerServi
 type sourceRecord interface {
 	TrackSources()
 	HoldsRNIC(agentID, gid string) bool
+	TargetQPN(gid string, startNs uint64) uint32
 	SourcesUnrecorded() bool
 }
 
@@ -406,6 +407,7 @@ func localizationConfig(cfg *config.ControllerConfig, sources sourceRecord) (*an
 	if sources != nil {
 		sources.TrackSources()
 		loc.VerifySource = sources.HoldsRNIC
+		loc.TargetQPN = sources.TargetQPN
 		loc.SourcesUnrecorded = sources.SourcesUnrecorded
 	}
 	return loc, nil

@@ -70,6 +70,7 @@ type ControllerService struct {
 type sourceOwner struct {
 	agentID    string
 	qpn        uint32
+	qpnSince   uint64 // first registration of this responder, unchanged by heartbeats
 	registered time.Time
 	expires    time.Time
 }
@@ -183,8 +184,10 @@ func (t *sourceTable) record(now time.Time, agentID string, rnics []*controller_
 			since = unknownSince
 			continue
 		}
+		qpnSince := old.qpnSince
 		if known := present && !now.After(old.expires); !known || old.agentID != agentID || old.qpn != rnic.GetQpn() {
 			changed = append(changed, rnic.GetGid())
+			qpnSince = uint64(max(now.UnixNano(), 0))
 			last := unknownSince
 			if known {
 				last = old.registered
@@ -193,7 +196,7 @@ func (t *sourceTable) record(now time.Time, agentID string, rnics []*controller_
 				since = last
 			}
 		}
-		t.put(gid, sourceOwner{agentID: agentID, qpn: rnic.GetQpn(), registered: now, expires: now.Add(sourceOwnerTTL)})
+		t.put(gid, sourceOwner{agentID: agentID, qpn: rnic.GetQpn(), qpnSince: qpnSince, registered: now, expires: now.Add(sourceOwnerTTL)})
 	}
 	if t.unrecorded > t.warned && (t.warnedAt.IsZero() || now.Sub(t.warnedAt) >= sourceTableWarnInterval) {
 		warn = t.unrecorded - t.warned
@@ -260,19 +263,35 @@ func (s *ControllerService) recordSources(agentID string, rnics []*controller_ag
 // It is not authentication. agent_id is what the caller states, and anyone
 // who can call RegisterAgent holds the RNICs it registers.
 func (s *ControllerService) HoldsRNIC(agentID, gid string) bool {
+	owner, ok := s.liveOwner(gid)
+	return ok && owner.agentID == agentID
+}
+
+// TargetQPN returns the registered QPN for a window starting in the current
+// responder's lifetime. Zero means unknown. A late report from an earlier
+// generation is covered by the restart interval, not the new QPN.
+func (s *ControllerService) TargetQPN(gid string, startNs uint64) uint32 {
+	owner, ok := s.liveOwner(gid)
+	if !ok || startNs < owner.qpnSince {
+		return 0
+	}
+	return owner.qpn
+}
+
+func (s *ControllerService) liveOwner(gid string) (sourceOwner, bool) {
 	t := s.sources
 	if t == nil {
-		return false
+		return sourceOwner{}, false
 	}
 	parsed, err := probe.ParseGID(gid)
 	if err != nil {
-		return false
+		return sourceOwner{}, false
 	}
 	now := s.now()
 	t.mu.Lock()
 	owner, known := t.get(parsed)
 	t.mu.Unlock()
-	return known && owner.agentID == agentID && !now.After(owner.expires)
+	return owner, known && !now.After(owner.expires)
 }
 
 // SourcesUnrecorded reports whether, within the last sourceOwnerTTL, an RNIC

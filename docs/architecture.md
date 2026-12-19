@@ -111,7 +111,8 @@ A finding has one of three states:
   members.
 
 A finding is logged by the controller when it appears (`warn`, "Fault
-localization finding") and when it clears, and it is exported on
+localization finding") and when it clears. Changes to `silent` produce
+a separate warning with the new value. The finding is exported on
 `rpingmesh.analyzer.localization_suspects` while it lasts.
 
 What is deliberately not reported, or not as `localized`:
@@ -125,10 +126,13 @@ What is deliberately not reported, or not as `localized`:
   every agent that probes it loses its probes until it refreshes its
   pinglist. The controller sees the new queue pair at the agent's
   registration and leaves the probes to that host out of the evidence until
-  150 s after it. Independently, probes to a host that fail while the
+  150 s after it. The controller also checks the target queue against
+  the registration for that window, since pinglist refreshes can take
+  longer. Independently, probes to a host that fail while the
   host's own probes are delivered are left out: a fault in the network
-  loses both. Agents can be restarted one by one or rack by rack without a
-  finding.
+  loses both.
+- **ToR changes.** The controller discards earlier evidence for a moved
+  RNIC and excludes windows with conflicting ToR assignments for it.
 - **A ToR that only looks worse than its siblings.** A ToR with fewer
   uplinks than its siblings (one is down) loses more under a spine that
   drops packets. Its uplinks are therefore not named on their own while the

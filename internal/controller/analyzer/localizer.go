@@ -35,7 +35,7 @@ const (
 	// 20 targets.
 	DefaultLocalizationMaxPathsPerWindow = 200_000
 
-	// localizationTick is how often the localizer checks for newly closed
+	// localizationTick is the longest interval at which the localizer checks for newly closed
 	// windows. An evaluation runs only when the evidence span changed.
 	localizationTick = 5 * time.Second
 )
@@ -69,6 +69,9 @@ type LocalizationConfig struct {
 	// the registrations it served. nil accepts every reporter; the store
 	// then only keeps an RNIC with the agent that first reported it.
 	VerifySource func(agentID, sourceGID string) bool
+	// TargetQPN returns the expected responder queue at the window start,
+	// or zero if the registration cannot establish it.
+	TargetQPN func(gid string, startNs uint64) uint32
 	// SourcesUnrecorded reports whether the record behind VerifySource is
 	// full, so that agents which registered lately are missing from it.
 	// While it is, a summary that VerifySource does not confirm is counted
@@ -96,6 +99,7 @@ func (c LocalizationConfig) withDefaults() LocalizationConfig {
 // windowVersion identifies the evidence of one window at one evaluation.
 type windowVersion struct {
 	startNs uint64
+	durNs   uint64
 	version uint64
 }
 
@@ -189,11 +193,28 @@ func (l *localizer) observe(ctx context.Context, agentID string, summaries []*co
 	}
 	// Whether the reporter's registration may be missing from a full record.
 	unrecorded := unconfirmed && l.cfg.SourcesUnrecorded != nil && l.cfg.SourcesUnrecorded()
+	// Keep registry lookups outside the evidence lock.
+	var stale []bool
+	if l.cfg.TargetQPN != nil {
+		for i, s := range summaries {
+			if s == nil || s.GetPinglistType() == controller_agent.PinglistType_SERVICE_TRACING || (verified != nil && !verified[s.GetSourceGid()]) {
+				continue
+			}
+			if qpn := l.cfg.TargetQPN(s.GetTargetGid(), s.GetWindowStartUnixNs()); qpn != 0 && qpn != s.GetTargetQpn() {
+				if stale == nil {
+					stale = make([]bool, len(summaries))
+				}
+				stale[i] = true
+			}
+		}
+	}
 	dropped := 0
 	l.mu.Lock()
 	before := l.store.stats
-	for _, s := range summaries {
+	for i, s := range summaries {
 		switch {
+		case stale != nil && stale[i]:
+			l.store.stats.staleQPN++
 		case s == nil:
 		case verified != nil && !verified[s.GetSourceGid()]:
 			switch {
@@ -210,6 +231,7 @@ func (l *localizer) observe(ctx context.Context, agentID string, summaries []*co
 	after := l.store.stats
 	l.mu.Unlock()
 	l.metrics.recordDroppedPaths(ctx, dropped)
+	l.metrics.recordRefused(ctx, RefusedStaleQPN, after.staleQPN-before.staleQPN)
 	l.metrics.recordRefused(ctx, RefusedForeign, after.foreign-before.foreign)
 	l.metrics.recordRefused(ctx, RefusedUnrecorded, after.unrecorded-before.unrecorded)
 	l.metrics.recordRefused(ctx, RefusedImplausible, after.implausible-before.implausible)
@@ -254,27 +276,32 @@ func (l *localizer) logRefusals() {
 	accepted := stats.accepted - last.accepted
 	ev := l.logger.Warn().
 		Uint64("foreign", stats.foreign-last.foreign).
+		Uint64("stale_qpn", stats.staleQPN-last.staleQPN).
 		Uint64("unrecorded", stats.unrecorded-last.unrecorded).
 		Uint64("implausible", stats.implausible-last.implausible).
 		Uint64("out_of_range", stats.outOfRange-last.outOfRange).
 		Uint64("unattributable", stats.unattributable-last.unattributable).
 		Uint64("accepted", accepted)
 	if accepted == 0 {
-		ev.Msg("Every path summary since the last report of this kind was refused as localization evidence: fault localization has no evidence and reports nothing. foreign: the source RNIC is not registered to the reporting agent with this controller process (after a controller restart until the agents register again, or for good when a proxy sends registrations and reports to different controllers), or another agent reports it; unrecorded: the same while the controller's record of registrations is full, so the reporter may be an agent that could not be recorded; implausible: more probes than the window has milliseconds; out_of_range: a window that is too old, in the future or not aligned to its length; unattributable: no GID or ToR")
+		ev.Msg("Every path summary since the last report of this kind was refused as localization evidence: fault localization has no evidence and reports nothing. foreign: the source RNIC is not registered to the reporting agent with this controller process (after a controller restart until the agents register again, or for good when a proxy sends registrations and reports to different controllers), or another agent reports it; unrecorded: the same while the controller's record of registrations is full, so the reporter may be an agent that could not be recorded; implausible: more probes than the window has milliseconds; out_of_range: a window that is too old, in the future or not aligned to its length; unattributable: no GID or ToR; stale_qpn: target queue mismatch")
 		return
 	}
-	ev.Msg("Path summaries were refused as localization evidence (foreign: the source RNIC is not registered to the reporting agent with this controller process, or another agent reports it; unrecorded: the same while the controller's record of registrations is full, so the reporter may be an agent that could not be recorded; implausible: more probes than the window has milliseconds; out_of_range: a window that is too old, in the future or not aligned to its length; unattributable: no GID or ToR)")
+	ev.Msg("Path summaries were refused as localization evidence (foreign: the source RNIC is not registered to the reporting agent with this controller process, or another agent reports it; unrecorded: the same while the controller's record of registrations is full, so the reporter may be an agent that could not be recorded; implausible: more probes than the window has milliseconds; out_of_range: a window that is too old, in the future or not aligned to its length; unattributable: no GID or ToR; stale_qpn: target queue mismatch)")
 }
 
 // run evaluates on every tick until ctx is cancelled.
 func (l *localizer) run(ctx context.Context) {
-	ticker := time.NewTicker(localizationTick)
+	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ticker.C:
 			l.evaluateRecovering(ctx)
 			l.logRefusals()
+			l.mu.Lock()
+			d := time.Duration(l.store.windowNs)
+			l.mu.Unlock()
+			ticker.Reset(max(time.Second, min(d, localizationTick)))
 		case <-ctx.Done():
 			return
 		}
@@ -315,7 +342,7 @@ func (l *localizer) evaluate(ctx context.Context) bool {
 	windows, otherPaths := l.store.span(nowNs)
 	versions := make([]windowVersion, len(windows))
 	for i, w := range windows {
-		versions[i] = windowVersion{startNs: w.startNs, version: w.version}
+		versions[i] = windowVersion{startNs: w.startNs, durNs: w.durNs, version: w.version}
 	}
 	if sameSpan(versions, l.lastSpan) && l.store.restartVersion == l.lastRestarts {
 		l.mu.Unlock()
@@ -430,8 +457,10 @@ func (l *localizer) logTransitions(findings []Finding) {
 	for _, f := range findings {
 		key := f.key()
 		current[key] = f
-		if _, known := l.open[key]; !known {
+		if old, known := l.open[key]; !known {
 			logFindingFields(l.logger.Warn(), f).Msg("Fault localization finding")
+		} else if silenceChanged(old, f) {
+			logFindingFields(l.logger.Warn(), f).Msg("Fault localization responder status changed")
 		}
 	}
 	cleared := make([]string, 0, len(l.open))
@@ -445,6 +474,18 @@ func (l *localizer) logTransitions(findings []Finding) {
 		logFindingFields(l.logger.Info(), l.open[key]).Msg("Fault localization finding cleared")
 	}
 	l.open = current
+}
+
+// Candidate order can change with confidence. Match by component.
+func silenceChanged(old, current Finding) bool {
+	for _, a := range old.Suspects {
+		for _, b := range current.Suspects {
+			if a.Component.Silent != b.Component.Silent && a.Component.identity() == b.Component.identity() {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // logFindingFields adds a finding to a log event. This is where the
@@ -481,10 +522,8 @@ func logFindingFields(ev *zerolog.Event, f Finding) *zerolog.Event {
 
 func logComponentFields(ev *zerolog.Event, c Component) *zerolog.Event {
 	ev = ev.Str("component", c.Kind)
-	if c.Silent {
-		// It does not answer and does not report: down, or its agent is
-		// stopped.
-		ev = ev.Bool("silent", true)
+	if c.Kind == ComponentHost || c.Kind == ComponentRNIC {
+		ev = ev.Bool("silent", c.Silent)
 	}
 	for _, f := range []struct{ key, value string }{
 		{"tor", c.Tor},
@@ -560,9 +599,9 @@ func buildSpan(windows []*windowSnapshot, topo *Topology) *span {
 		return idx
 	}
 
-	var local []int32 // window RNIC index -> span RNIC index
+	// Resolve membership before pooling. A move in either direction
+	// invalidates earlier paths, including A -> B -> A round trips.
 	for wi, w := range windows {
-		local = local[:0]
 		for _, r := range w.rnics {
 			torID := tor(r.tor)
 			idx, ok := rnicIdx[r.gid]
@@ -571,13 +610,24 @@ func buildSpan(windows []*windowSnapshot, topo *Topology) *span {
 				sp.rnics = append(sp.rnics, spanRNIC{gid: r.gid, agent: r.agent, tor: torID, host: -1})
 				rnicIdx[r.gid] = idx
 			} else {
-				// The newest window's statement of an RNIC's ToR wins.
-				sp.rnics[idx].tor = torID
+				if sp.rnics[idx].tor != torID {
+					sp.rnics[idx].torSince = wi
+					sp.rnics[idx].tor = torID
+				}
 				if r.agent != "" {
 					sp.rnics[idx].agent = r.agent
 				}
 			}
-			local = append(local, idx)
+			if r.torConflict {
+				sp.rnics[idx].torSince = wi + 1
+			}
+		}
+	}
+	var local []int32
+	for wi, w := range windows {
+		local = local[:0]
+		for _, r := range w.rnics {
+			local = append(local, rnicIdx[r.gid])
 		}
 		for i, key := range w.pathKeys {
 			// The probes to an RNIC whose responder changed around this
@@ -588,6 +638,9 @@ func buildSpan(windows []*windowSnapshot, topo *Topology) *span {
 			}
 			ev := &w.pathEv[i]
 			src, dst := local[key.src], local[key.dst]
+			if wi < sp.rnics[src].torSince || wi < sp.rnics[dst].torSince {
+				continue
+			}
 			spanKey := pathKey{src: uint32(src), dst: uint32(dst)}
 			idx, ok := pathIdx[spanKey]
 			if !ok {

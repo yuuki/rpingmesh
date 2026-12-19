@@ -27,14 +27,20 @@ All notable changes to this project are documented in this file.
   - one burst: a fault is reported once a third window confirms it, about
     three minutes after it begins with the default 30 s windows;
   - an agent restart: the probes to an RNIC are left out of the evidence
-    until 150 s after its agent registered a new responder queue pair, and
-    probes to an RNIC that fail while the RNIC's own probes are delivered
-    are not network loss either;
+    until 150 s after its agent registered a new responder queue pair.
+    Later mismatches with a known queue are counted as `stale_qpn`. Agents
+    report `target_qpn=0` for mixed queues while retaining all SLO counts.
+    The direction check also filters losses when an RNIC stops answering
+    but its own probes succeed.
   - the uplinks of a ToR under a spine group that is itself degraded (a ToR
     with fewer uplinks than its siblings loses more): the group is named,
     with the ToR as a member;
   - loss on all paths of a deployment with one ToR or one spine group: it
     is `not_localizable`.
+
+  Short windows use a closing margin of at most two window lengths.
+  A ToR change resets the affected RNIC's evidence. The controller logs
+  changes to `silent` even when the same suspect remains open.
 
   A host that is down, or whose agent is stopped, for longer than the
   evidence span is reported as `host` or `rnic`, with `silent=true` in the

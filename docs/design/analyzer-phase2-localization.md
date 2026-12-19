@@ -83,13 +83,10 @@ inputs.
   of a few seconds can land on either side of a window boundary.
 - **An agent restart looks like loss to every prober.** A restarted agent's
   responder has a new queue pair number. The agents that probe it keep
-  sending to the old one until they refresh their pinglist: after three
-  timeouts in a row to that target, at most once per 30 s. Until then every
-  probe to that host is lost, on all paths to it. The summary carries the
-  queue pair number the prober used (`target_qpn`), but one summary mixes
-  the probes of a window whatever number they were sent to. The controller
-  does see the restart: the agent registers its RNICs with new queue pair
-  numbers.
+  sending to the old one until they refresh their pinglist. Three consecutive
+  timeouts trigger an early refresh request. Unproductive refreshes double
+  the backoff up to the regular interval (300 s by default). The controller
+  learns the new queue pair number (QPN) through registration.
 - **Registration and reports are unauthenticated** unless the deployment
   uses mTLS. `agent_id`, the RNICs and their ToR IDs are what the caller
   states. The registry refuses to hand an RNIC that one agent holds to
@@ -152,7 +149,7 @@ ReportProbeAnalysis ─► Analyzer.Ingest ─► Phase 1 (unchanged)
                                 └► is the source RNIC registered to the reporter?
                                    evidence store: per window and path
                                    (probes, lost)
-                                                │  every 5 s, if the span changed
+                                                │  every 1–5 s, if the span changed
                                                 ▼
               closed windows (the last analyzer_localization_windows)
                                                 │  copy under the lock
@@ -254,7 +251,11 @@ total probes and failed probes.
   application flows and the paper evaluates them per path), summaries with an
   `unspecified` ToR or without a GID (they cannot be attributed), and windows
   without probes.
-- **Refused:** summaries that no agent sends, or that the reporter may not
+- **ToR changes.** For each RNIC only the latest uninterrupted ToR
+  assignment contributes. A window with conflicting ToR reports excludes
+  paths in both directions for that RNIC and resets its history. Other
+  paths retain their full evidence.
+- **Refused:** summaries for a stale queue, or that the reporter may not
   state (see [Who states evidence](#who-states-evidence)). They are counted
   by reason on `rpingmesh.analyzer.localization_refused_summaries_total`.
 - **Interned per window.** GIDs and ToR IDs are replaced by indexes into
@@ -266,11 +267,12 @@ total probes and failed probes.
   them from pinglists after `active_threshold_sec`).
 
 **Closed windows.** A window `[start, start+D)` is closed when the
-controller's clock passes `start + 2D + 10 s`: agents collect a window on a
+controller's clock passes `start + 2D + min(10 s, 2D)`: agents collect a window on a
 ticker of period `D` that is not aligned to the boundary, so a window arrives
-up to `D` after it ends, plus the RPC. Only closed windows are evaluated. A
-summary that arrives later still counts in the next evaluation while its
-window is in the span.
+up to `D` after it ends, plus the RPC. Capping the RPC margin at two windows
+keeps short windows within the six retained slots beyond the span. Only
+closed windows are evaluated. A summary that arrives later still counts
+in the next evaluation while its window is in the span.
 
 **Aligned windows.** Agents align their windows to multiples of the window
 length, so all agents share the same windows. A summary whose window starts
@@ -282,7 +284,7 @@ and put more windows into one span than it is configured to hold.
 the last `analyzer_localization_windows` window lengths (default 4, two
 minutes), and never more than that many windows. The span slides by one
 window. It is empty when the newest closed window ended more than three
-window lengths (and 10 s) ago, so findings do not outlive their evidence
+window lengths plus the same margin ago, so findings do not outlive their evidence
 when agents stop reporting.
 
 **One window length.** Agents are meant to share one `analysis_window_sec`.
@@ -293,8 +295,8 @@ to be evicted. A minority can therefore neither blur nor push out the
 majority's evidence; its own paths are left out, which is logged.
 
 **Evaluation.** A goroutine (`Analyzer.RunLocalization`) checks every 5 s
-whether the span changed (other windows, or new summaries in them) and
-evaluates only then. It holds the store's lock only while it copies the
+(or every window for shorter windows, down to 1 s). It runs the solver
+only when the span changes, including late reports and restarts. It holds the store's lock only while it copies the
 span's windows (25 ms for 1.3 million path records); pooling and solving run
 on the copy. Findings are a function of the current span and nothing else:
 there is no finding state to go stale.
@@ -385,11 +387,9 @@ what the probes themselves show.
 
 **An agent restart looks like loss to every prober.** The restarted
 responder has a new queue pair number, and every agent that probes the RNIC
-keeps sending to the old one until it refreshes its pinglist (after three
-timeouts in a row to that target, at most once per 30 s, and only once the
-restarted agent has registered again). The lost probes are reported 30 to
-40 s after they were sent (the agents' ACK timeout and sweep), for 30 s to
-more than a minute, **on every path to that host**. A rack whose agents are
+keeps sending to the old one until its pinglist refreshes. Each prober
+can be at a different stage of refresh backoff. Timeouts arrive another
+30 to 40 s after transmission. A rack whose agents are
 restarted one after the other loses the probes on all paths into the rack
 and under its ToR, which is what a failing ToR looks like.
 
@@ -406,10 +406,17 @@ RNICs are then left out of every window between that last registration and
 - **From the last registration with the old queue pair:** the agent stopped
   at some time after it (heartbeats are 60 s apart), and the probes sent to
   it since then may have met nobody.
-- **150 s after the new one:** the probers refresh within about 70 s (three
-  timeouts at 30 to 40 s, at most one refresh per 30 s), the last probe
-  sent to the old queue pair is reported 40 s later, and the rest is room
-  for clocks that differ.
+- **After the initial 150 s exclusion**, a prober can still hold a stale
+  pinglist. When a live registration covers the start of a reported window,
+  the controller excludes summaries whose `target_qpn` differs from the
+  registered QPN (`reason="stale_qpn"`). Heartbeats preserve the start of
+  the current registration. The controller does not apply a later QPN
+  retroactively to an older window. If no live registration establishes
+  the QPN, the restart and direction rules still apply.
+- **Mixed queues.** The agent reports zero for a window with two different
+  responder QPNs. A known current QPN therefore excludes that summary.
+  Older agents can report only the first QPN in a mixed window, which is
+  why the initial exclusion still matters. Per-path SLO counts are unchanged.
 - **Per window, not per span.** The windows before and after count as
   usual, so a real fault at the RNIC or its ToR stays visible, and is
   reported again once three clean windows show it.
@@ -417,7 +424,7 @@ RNICs are then left out of every window between that last registration and
   After a controller restart nothing tells whether an agent restarted while
   the controller was down. The cost: evidence for the paths to an RNIC
   starts 150 s after its agent's first registration with this process.
-- **This is exact, also during a real fault.** When a rack's agents restart
+- **Overlapping faults.** When a rack's agents restart
   while one uplink of its ToR drops packets, the rack's own probes carry the
   real loss, so the direction of the loss (below) tells nothing. Without
   this rule the loss the restart adds under the ToR turned the uplink fault
@@ -848,7 +855,8 @@ of each window explicitly.
 ### Output
 
 **Logs.** One line at `warn` when a finding appears and one at `info` when it
-clears; a finding is identified by its signal, state and candidates.
+clears. A change of `silent` on an otherwise unchanged finding emits a
+`warn` line with the new boolean, without closing and reopening the finding.
 `component=localizer`, snake_case fields like the analyzer's: `kind`,
 `state`, `component`, `tor`, `spine_group`, `rail`, `gid`, `agent_id`,
 `confidence`, `excess_ratio`, `evidence_nats`, `paths`, `failed_paths`,
@@ -896,7 +904,7 @@ Cardinality of each attribute:
 | `tor` | the ToR of an `rnic`, `tor` or `tor_uplink` suspect | the ToRs that report |
 | `spine_group` | the group of a `spine_group` suspect, or of the suspect's ToR | the groups in the topology file |
 | `rail` | the rail of a `rail` or `spine_group` suspect, or of the suspect's ToR | the rails in the topology file |
-| `reason` | `foreign`, `unrecorded`, `implausible`, `out_of_range`, `unattributable` | 5 |
+| `reason` | `foreign`, `unrecorded`, `implausible`, `out_of_range`, `unattributable`, `stale_qpn` | 6 |
 
 `spine_group` and `rail` are functions of `tor` on the suspects that carry
 one, so they add no series. A suspected RNIC is counted under its ToR, a
@@ -958,7 +966,8 @@ For *P* paths in the span, *F* of them with events, and *C* components
   262 144 RNICs, each with an agent ID of at most 255 bytes.
 - **Memory and time, the record of registrations:** with fault localization
   enabled, the controller service keeps one record per registered RNIC:
-  the agent ID (at most 255 bytes), the responder queue pair, and the time
+  the agent ID (at most 255 bytes), the responder queue pair, the start
+  of its current registration, and the time
   of the registration. It holds at most 262 144 records, about 16 times the
   RNICs of the fabric measured above. A registration reads and writes the
   records of its own RNICs and nothing else, whatever the table holds: a
@@ -1379,12 +1388,9 @@ and left the fabric model for later. What changed:
   guess that would decide ties.
 - **Localizing on the agent or in the collector.** Rejected in the earlier
   draft, for reasons that still hold: neither sees all agents.
-- **Comparing the queue pair number of a summary with the registered one**
-  to drop probes sent to a restarted responder (`PathSummary.target_qpn`).
-  Rejected: the agent aggregates a path's probes per window whatever queue
-  pair they were sent to, so one summary mixes probes to the old and the
-  new one. Leaving out the windows around the registration of a new queue
-  pair needs no per-probe identity.
+- **Relying on QPN comparison alone** would miss mixed windows from older
+  agents and targets without a current registration. The controller uses
+  the comparison alongside restart intervals and directional evidence.
 - **The direction of the loss alone** against agent restarts. It was the
   first fix and is still there for what the controller is not told. Alone
   it is not enough: when the restarted rack's own probes carry a real loss

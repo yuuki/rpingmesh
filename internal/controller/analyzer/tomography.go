@@ -132,10 +132,11 @@ const (
 
 // spanRNIC is one RNIC of an evidence span.
 type spanRNIC struct {
-	gid   string
-	agent string // agent that reported the RNIC, "" when unknown
-	tor   int32  // index into span.tors
-	host  int32  // index into span.hosts, -1 without a host component
+	gid      string
+	agent    string // agent that reported the RNIC, "" when unknown
+	tor      int32  // index into span.tors
+	host     int32  // index into span.hosts, -1 without a host component
+	torSince int    // earliest window in the current uninterrupted ToR assignment
 	// unanswering: the probes sent to the RNIC are lost while its own are
 	// delivered (see markUnanswering). The loss solver leaves the paths to
 	// it out.

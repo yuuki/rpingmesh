@@ -403,3 +403,18 @@ func TestPathAggregator_KeyedByPinglistType(t *testing.T) {
 		t.Errorf("service summary = %+v (found %v), want total 12, failed 2, min RTT 5000", service, ok)
 	}
 }
+
+func TestPathAggregator_MixedTargetQueues(t *testing.T) {
+	for _, order := range [][]uint32{{41, 42, 42}, {42, 41, 42}} {
+		agg := NewPathAggregator(testWindowNs)
+		for _, qpn := range order {
+			r := validResult(gid(1), gid(2), "tor-b", qpn, 1000)
+			r.Success = qpn == 42
+			agg.AddResult(r, win0Recv)
+		}
+		got := agg.Collect(win1Recv)
+		if len(got) != 1 || got[0].TargetQPN != 0 || got[0].ProbeTotal != 3 || got[0].ProbeFailed != 1 {
+			t.Fatalf("order %v: %+v", order, got)
+		}
+	}
+}

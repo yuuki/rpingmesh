@@ -292,12 +292,18 @@ devices; `summarize_qos_facts.py` reports such ports as override outliers.
 | `ecmp_paths_assumed` | `16` | Assumed number of ECMP paths (`m`) |
 | `ecmp_coverage_probability` | `0.9` | Target probability (`p`) of covering every ECMP path |
 | `ecmp_max_flow_labels` | `64` | Cap on flow labels per target (at most 4096) |
-| `analyzer_enabled` | `true` | Run the Phase 1 analyzer |
+| `analyzer_enabled` | `true` | Run the analyzer |
 | `analyzer_slo_loss_ratio` | `0.02` | Loss ratio above which a window violates the SLO |
 | `analyzer_slo_network_rtt_p99_ns` | `500000` | p99 network RTT above which a window violates the SLO; `0` disables the check |
 | `analyzer_service_slo_loss_ratio` | `0.02` | Loss ratio above which a service-network window (a traced service flow's path) violates its SLO |
 | `analyzer_service_slo_network_rtt_p99_ns` | `500000` | p99 network RTT above which a service-network window violates its SLO; `0` disables the check |
 | `analyzer_window_retention` | `20` | No effect; still accepted and validated (`>= 1`) for compatibility. It sized an in-memory ring of recent windows that nothing read, and the ring was removed |
+| `analyzer_localization_enabled` | `false` | Run [experimental packet-loss localization](architecture.md#fault-localization). Needs `analyzer_enabled`: with localization on and the analyzer off the controller does not start |
+| `analyzer_localization_topology_file` | `""` | File that states the rail and spine group of each ToR ([`configs/topology.yaml`](../configs/topology.yaml)). Empty: faults above the ToRs are reported as not localizable. Read once at startup; the controller exits on an invalid file |
+| `analyzer_localization_windows` | `4` | Evidence span: recent closed windows pooled per evaluation, 1 to 64. A fault is reported once a third window confirms it (two adjacent windows can hold one burst); use 3 or more |
+| `analyzer_localization_baseline_loss_ratio` | `0.001` | Loss ratio of a healthy path, in (0, 1). A component is suspected only for loss beyond it |
+| `analyzer_localization_min_confidence` | `0.95` | Relative model score, without empirical calibration, in [0.5, 1), that a suspect needs to be reported as localized; below it the finding lists the candidates |
+| `analyzer_localization_max_paths_per_window` | `200000` | Cap on the paths kept per window. It bounds the memory: a budget of 100 bytes per path of the cap plus 1 MiB per window whatever the reports hold, with at most `analyzer_localization_windows` + 6 windows retained (at most 220 MiB at the defaults). One agent holds at most a quarter of a window, and at most 8192 paths |
 | `analyzer_metrics_cardinality_limit` | `20000` | Maximum attribute sets per analyzer metric instrument; extra sets fold into one `otel.metric.overflow="true"` series. `rpingmesh.analyzer.slo_violations_total` can need up to 4 × T × (T−1) series for T ToRs, all at once in a wide outage; the default covers about 70 ToRs. `0` keeps the OTel SDK default (2000); otherwise at least 2000 |
 | `otel_collector_addr` | `localhost:4317` | OTLP/gRPC collector for analyzer metrics |
 | `otel_collector_tls_enabled`, `otel_collector_tls_ca_file`, `otel_collector_tls_server_name`, `otel_collector_bearer_token_file` | `false`, `""`, `""`, `""` | As for the agent; see [OTLP export security](#otlp-export-security) |

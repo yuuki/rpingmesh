@@ -72,6 +72,23 @@ Analyzer metrics, exported by the controller with
 | `rpingmesh.analyzer.path_summaries_total` | Counter | — | Ingested per-path window summaries |
 | `rpingmesh.analyzer.slo_violations_total` | Counter | `network` (`cluster`, `service`), `source_tor`, `target_tor`, `kind` (`loss`, `rtt`) | Detected SLO violations; `network` separates the controller's pinglist paths from the paths of traced service flows |
 
+With `analyzer_localization_enabled`, the analyzer also exports:
+
+| Metric | Type | Attributes | Description |
+|--------|------|-----------|-------------|
+| `rpingmesh.analyzer.localization_suspects` | Gauge | `kind` (`loss`), `state` (`localized`, `ambiguous`, `not_localizable`), `component`, and the `tor`, `spine_group` and `rail` that apply | Components currently suspected. A series exists only while its finding lasts |
+| `rpingmesh.analyzer.localization_suspect_confidence` | Gauge | the same | Highest relative model score (0 to 1, uncalibrated) among the suspects of the attribute set |
+| `rpingmesh.analyzer.localization_runs_total` | Counter | — | Evaluations, one per change of the evidence |
+| `rpingmesh.analyzer.localization_dropped_paths_total` | Counter | — | Path summaries left out because a window reached `analyzer_localization_max_paths_per_window` or its memory budget, or one agent its share of a window |
+| `rpingmesh.analyzer.localization_refused_summaries_total` | Counter | `reason` (`foreign`, `unrecorded`, `implausible`, `out_of_range`, `unattributable`, `stale_qpn`) | Path summaries refused as evidence. `stale_qpn` indicates a target queue mismatch or mixed queues. `foreign`: the source RNIC is not registered to the reporting agent with this controller. `unrecorded`: the same while the controller's record of registrations (at most 262144 RNICs) is full, so the reporter may be an agent that could not be recorded. A steady rate means that fault localization gets less evidence than the agents send, or none |
+
+`component` is `rnic`, `host`, `tor`, `tor_uplink`, `spine_group`, `rail`,
+`fabric` or `background`. A suspected RNIC is counted under its ToR, and a
+suspected host carries no location; their GID and agent ID are in the
+finding's log line only. `spine_group` and `rail` take their values from the
+topology file. Without localization enabled, none of these instruments
+exists.
+
 By default no metric carries a GID or any other identity of the destination
 RNIC, because a fabric with thousands of RNICs would produce an unbounded number
 of series. Per-probe detail, including GIDs, flow labels, and all six

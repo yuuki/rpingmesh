@@ -1,0 +1,117 @@
+# Development
+
+[CONTRIBUTING.md](../CONTRIBUTING.md) describes how to propose changes;
+[AGENTS.md](../AGENTS.md) holds the compatibility contracts and the Git
+conventions.
+
+## Repository layout
+
+| Path | Contents |
+|------|----------|
+| `cmd/` | Agent and controller entry points (cobra CLIs) |
+| `internal/agent/` | Prober, Responder, ClusterMonitor, analysis reporter, watchdog, service monitor |
+| `internal/agent/servicetrace/` | eBPF tracer of application queue pairs (program source under `bpf/`, compiled objects committed) and the connection table |
+| `internal/controller/` | gRPC service, RNIC registry (rqlite or PostgreSQL), pinglist generation, analyzer |
+| `internal/probe/` | Probe results, RTT calculation, per-path aggregation, rate limiting |
+| `internal/rdmabridge/` | Cgo bindings to librdmabridge |
+| `internal/telemetry/` | OpenTelemetry metrics |
+| `internal/config/` | Configuration loading and validation (Viper) |
+| `internal/lldp/` | LLDP-based ToR discovery |
+| `zig/` | RDMA data-path library and its C ABI header |
+| `proto/` | gRPC service definition (generated code is not committed) |
+| `configs/` | Default agent and controller configuration, and an example topology file for fault localization |
+| `packaging/` | systemd units and nfpm package definitions |
+| `dashboards/`, `deploy/observability/` | Grafana dashboards, alert rules, local metrics stack |
+| `scripts/topology/` | Read-only tools for multi-rail ToR maps and QoS (`traffic_class`) facts |
+| `e2e/` | End-to-end tests (Docker, soft-RoCE) |
+| `docs/design/` | Design documents |
+
+The Go module is `github.com/yuuki/rpingmesh`. It was previously
+`github.com/yuuki/rpingmesh/rebuild`; there is no compatibility shim for the
+old import path.
+
+## Tests
+
+```sh
+make check          # pre-PR gate: lint, lint-actions, test-race, test-zig, test-scripts (Linux)
+make test           # Go tests of every pure-Go package (no Cgo, no RDMA hardware)
+make test-race      # Go tests with the race detector (Linux: every package except e2e/)
+make test-zig       # Zig unit tests (needs libibverbs headers, not hardware)
+make test-scripts   # Python tests of scripts/topology/ (standard library only)
+make test-fuzz      # every Go fuzz target for FUZZTIME (default 30s)
+make bench          # benchmarks into bench.txt (compare runs with benchstat)
+make lint           # golangci-lint and go mod tidy -diff
+make lint-actions   # actionlint and zizmor on the GitHub Actions workflows, and their lockfile
+make lock-actions   # update .github/workflows/actions.lock after changing a uses: line
+make vuln           # govulncheck
+make vet            # go vet ./...
+make test-all       # Zig tests and every Go package except e2e/ (Linux build environment)
+```
+
+Run one Go test with `go test -v ./internal/probe/... -run TestCalculateRTT`.
+
+The end-to-end suites run in Docker:
+
+- `make test-e2e-controller` runs the agent-to-controller tests twice, against
+  a controller backed by rqlite and one backed by PostgreSQL.
+- `make test-e2e` runs the RDMA tests in a privileged container with two
+  soft-RoCE devices. It needs the host's `rdma_rxe` kernel module; on macOS,
+  run `make setup-colima` once to install it in the Colima VM.
+
+`TestProbeToOTelMetrics` in `make test-e2e` checks the shape of the exported
+metrics and tolerates runs in which no probe succeeds. Soft-RoCE in the CI
+topology does not complete every probe and ACK exchange, so that test does not
+guarantee that the success path runs end to end.
+
+## Code complexity
+
+CI measures Cognitive and Cyclomatic Complexity with
+[cccc](https://github.com/moznion/cccc) on pull requests and pushes to `main`
+(`.github/workflows/complexity.yml`) and tracks them with
+[octocov](https://github.com/k1LoW/octocov) as custom metrics: the number of
+functions and the total, maximum, median and 90th percentile of each score. A
+pull request gets a comment comparing them with `main`, each push to `main`
+stores a report in the `octocov` branch, and the job summary ranks the 20 most
+complex functions. Nothing fails on a score: the numbers point at hotspots and
+show trends, such as a component taking on too much, instead of being a target.
+`cccc.toml` lists what is not analyzed, such as tests and generated or vendored
+code; the BPF programs are left out because the verifier constrains how they
+can be split. To check locally, install cccc (a [release
+binary](https://github.com/moznion/cccc/releases) or `cargo install cccc-cli`)
+and run `make complexity`, which ranks the most complex functions.
+
+## Changing the Zig library
+
+1. If the C ABI changes, update `zig/include/rdma_bridge.h` first.
+2. Edit `zig/src/`, then run `make build-zig`.
+3. Update `internal/rdmabridge/bridge.go` to match the header.
+4. Run `make build-agent`.
+
+## Changing the eBPF program
+
+The service tracer's program lives in
+`internal/agent/servicetrace/bpf/uverbs_trace.bpf.c`, with the uverbs ABI it
+reads in `uverbs_uapi.h` and the few kernel types it needs in
+`vmlinux_min.h`. After a change, run `make generate-bpf` (a clang with the
+BPF backend, version 14 or later; on macOS point `BPF2GO_CC` and
+`BPF2GO_STRIP` at Homebrew's LLVM, since Apple's clang lacks the target) and
+commit the regenerated `*_x86_bpfel.*` and `*_arm64_bpfel.*` files (`uverbs`,
+`kernel` and `dc`).
+`make check-bpf` compiles the program into a temporary directory and fails
+if the committed Go bindings are stale; CI runs it, and loads the committed
+objects into the runner's kernel with `TestTracerOpenClose`. The soft-RoCE
+e2e suite traces a real `ibv_rc_pingpong` run.
+
+## Adding a gRPC method
+
+1. Edit `proto/controller_agent/controller_agent.proto` and run
+   `make generate-proto`.
+2. Implement the method in `internal/controller/service.go`.
+3. Call it from `internal/agent/controller_client/controller_client.go`.
+
+## Adding a metric
+
+Create the instrument in `NewMetricsCollector` in
+`internal/telemetry/otel_metrics.go` and record it from `RecordProbeResult` or
+a new method. Use only bounded attributes: ToR IDs and local RNIC names are
+acceptable; GIDs and other destination-RNIC identities are not.

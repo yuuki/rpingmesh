@@ -77,6 +77,38 @@ All notable changes to this project are documented in this file.
   (100 bytes per path of the cap plus 1 MiB) and a share per agent (a
   quarter of a window, at most 8192 paths).
 
+### Changed
+
+- `rpingmesh.agent.service_flows` has two more `state` values, and
+  `unresolved` no longer includes them (#155). A traced flow whose remote GID
+  belongs to an RDMA device of the same host is reported as `local`, and one
+  whose remote GID is of another address family than the agent's probing GID
+  as `family_mismatch`. Alerts on `unresolved` may see lower counts. This
+  state still covers missing or stale registrations, controller exclusions
+  the agent missed and failed lookups without a cached target.
+- The two new states are emitted only for positive counts. With service
+  labels enabled, budget up to four `service_flows` series per active
+  device and service pair plus one reserved overflow series. Raise
+  `metrics_cardinality_limit` if needed to avoid losing gauge values.
+- The agent skips controller lookups and retries for local and cross-family
+  flows. It checks the address family of its probing GID and reads the GID
+  tables of all RDMA devices in sysfs at every `pinglist_update_interval_sec`.
+  It keeps the previous set on read errors. The `Rebuilt service tracing
+  targets` log has `local` and `family_mismatch` counts, and the controller's
+  `Resolved service tracing targets` log an `excluded` count next to
+  `unregistered`.
+- Require Go 1.27.5 or later, the security release of 2026-12-08
+  (`encoding/json`, `encoding/json/v2`, `mime`, `mime/multipart` and
+  `net/http`), and build with Zig 0.17.1.
+- Update Go module dependencies: OpenTelemetry Go v1.48.0 (semantic
+  conventions v1.45.0 for the resource, as the SDK requires),
+  `go.opentelemetry.io/proto/otlp` v1.12.0, `google.golang.org/grpc` v1.86.0,
+  `github.com/jackc/pgx/v5` v5.13.0 and `golang.org/x/sys` v0.51.0. The
+  development tools pinned in the `Makefile` move to golangci-lint v2.16.0,
+  govulncheck v1.11.0, zizmor 1.33.1 and gh-actions-lock v0.5.1.
+- The README now links to [guides](README.md#documentation) for setup,
+  configuration, deployment, observability, architecture and development.
+
 ### Removed
 
 - The archived previous implementation under `legacy/` (a separate Go
@@ -90,6 +122,16 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- The controller no longer shows a database password in its startup log or
+  its errors for a `database_uri` that libpq and pgx would read as a
+  keyword/value connection string (`host=db.example options=-cx://y
+  password=...`), which the controller rejects, or in which net/url starts
+  the query in the user information (`http://rqlite.example?@x&password=...`).
+  Of such a string only the scheme is shown now, as it is when a port is not
+  decimal digits (`postgres://rpm:...` with `@host` forgotten) or when a
+  `password=` is written outside the query parameters
+  (`postgres://db.example/rp;password=...`). Other URIs are shown as before,
+  with their passwords masked.
 - `PATENTS.md` no longer says that eBPF-based service tracing is not
   implemented; it shipped in 0.9.0. It now also says that the optional fault
   localization is a method of this project, not the paper's.

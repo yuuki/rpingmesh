@@ -35,7 +35,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up Go
-        uses: actions/setup-go@v7.0.0
+        uses: actions/setup-go@v7.1.0
         with:
           go-version-file: go.mod
 
@@ -55,7 +55,7 @@ jobs:
       - name: golangci-lint
         uses: golangci/golangci-lint-action@v9.3.0
         with:
-          version: v2.15.0
+          version: v2.16.0
 
       - name: go mod tidy
         run: go mod tidy -diff
@@ -91,14 +91,14 @@ jobs:
           persist-credentials: false
 
       - name: Set up Go
-        uses: actions/setup-go@v7.0.0
+        uses: actions/setup-go@v7.1.0
         with:
           go-version-file: go.mod
 
       - name: Set up Zig
         uses: mlugg/setup-zig@v2.2.1
         with:
-          version: 0.17.0
+          version: 0.17.1
 
       - name: Install system dependencies (protoc, libibverbs, librdmacm, clang)
         run: |
@@ -164,7 +164,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up Go
-        uses: actions/setup-go@v7.0.0
+        uses: actions/setup-go@v7.1.0
         with:
           go-version-file: go.mod
 
@@ -172,7 +172,7 @@ jobs:
       - name: Set up Zig
         uses: mlugg/setup-zig@v2.2.1
         with:
-          version: 0.17.0
+          version: 0.17.1
 
       - name: Install system dependencies (protoc, libibverbs, librdmacm)
         run: |
@@ -211,7 +211,7 @@ jobs:
 
       # actionlint is built with `go run` at the version the Makefile pins.
       - name: Set up Go
-        uses: actions/setup-go@v7.0.0
+        uses: actions/setup-go@v7.1.0
         with:
           go-version-file: go.mod
 

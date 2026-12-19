@@ -14,8 +14,8 @@ services:
       context: .
       dockerfile: Dockerfile.e2e
       args:
-        GO_VERSION: "1.27.4"
-        ZIG_VERSION: "0.17.0"
+        GO_VERSION: "1.27.5"
+        ZIG_VERSION: "0.17.1"
     privileged: true
     cap_add:
       - NET_ADMIN

@@ -7,15 +7,15 @@ when service tracing is enabled, loads eBPF programs with `CAP_BPF` and
 probes from any host that can reach its UD queue pair. The controller stores
 what agents register in rqlite or PostgreSQL and serves pinglists over gRPC; with
 `tls_mode: disabled` or `tls` it cannot tell agents apart. The
-[Configuration](README.md#configuration) section of the README describes TLS,
+[configuration guide](docs/configuration.md#tls) describes TLS,
 mTLS and the bounds the controller applies to unauthenticated requests;
 running without `mtls` as documented there is not a vulnerability.
 
 Examples of what is in scope: an agent or controller that crashes, hangs or
 uses unbounded memory on crafted probe packets, gRPC requests, rqlite or
 PostgreSQL responses, lldpcli output or kernel dumps; a privilege the agent's systemd
-units grant beyond what the README documents; eBPF programs that read or
-expose more than the queue-pair metadata they are meant to; TLS
+units grant beyond what the [deployment guide](docs/deployment.md) documents;
+eBPF programs that read or expose more than the queue-pair metadata they are meant to; TLS
 configurations that are accepted but do not verify what they claim to.
 
 ## Supported versions

@@ -234,7 +234,7 @@ func (g *PinglistGenerator) GenerateTorMeshPinglist(
 
 	if unspecified && g.unspecifiedMeshMax > 0 && len(targets) > g.unspecifiedMeshMax {
 		eligible := len(targets)
-		rand.Shuffle(len(targets), func(i, j int) { //nolint:gosec // G404: sampling a mesh subset, not security
+		rand.Shuffle(len(targets), func(i, j int) {
 			targets[i], targets[j] = targets[j], targets[i]
 		})
 		targets = targets[:g.unspecifiedMeshMax]
@@ -300,7 +300,10 @@ func (g *PinglistGenerator) GenerateInterTorPinglist(
 // registered (an RNIC without a running agent, or a stale registration) and
 // targets the requester must not probe (its own RNIC, other RNICs of its
 // host, a cross-address-family GID; see shouldProbe) are left out, so the
-// result may be shorter than the input. Duplicate and empty GIDs are
+// result may be shorter than the input. A current agent recognizes its own
+// host's GIDs and cross-family GIDs itself and does not send them, so the
+// second kind remains for older agents and for a same-host GID the agent
+// could not see; the log counts it as excluded. Duplicate and empty GIDs are
 // ignored. The targets carry no flow-label set: the agent probes each
 // service flow with that flow's own label, so FlowLabelCount is 1 and the
 // agent fills FlowLabel in. Planes are not checked: a flow that exists is
@@ -332,7 +335,7 @@ func (g *PinglistGenerator) GenerateServiceTargets(
 	}
 
 	targets := make([]*controller_agent.PingTarget, 0, len(gids))
-	unregistered := 0
+	unregistered, excluded := 0, 0
 	for _, gid := range gids {
 		rnic := rows[gid]
 		if rnic == nil {
@@ -340,6 +343,7 @@ func (g *PinglistGenerator) GenerateServiceTargets(
 			continue
 		}
 		if !rc.shouldProbe(rnic) {
+			excluded++
 			continue
 		}
 		t := g.buildPingTarget(requesterGID, rnic, controller_agent.PinglistType_SERVICE_TRACING)
@@ -354,6 +358,7 @@ func (g *PinglistGenerator) GenerateServiceTargets(
 		Str("requesterGID", requesterGID).
 		Int("requested", len(seen)).
 		Int("unregistered", unregistered).
+		Int("excluded", excluded).
 		Int("targetCount", len(targets)).
 		Msg("Resolved service tracing targets")
 	return targets, nil

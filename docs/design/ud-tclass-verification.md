@@ -269,10 +269,9 @@ Interpretation:
   **does** apply to UD on this stack, likely in firmware.
 - Run 3 shows how the NIC treats the ECN bits of a UD AH with this stack.
 
-### Updating the README
+### Updating the configuration guide
 
-Update "Choosing `traffic_class` and `service_level`", step 2 ("Check for a
-NIC-level traffic class override"), in `README.md`:
+Update step 2 of [Choosing `traffic_class` and `service_level`](../configuration.md#choosing-traffic_class-and-service_level) after verification.
 
 - Replace "has **not been verified**" with the observed result, and keep the
   advice to set `traffic_class` explicitly in either case.

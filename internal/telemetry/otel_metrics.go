@@ -29,13 +29,13 @@ import (
 	"go.opentelemetry.io/otel/metric"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/resource"
-	// Pinned to v1.43.0 to match the schema URL baked into resource.Default()
-	// by go.opentelemetry.io/otel/sdk v1.47.0's process/telemetry-sdk resource
+	// Pinned to v1.45.0 to match the schema URL baked into resource.Default()
+	// by go.opentelemetry.io/otel/sdk v1.48.0's process/telemetry-sdk resource
 	// detectors. A mismatched semconv version here (e.g. v1.39.0, which
 	// matched sdk v1.40.0) makes resource.Merge fail with "conflicting Schema
 	// URL" on every call, breaking MetricsCollector initialization entirely.
 	// Bump this in lockstep with go.opentelemetry.io/otel/sdk.
-	semconv "go.opentelemetry.io/otel/semconv/v1.43.0"
+	semconv "go.opentelemetry.io/otel/semconv/v1.45.0"
 )
 
 // networkRTTBucketBoundaries are the explicit bucket boundaries (ns) of the
@@ -670,7 +670,7 @@ func registerInstruments(provider *sdkmetric.MeterProvider, options collectorOpt
 		mc.serviceQPsUnbound = r.gauge("rpingmesh.agent.service_qps_unbound",
 			"Existing user QPs without a usable recovered address vector", "{qp}")
 		mc.serviceFlows = r.gauge("rpingmesh.agent.service_flows",
-			"Distinct traced service flows of a local RNIC, by whether their remote RNIC resolved to a probe target", "{flow}")
+			"Distinct traced service flows of a local RNIC, by state: probed, or the reason they are not (unresolved, local, family_mismatch)", "{flow}")
 		mc.serviceTraceEvents = r.observableCounter("rpingmesh.agent.service_trace_events_total",
 			"Queue pair lifecycle events the service tracer processed, by kind", "{event}")
 		mc.serviceTraceDropped = r.observableCounter("rpingmesh.agent.service_trace_dropped_total",
@@ -1076,11 +1076,16 @@ type ServiceTracingDevice struct {
 	// Connections is the number of connected application QPs traced on the
 	// device.
 	Connections int
-	// FlowsProbed and FlowsUnresolved count the distinct service flows
-	// (remote GID and flow label) whose remote RNIC the controller did or
-	// did not resolve to a probe target.
-	FlowsProbed     int
-	FlowsUnresolved int
+	// The distinct service flows (remote GID and flow label) by state; each
+	// flow is in exactly one. FlowsProbed have a target. FlowsUnresolved
+	// have none after a controller omission or a failed lookup.
+	// FlowsLocal are the flows to a GID of the same host, and
+	// FlowsFamilyMismatch those to a GID of another address family than the
+	// agent's probing GID; the agent never asks the controller for either.
+	FlowsProbed         int
+	FlowsUnresolved     int
+	FlowsLocal          int
+	FlowsFamilyMismatch int
 }
 
 // ServiceTracingSample is one reading of the service tracer's state for
@@ -1117,7 +1122,8 @@ type labelledCount struct {
 // RegisterServiceTracingCallback registers an OTel callback reporting the
 // service tracer's state: rpingmesh.agent.service_trace_active,
 // service_connections and service_flows (by source_rdma_device and, for the
-// flows, by state probed/unresolved), service_trace_events_total (by kind)
+// flows, by state probed/unresolved/local/family_mismatch),
+// service_trace_events_total (by kind)
 // and service_trace_dropped_total (by reason), plus service_qps_unbound
 // (by source_rdma_device only). read must be cheap; it runs
 // once per collection cycle. It is an error to call this without
@@ -1144,10 +1150,20 @@ func (mc *MetricsCollector) RegisterServiceTracingCallback(read func() ServiceTr
 					attrs = append(attrs, attribute.String("service", d.Service))
 				}
 				o.ObserveInt64(mc.serviceConnections, int64(d.Connections), metric.WithAttributes(attrs...))
+				// Keep the original zero-valued series. Empty exclusions would
+				// double the series count and can overflow the SDK's gauge limit.
 				o.ObserveInt64(mc.serviceFlows, int64(d.FlowsProbed),
 					withAttribute(attrs, "state", "probed"))
 				o.ObserveInt64(mc.serviceFlows, int64(d.FlowsUnresolved),
 					withAttribute(attrs, "state", "unresolved"))
+				if d.FlowsLocal > 0 {
+					o.ObserveInt64(mc.serviceFlows, int64(d.FlowsLocal),
+						withAttribute(attrs, "state", "local"))
+				}
+				if d.FlowsFamilyMismatch > 0 {
+					o.ObserveInt64(mc.serviceFlows, int64(d.FlowsFamilyMismatch),
+						withAttribute(attrs, "state", "family_mismatch"))
+				}
 			}
 			for _, e := range []labelledCount{
 				{"create", s.Creates}, {"connect", s.Connects}, {"reset", s.Resets},

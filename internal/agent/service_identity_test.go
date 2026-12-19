@@ -63,6 +63,14 @@ func TestServiceMonitorSharedFlowIdentity(t *testing.T) {
 			t.Errorf("unresolved=%+v", d)
 		}
 	}
+	// A flow to a GID of this host is local for every service that shares it.
+	m.localGIDs[remoteGID] = struct{}{}
+	m.rebuild(context.Background(), false)
+	for _, d := range m.Stats().Devices {
+		if d.FlowsLocal != 1 || d.FlowsUnresolved != 0 || d.FlowsProbed != 0 {
+			t.Errorf("local=%+v", d)
+		}
+	}
 	// Removing connections removes their per-service series at the next rebuild.
 	m.handleEvent(servicetrace.Event{Kind: servicetrace.KindContextClose, Context: 100})
 	m.rebuild(context.Background(), false)

@@ -1,11 +1,13 @@
 package telemetry
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/yuuki/rpingmesh/internal/probe"
 	"github.com/yuuki/rpingmesh/internal/testutil/otelmetrics"
 	"go.opentelemetry.io/otel/attribute"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 )
 
@@ -109,7 +111,7 @@ func TestRegisterServiceTracingCallback(t *testing.T) {
 		Active:     true,
 		UnboundQPs: map[string]int{"mlx5_0": 4},
 		Devices: []ServiceTracingDevice{
-			{RdmaDevice: "mlx5_0", Connections: 3, FlowsProbed: 2, FlowsUnresolved: 1},
+			{RdmaDevice: "mlx5_0", Connections: 9, FlowsProbed: 2, FlowsUnresolved: 1, FlowsLocal: 4, FlowsFamilyMismatch: 3},
 			{RdmaDevice: "", Connections: 1},
 		},
 		Creates: 10, Connects: 5, Resets: 1, Destroys: 4, ContextCloses: 2, UnknownQPs: 7,
@@ -128,15 +130,18 @@ func TestRegisterServiceTracingCallback(t *testing.T) {
 		t.Errorf("service_qps_unbound = %v", unbound)
 	}
 	conns := gaugeValues(t, rm, "rpingmesh.agent.service_connections")
-	if conns[attrKey(attribute.NewSet(attribute.String("source_rdma_device", "mlx5_0")))] != 3 ||
+	if conns[attrKey(attribute.NewSet(attribute.String("source_rdma_device", "mlx5_0")))] != 9 ||
 		conns[attrKey(attribute.NewSet(attribute.String("source_rdma_device", unspecifiedDeviceLabel)))] != 1 {
 		t.Errorf("service_connections = %v", conns)
 	}
 	flows := gaugeValues(t, rm, "rpingmesh.agent.service_flows")
-	probed := attrKey(attribute.NewSet(attribute.String("source_rdma_device", "mlx5_0"), attribute.String("state", "probed")))
-	unresolved := attrKey(attribute.NewSet(attribute.String("source_rdma_device", "mlx5_0"), attribute.String("state", "unresolved")))
-	if flows[probed] != 2 || flows[unresolved] != 1 {
-		t.Errorf("service_flows = %v", flows)
+	// Each state is its own series, so a flow to the same host is not
+	// counted as a remote without an agent.
+	for state, want := range map[string]int64{"probed": 2, "unresolved": 1, "local": 4, "family_mismatch": 3} {
+		key := attrKey(attribute.NewSet(attribute.String("source_rdma_device", "mlx5_0"), attribute.String("state", state)))
+		if got, ok := flows[key]; !ok || got != want {
+			t.Errorf("service_flows{state=%s} = %d (present %v), want %d; all: %v", state, got, ok, want, flows)
+		}
 	}
 	events := otelmetrics.TotalByAttr(t, rm, "rpingmesh.agent.service_trace_events_total", "kind")
 	for kind, want := range map[string]int64{"create": 10, "connect": 5, "reset": 1, "destroy": 4, "context_close": 2, "unknown_qp": 7} {
@@ -177,6 +182,40 @@ func TestUnboundQPsHaveOnlyDeviceLabels(t *testing.T) {
 		attrs := dp.Attributes
 		if attrs.Len() != 1 || !otelmetrics.HasAttributes(attrs, map[string]string{"source_rdma_device": "mlx5_0"}) {
 			t.Fatalf("unbound QP attributes = %v", attrs.ToSlice())
+		}
+	}
+}
+
+// With 512 active device/service pairs, emitting four states unconditionally
+// would overflow the SDK's default 2000-series limit even with no exclusions.
+func TestServiceFlowsCardinality(t *testing.T) {
+	var sample ServiceTracingSample
+	var labels []string
+	for i := range 64 {
+		service := fmt.Sprintf("service-%d", i)
+		labels = append(labels, service)
+		for j := range 8 {
+			sample.Devices = append(sample.Devices, ServiceTracingDevice{
+				RdmaDevice: fmt.Sprintf("mlx5_%d", j), Service: service, Connections: 1, FlowsProbed: 1,
+			})
+		}
+	}
+	mc, reader := newTestCollectorOn(t, []sdkmetric.Option{sdkmetric.WithCardinalityLimit(2000)},
+		WithServiceTracing(true), WithServiceLabels(labels))
+	if err := mc.RegisterServiceTracingCallback(func() ServiceTracingSample { return sample }); err != nil {
+		t.Fatal(err)
+	}
+	flows := gaugeValues(t, otelmetrics.Collect(t, reader), "rpingmesh.agent.service_flows")
+	if len(flows) != 2*len(sample.Devices) {
+		t.Fatalf("got %d series, want only probed and unresolved for each pair", len(flows))
+	}
+	for _, d := range sample.Devices {
+		for state, want := range map[string]int64{"probed": 1, "unresolved": 0} {
+			key := attrKey(attribute.NewSet(attribute.String("source_rdma_device", d.RdmaDevice),
+				attribute.String("service", d.Service), attribute.String("state", state)))
+			if got, ok := flows[key]; !ok || got != want {
+				t.Fatalf("%s = %d (present %v), want %d", key, got, ok, want)
+			}
 		}
 	}
 }

@@ -3,7 +3,6 @@ package e2e_test
 import (
 	"context"
 	"os"
-	"sync"
 	"testing"
 	"time"
 
@@ -12,7 +11,7 @@ import (
 	"github.com/yuuki/rpingmesh/internal/rdmabridge"
 )
 
-// TestResponderAckPairBurst sends a burst of probes, far more than the
+// TestResponderAckPairBurst sends bursts of probes, each larger than the
 // responder queue's 32 send slots, back to back at an agent.Responder and
 // requires both ACKs for every probe. The responder answers with
 // Queue.SendAckPair, which returns once the first ACK is posted and leaves
@@ -46,10 +45,14 @@ type ackPair struct {
 func runResponderAckPairBurst(t *testing.T, mode int) {
 	const (
 		numProbes = 256
+		// Each probe can return two ACKs before the prober's CQ poller
+		// runs again. UD silently drops datagrams without a posted receive,
+		// even if the Go event ring has room (issue #119).
+		burstSize = rdmabridge.InitialRecvBuffers / 2
 		// Large enough that the burst cannot overflow either ring: this
 		// test is about the ACK path, not ring sizing.
 		ringCapacity = 4096
-		ackTimeout   = 20 * time.Second
+		burstTimeout = 20 * time.Second // shared across all bursts
 	)
 
 	rdmaCtx, err := rdmabridge.Init()
@@ -101,67 +104,52 @@ func runResponderAckPairBurst(t *testing.T, mode int) {
 		t.Fatalf("parse responder GID %q: %v", responderDev.Info.GID, err)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
-	defer cancel()
+	ctx, cancel := context.WithTimeout(t.Context(), burstTimeout)
 	if err := responder.Start(ctx); err != nil {
+		cancel()
 		t.Fatalf("responder.Start: %v", err)
 	}
 
-	var (
-		mu       sync.Mutex
-		pairs    = make(map[uint64]*ackPair, numProbes)
-		complete = make(chan struct{})
-		done     int
-	)
-	startEventPoller(ctx, proberQueue, proberRing, func(ev rdmabridge.CompletionEvent) {
+	acks := make(chan rdmabridge.CompletionEvent, 2*burstSize)
+	pollerDone := startEventPoller(ctx, proberQueue, proberRing, func(ev rdmabridge.CompletionEvent) {
 		if ev.IsSend || !ev.IsAck || ev.Status != 0 {
 			return
 		}
-		mu.Lock()
-		defer mu.Unlock()
-		p := pairs[ev.SequenceNum]
-		if p == nil {
-			p = &ackPair{}
-			pairs[ev.SequenceNum] = p
-		}
-		e := ev
-		switch ev.AckType {
-		case rdmabridge.AckTypeFirst:
-			p.first = &e
-		case rdmabridge.AckTypeSecond:
-			p.second = &e
-		}
-		if p.first != nil && p.second != nil {
-			done++
-			if done == numProbes {
-				close(complete)
-			}
+		select {
+		case acks <- ev:
+		case <-ctx.Done():
 		}
 	})
-
-	// Send the whole burst before waiting for any ACK, so the responder
-	// receives probes faster than it can complete ACK pairs.
-	const seqBase = uint64(0x5eed) << 32
-	for i := uint64(0); i < numProbes; i++ {
-		res := proberQueue.SendProbe(responderGID, responderInfo.QPN, seqBase+i, 0, probeTimeoutMS)
-		if res.Error != nil {
-			t.Fatalf("SendProbe(%d): %v", i, res.Error)
+	defer func() {
+		cancel()
+		stats := <-pollerDone // join before destroying the ring
+		peak := responderRing.TakeMaxOccupancy()
+		if t.Failed() {
+			t.Logf("prober: cq_events=%t eventfd=%t wakeups=%d poller_error=%v ring_peak=%d drops=%d",
+				proberQueue.Info.UsesCQEvents, stats.usingEventFD, stats.wakeups, stats.err,
+				proberRing.TakeMaxOccupancy(), proberRing.DropCount())
+			t.Logf("responder: cq_events=%t ring_peak=%d drops=%d",
+				responderInfo.UsesCQEvents, peak, responderRing.DropCount())
+		} else if peak == 0 || peak > responderRing.Capacity() {
+			t.Errorf("responder ring max occupancy = %d, want 1..%d", peak, responderRing.Capacity())
 		}
+	}()
+
+	const seqBase = uint64(0x5eed) << 32
+	var pairs [numProbes]ackPair
+	for start := 0; start < numProbes; start += burstSize {
+		end := min(start+burstSize, numProbes)
+		for i := start; i < end; i++ {
+			res := proberQueue.SendProbe(responderGID, responderInfo.QPN, seqBase+uint64(i), 0, probeTimeoutMS)
+			if res.Error != nil {
+				t.Fatalf("SendProbe(%d): %v", i, res.Error)
+			}
+		}
+
+		waitForAckBurst(t, ctx, acks, seqBase+uint64(start), pairs[start:end])
 	}
 
-	select {
-	case <-complete:
-	case <-time.After(ackTimeout):
-	}
-
-	mu.Lock()
-	defer mu.Unlock()
-	if done != numProbes {
-		t.Fatalf("got both ACKs for %d of %d probes within %s (responder ring drops: %d)",
-			done, numProbes, ackTimeout, responderRing.DropCount())
-	}
-	for i := uint64(0); i < numProbes; i++ {
-		p := pairs[seqBase+i]
+	for i, p := range pairs {
 		first, second := p.first, p.second
 		if second.T3 != first.T3 || second.T1 != first.T1 {
 			t.Errorf("seq %d: second ACK (T1=%d T3=%d) does not echo the first (T1=%d T3=%d)",
@@ -176,8 +164,39 @@ func runResponderAckPairBurst(t *testing.T, mode int) {
 			t.Errorf("seq %d: T4=%d < T3=%d", i, second.T4, second.T3)
 		}
 	}
-	if occ := responderRing.TakeMaxOccupancy(); occ == 0 || occ > responderRing.Capacity() {
-		t.Errorf("responder ring max occupancy = %d, want 1..%d", occ, responderRing.Capacity())
-	}
 	t.Logf("all %d ACK pairs received; responder ring capacity %d", numProbes, responderRing.Capacity())
+}
+
+// waitForAckBurst counts each ACK type once per sequence, in either order.
+// A duplicate must never let the next burst start with ACKs outstanding.
+func waitForAckBurst(t *testing.T, ctx context.Context, acks <-chan rdmabridge.CompletionEvent, base uint64, pairs []ackPair) {
+	t.Helper()
+	var first, second, complete int
+	for complete < len(pairs) {
+		var ev rdmabridge.CompletionEvent
+		select {
+		case ev = <-acks:
+		case <-ctx.Done():
+			t.Fatalf("ACK burst starting at %d: %v (sent=%d first=%d second=%d complete=%d)",
+				base, ctx.Err(), len(pairs), first, second, complete)
+		}
+		i := ev.SequenceNum - base
+		if i >= uint64(len(pairs)) {
+			t.Fatalf("unexpected ACK sequence %d in burst starting at %d", ev.SequenceNum, base)
+		}
+		p := &pairs[i]
+		switch {
+		case ev.AckType == rdmabridge.AckTypeFirst && p.first == nil:
+			p.first = &ev
+			first++
+		case ev.AckType == rdmabridge.AckTypeSecond && p.second == nil:
+			p.second = &ev
+			second++
+		default:
+			continue
+		}
+		if p.first != nil && p.second != nil {
+			complete++
+		}
+	}
 }

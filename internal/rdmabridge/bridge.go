@@ -29,6 +29,9 @@ const (
 	QueueTypeResponder = C.RDMA_QUEUE_TYPE_RESPONDER
 )
 
+// InitialRecvBuffers is the number of receives posted when a queue is created.
+const InitialRecvBuffers = C.RDMA_INITIAL_RECV_BUFFERS
+
 // CQ poll mode constants matching RDMA_CQ_POLL_* in rdma_bridge.h. They
 // select how a queue's Zig CQ poller thread waits for completions.
 const (

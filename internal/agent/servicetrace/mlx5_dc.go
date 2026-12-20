@@ -52,35 +52,11 @@ func decodeMLX5DCStreamAddress(prefix []byte, expectedQPN uint32, channels uint3
 		return a, fmt.Errorf("mlx5 DC WQE QPN does not match DCI")
 	}
 	channel := be.Uint16(prefix[9:11])
-	if channels != 0 && (channels < 2 || channels > 128 || channels&(channels-1) != 0) {
-		return a, fmt.Errorf("invalid DCI stream channel count")
+	if err := validateDCStream(channel, channels); err != nil {
+		return a, err
 	}
-	if (channels == 0 && channel != 0) || (channels != 0 && uint32(channel) >= channels) {
-		return a, fmt.Errorf("mlx5 DC WQE stream is unsupported")
-	}
-	minDS := uint32(4)
-	modifier := uint32(0)
-	atomic := false
-	switch byte(ctrl) {
-	case 0x0a, 0x0b: // SEND, SEND_IMM
-	case 0x08, 0x09, 0x10: // RDMA_WRITE, RDMA_WRITE_IMM, RDMA_READ
-		minDS = 5 // remote address segment follows the AV
-	case 0x11, 0x12: // ATOMIC_CS, ATOMIC_FA (64-bit)
-		minDS, atomic = 7, true
-	case 0x14, 0x15: // MASKED_CS, MASKED_FA (32/64-bit)
-		modifier = ctrl >> 24
-		if modifier != 8 && modifier != 9 {
-			return a, fmt.Errorf("unsupported mlx5 DC atomic size modifier")
-		}
-		minDS, atomic = 7, true
-		if byte(ctrl) == 0x14 && modifier == 9 {
-			minDS = 8
-		}
-	default:
-		return a, fmt.Errorf("mlx5 DC WQE opcode %#x is unsupported", byte(ctrl))
-	}
-	if ctrl>>24 != modifier || qpnDS&0xc0 != 0 || qpnDS&0x3f < minDS || (atomic && qpnDS&0x3f != minDS) {
-		return a, fmt.Errorf("mlx5 DC WQE segment count is invalid")
+	if err := validateDCOperation(ctrl, qpnDS); err != nil {
+		return a, err
 	}
 	dct := be.Uint32(prefix[24:28])
 	if dct&0xff000000 != 0x80000000 || dct&0xffffff == 0 {
@@ -111,4 +87,46 @@ func decodeMLX5DCStreamAddress(prefix []byte, expectedQPN uint32, channels uint3
 	a.HopLimit = prefix[43]
 	a.SL = (prefix[28] >> 1) & 7 // Ethernet SL encoding, not IB's low nibble
 	return a, nil
+}
+
+func validateDCStream(channel uint16, channels uint32) error {
+	if channels != 0 && (channels < 2 || channels > 128 || channels&(channels-1) != 0) {
+		return fmt.Errorf("invalid DCI stream channel count")
+	}
+	// A non-stream DCI (channels == 0) permits only channel zero.
+	if uint32(channel) >= max(channels, 1) {
+		return fmt.Errorf("mlx5 DC WQE stream is unsupported")
+	}
+	return nil
+}
+
+// validateDCOperation checks the opcode, modifier and number of 16-byte
+// segments. Atomic operations require an exact count.
+func validateDCOperation(ctrl, qpnDS uint32) error {
+	minDS := uint32(4)
+	modifier := uint32(0)
+	atomic := false
+	switch byte(ctrl) {
+	case 0x0a, 0x0b: // SEND, SEND_IMM
+	case 0x08, 0x09, 0x10: // RDMA_WRITE, RDMA_WRITE_IMM, RDMA_READ
+		minDS = 5 // remote address segment follows the AV
+	case 0x11, 0x12: // ATOMIC_CS, ATOMIC_FA (64-bit)
+		minDS, atomic = 7, true
+	case 0x14, 0x15: // MASKED_CS, MASKED_FA (32/64-bit)
+		modifier = ctrl >> 24
+		if modifier != 8 && modifier != 9 {
+			return fmt.Errorf("unsupported mlx5 DC atomic size modifier")
+		}
+		minDS, atomic = 7, true
+		if byte(ctrl) == 0x14 && modifier == 9 {
+			minDS = 8
+		}
+	default:
+		return fmt.Errorf("mlx5 DC WQE opcode %#x is unsupported", byte(ctrl))
+	}
+	ds := qpnDS & 0x3f
+	if ctrl>>24 != modifier || qpnDS&0xc0 != 0 || ds < minDS || (atomic && ds != minDS) {
+		return fmt.Errorf("mlx5 DC WQE segment count is invalid")
+	}
+	return nil
 }

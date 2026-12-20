@@ -381,6 +381,14 @@ class SummarizeTest(unittest.TestCase):
             summ.main(hosts(*names) + (["--json"] if json_out else []))
         return out.getvalue()
 
+    def test_tally_breaks_ties_by_first_known_value(self):
+        ports = [{"id": name, "trust": trust} for name, trust in
+                 (("a", None), ("b", "pcp"), ("c", "dscp"), ("d", None))]
+        result = summ.tally(ports, lambda port: port["trust"])
+        self.assertEqual(result["majority"], "pcp")
+        self.assertEqual(result["outliers"], [("c", "dscp")])
+        self.assertEqual(result["unknown"], ["a", "d"])
+
     def test_consistent_fleet(self):
         s = self.summarize("qos-host-a.json", "qos-host-b.json")
         self.assertEqual((s["hosts"], s["ports"]), (2, 4))

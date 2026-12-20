@@ -31,6 +31,14 @@ import sys
 
 ECN = {0: "Not-ECT", 1: "ECT(1)", 2: "ECT(0)", 3: "CE"}
 
+CONSISTENCY_LABELS = {
+    "trust": "trust mode",
+    "pfc_enabled": "PFC priorities",
+    "dscp_map": "DSCP->prio map",
+    "override": "tclass override",
+    "rocev2_gid_indices": "RoCE v2 GID idx",
+}
+
 
 def short(host):
     return (host or "?").split(".")[0]
@@ -83,11 +91,19 @@ def port_record(host, dev, p):
 def tally(ports, key, known=lambda v: v is not None):
     """Majority value of key among ports whose value is known; ports with a
     different known value are outliers, the rest are unknown."""
-    counts = collections.Counter(key(p) for p in ports if known(key(p)))
+    counts = collections.Counter()
+    samples = []
+    unknown = []
+    for port in ports:
+        value = key(port)
+        if known(value):
+            counts[value] += 1
+            samples.append((port["id"], value))
+        else:
+            unknown.append(port["id"])
+
     majority = counts.most_common(1)[0][0] if counts else None
-    outliers = [(p["id"], key(p)) for p in ports
-                if known(key(p)) and key(p) != majority]
-    unknown = [p["id"] for p in ports if not known(key(p))]
+    outliers = [(pid, value) for pid, value in samples if value != majority]
     return {"majority": majority, "counts": counts, "outliers": outliers,
             "unknown": unknown}
 
@@ -252,23 +268,30 @@ def render(s, out):
 
 def render_consistency(s, w):
     w("Consistency (majority / outliers):\n")
-    for name, label in (("trust", "trust mode"), ("pfc_enabled", "PFC priorities"),
-                        ("dscp_map", "DSCP->prio map"), ("override", "tclass override"),
-                        ("rocev2_gid_indices", "RoCE v2 GID idx")):
+    for name, label in CONSISTENCY_LABELS.items():
         render_tally(name, label, s[name], w)
 
 
 def render_tally(name, label, t, w):
     """One consistency line, then its outliers and (up to 10) unknown ports."""
-    n_known = sum(t["counts"].values())
-    state = ("no data" if not n_known else "consistent" if not t["outliers"]
-             else f"{len(t['outliers'])} differ")
-    maj = "unknown" if not t["counts"] else fmt_value(name, t["majority"])
-    w(f"  {label:<16}: {maj}  ({t['counts'][t['majority']] if t['counts'] else 0}/{n_known} ports, {state}"
-      f"{', ' + str(len(t['unknown'])) + ' unknown' if t['unknown'] else ''})\n")
+    counts = t["counts"]
+    n_known = sum(counts.values())
+    n_outliers = len(t["outliers"])
+    n_unknown = len(t["unknown"])
+    if not n_known:
+        state = "no data"
+    elif n_outliers:
+        state = f"{n_outliers} differ"
+    else:
+        state = "consistent"
+
+    majority = t["majority"]
+    display = fmt_value(name, majority) if counts else "unknown"
+    unknown = f", {n_unknown} unknown" if n_unknown else ""
+    w(f"  {label:<16}: {display}  ({counts[majority]}/{n_known} ports, {state}{unknown})\n")
     for pid, v in t["outliers"]:
         w(f"      outlier {pid}: {fmt_value(name, v)}\n")
-    if t["unknown"] and len(t["unknown"]) <= 10:
+    if 0 < n_unknown <= 10:
         w(f"      unknown: {', '.join(t['unknown'])}\n")
 
 
@@ -325,7 +348,7 @@ def to_json(s):
                 "outliers": [{"port": pid, "value": v} for pid, v in t["outliers"]],
                 "unknown": t["unknown"]}
     out = dict(s)
-    for k in ("trust", "pfc_enabled", "dscp_map", "override", "rocev2_gid_indices"):
+    for k in CONSISTENCY_LABELS:
         out[k] = conv(s[k])
     return out
 

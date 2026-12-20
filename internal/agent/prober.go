@@ -705,45 +705,9 @@ func (p *Prober) probeLoop(ctx context.Context) {
 // positive wait means sleep and ask again (rates and targets may change
 // meanwhile). It returns a nil pass when neither type has a pass that can
 // start, with wait set to when one can.
-//
-// A finished pass whose notBefore has passed is restarted with a fresh
-// snapshot of its type's targets. After UpdateTargets the pinglist passes
-// are abandoned, and after UpdateServiceTargets the service pass is, so
-// probes are not sent to targets that were just removed and new targets are
-// reached without waiting for a stale pass to finish; an update of one list
-// never restarts the other's passes. Called only from the probe-loop
-// goroutine, which owns passes and seen.
+// Called only from the probe-loop goroutine, which owns passes and seen.
 func (p *Prober) nextSend(passes []sendPass, seen *seenGens, now time.Time) (*sendPass, time.Duration) {
-	p.targetsMu.RLock()
-	targetsChanged := p.targetsGen != seen.targets
-	serviceChanged := p.serviceGen != seen.service
-	var pinglist []*controller_agent.PingTarget
-	if targetsChanged {
-		pinglist = p.targets
-	}
-	for i := range passes {
-		ps := &passes[i]
-		isService := ps.ptype == controller_agent.PinglistType_SERVICE_TRACING
-		if (isService && serviceChanged) || (!isService && targetsChanged) {
-			ps.targets, ps.next = nil, 0
-		}
-		if !ps.active() && !now.Before(ps.notBefore) {
-			ps.targets = p.passTargetsLocked(ps.ptype)
-			if isService {
-				ps.services = p.serviceLabels
-			}
-			ps.next = 0
-			ps.notBefore = now.Add(p.passInterval(ps.ptype))
-		}
-	}
-	seen.targets, seen.service = p.targetsGen, p.serviceGen
-	p.targetsMu.RUnlock()
-
-	if targetsChanged {
-		// Service targets never own rotation state (see nextFlowLabel), so
-		// the pinglist alone decides what to keep.
-		p.pruneLabelRotation(pinglist)
-	}
+	p.refreshPasses(passes, seen, now)
 
 	var best *sendPass
 	bestWait := time.Duration(-1)
@@ -781,6 +745,39 @@ func (p *Prober) nextSend(passes []sendPass, seen *seenGens, now time.Time) (*se
 		return nil, soonestStart
 	}
 	return best, bestWait
+}
+
+// refreshPasses restarts finished passes that are due. A target update
+// invalidates only passes for that list, preserving the other list's progress.
+func (p *Prober) refreshPasses(passes []sendPass, seen *seenGens, now time.Time) {
+	p.targetsMu.RLock()
+	targetsChanged := p.targetsGen != seen.targets
+	serviceChanged := p.serviceGen != seen.service
+	pinglist := p.targets
+	for i := range passes {
+		ps := &passes[i]
+		isService := ps.ptype == controller_agent.PinglistType_SERVICE_TRACING
+		if (isService && serviceChanged) || (!isService && targetsChanged) {
+			ps.targets, ps.next = nil, 0
+		}
+		if ps.active() || now.Before(ps.notBefore) {
+			continue
+		}
+		ps.targets = p.passTargetsLocked(ps.ptype)
+		if isService {
+			ps.services = p.serviceLabels
+		}
+		ps.next = 0
+		ps.notBefore = now.Add(p.passInterval(ps.ptype))
+	}
+	seen.targets, seen.service = p.targetsGen, p.serviceGen
+	p.targetsMu.RUnlock()
+
+	if targetsChanged {
+		// Service targets never own rotation state (see nextFlowLabel), so
+		// the pinglist alone decides what to keep.
+		p.pruneLabelRotation(pinglist)
+	}
 }
 
 // targetsOfType returns the non-nil targets of the given pinglist type.

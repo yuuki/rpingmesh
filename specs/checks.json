@@ -2,15 +2,15 @@
   "spec": "probe_lifecycle.qnt",
   "checks": [
     {"main": "contract", "expect": "pass", "note": "every safety property, when sends and sweeps may overlap",
-     "invariants": ["AtMostOnceResult", "CompleteBeforeSuccess", "NoConflictingResults", "NoPendingAfterFinalization", "AckOrderIndependence", "NoLostProbe", "FailuresAreJustified", "ExactTimestamps"]},
+     "invariants": ["AtMostOnceResult", "CompleteBeforeSuccess", "NoConflictingResults", "NoPendingAfterFinalization", "AckOrderIndependence", "NoLostProbe", "FailuresAreJustified", "ExactTimestamps", "SinglePairSuccess", "CompletePairSucceeds", "FailuresLackAPair"]},
     {"main": "prober", "expect": "pass", "note": "the same with one loop that sends and sweeps",
-     "invariants": ["AtMostOnceResult", "CompleteBeforeSuccess", "NoConflictingResults", "NoPendingAfterFinalization", "AckOrderIndependence", "NoLostProbe", "FailuresAreJustified", "ExactTimestamps", "SendingIsPending"]},
+     "invariants": ["AtMostOnceResult", "CompleteBeforeSuccess", "NoConflictingResults", "NoPendingAfterFinalization", "AckOrderIndependence", "NoLostProbe", "FailuresAreJustified", "ExactTimestamps", "SinglePairSuccess", "CompletePairSucceeds", "FailuresLackAPair", "SendingIsPending"]},
     {"main": "prober_endless", "expect": "pass", "note": "the same with endless probes",
-     "invariants": ["AtMostOnceResult", "CompleteBeforeSuccess", "NoConflictingResults", "NoPendingAfterFinalization", "AckOrderIndependence", "NoLostProbe", "FailuresAreJustified", "ExactTimestamps", "SendingIsPending"]},
+     "invariants": ["AtMostOnceResult", "CompleteBeforeSuccess", "NoConflictingResults", "NoPendingAfterFinalization", "AckOrderIndependence", "NoLostProbe", "FailuresAreJustified", "ExactTimestamps", "SinglePairSuccess", "CompletePairSucceeds", "FailuresLackAPair", "SendingIsPending"]},
     {"main": "separate_emit", "expect": "pass", "note": "the contract when a result is emitted after a gap",
-     "invariants": ["AtMostOnceResult", "CompleteBeforeSuccess", "NoConflictingResults", "NoPendingAfterFinalization", "AckOrderIndependence", "NoLostProbe", "FailuresAreJustified", "ExactTimestamps"]},
+     "invariants": ["AtMostOnceResult", "CompleteBeforeSuccess", "NoConflictingResults", "NoPendingAfterFinalization", "AckOrderIndependence", "NoLostProbe", "FailuresAreJustified", "ExactTimestamps", "SinglePairSuccess", "CompletePairSucceeds", "FailuresLackAPair"]},
     {"main": "contract_one_probe", "expect": "pass", "backend": "apalache", "steps": 7, "note": "a second model checker; 7 steps reach every state of this instance",
-     "invariants": ["AtMostOnceResult", "CompleteBeforeSuccess", "NoConflictingResults", "NoPendingAfterFinalization", "AckOrderIndependence", "NoLostProbe", "FailuresAreJustified", "ExactTimestamps"]},
+     "invariants": ["AtMostOnceResult", "CompleteBeforeSuccess", "NoConflictingResults", "NoPendingAfterFinalization", "AckOrderIndependence", "NoLostProbe", "FailuresAreJustified", "ExactTimestamps", "SinglePairSuccess", "CompletePairSucceeds", "FailuresLackAPair"]},
 
     {"main": "contract", "expect": "pass", "temporal": "EventualFinalization"},
     {"main": "prober", "expect": "pass", "temporal": "EventualFinalization"},
@@ -31,7 +31,6 @@
     {"main": "any_source", "expect": "violation", "note": "timestamps of another responder are recorded", "invariants": ["ExactTimestamps"]},
     {"main": "any_source", "expect": "violation", "note": "they are reported as a success", "invariants": ["AckOrderIndependence"]},
     {"main": "any_event", "expect": "violation", "note": "timestamps of an event that is no ACK of the probe are recorded", "invariants": ["ExactTimestamps"]},
-    {"main": "last_t3_wins", "expect": "violation", "note": "T3 depends on which ACK came last", "invariants": ["AckOrderIndependence"]},
     {"main": "last_copy_wins", "expect": "violation", "note": "T5 and T6 depend on when a copy of an ACK arrives", "invariants": ["AckOrderIndependence"]},
     {"main": "entry_kept", "expect": "violation", "note": "the entry outlives its result", "invariants": ["NoPendingAfterFinalization"]},
     {"main": "entry_kept", "expect": "violation", "note": "the entry is finalized again", "invariants": ["AtMostOnceResult"]},
@@ -41,15 +40,27 @@
     {"main": "unchecked_send_error", "expect": "violation", "backend": "apalache", "steps": 5, "note": "found by the second model checker too", "invariants": ["AtMostOnceResult"]},
 
     {"main": "zero_t4", "expect": "violation", "note": "a success with a missing timestamp", "invariants": ["CompleteBeforeSuccess"]},
-    {"main": "two_ack_pairs", "expect": "violation", "note": "T3 of one ACK pair with T4 of the other", "invariants": ["AckOrderIndependence"]},
-    {"main": "two_ack_pairs", "expect": "pass", "note": "what a duplicated probe does not break",
-     "invariants": ["AtMostOnceResult", "CompleteBeforeSuccess", "NoConflictingResults", "NoPendingAfterFinalization", "NoLostProbe", "FailuresAreJustified", "ExactTimestamps"]},
+    {"main": "split_t3", "expect": "violation", "note": "the two ACKs of a pair cannot be matched", "invariants": ["CompletePairSucceeds"]},
+    {"main": "equal_t3", "expect": "violation", "note": "two ACK pairs cannot be told apart", "invariants": ["SinglePairSuccess"]},
+
+    {"main": "two_ack_pairs", "expect": "pass", "note": "the contract when the network duplicates a probe",
+     "invariants": ["AtMostOnceResult", "CompleteBeforeSuccess", "NoConflictingResults", "NoPendingAfterFinalization", "NoLostProbe", "ExactTimestamps", "SinglePairSuccess", "CompletePairSucceeds", "FailuresLackAPair"]},
+    {"main": "two_ack_pairs", "expect": "pass", "temporal": "EventualFinalization"},
+    {"main": "two_ack_pairs", "expect": "violation", "note": "one ACK of each pair is no success", "invariants": ["AckOrderIndependence"]},
+    {"main": "two_ack_pairs", "expect": "violation", "note": "a timeout with one ACK of each pair", "invariants": ["FailuresAreJustified"]},
+    {"main": "any_pair", "expect": "violation", "note": "T3 of one ACK pair with T4 of the other", "invariants": ["SinglePairSuccess"]},
+    {"main": "one_pair_kept", "expect": "violation", "note": "a timeout although the second pair is complete", "invariants": ["CompletePairSucceeds"]},
+    {"main": "three_ack_pairs", "expect": "pass", "note": "what a third ACK pair does not break",
+     "invariants": ["AtMostOnceResult", "CompleteBeforeSuccess", "NoConflictingResults", "NoPendingAfterFinalization", "NoLostProbe", "SinglePairSuccess"]},
+    {"main": "three_ack_pairs", "expect": "violation", "note": "the third pair is complete, but was dropped", "invariants": ["CompletePairSucceeds"]},
 
     {"main": "contract", "expect": "reachable", "note": "both ACKs beat the send completion", "invariants": ["NeverSuccessBeforeSendReturns"]},
     {"main": "contract", "expect": "reachable", "invariants": ["NeverSecondAckFirst"]},
     {"main": "contract", "expect": "reachable", "invariants": ["NeverAllSucceed"]},
     {"main": "contract", "expect": "reachable", "invariants": ["NeverPartialTimeout"]},
     {"main": "contract", "expect": "reachable", "invariants": ["NeverSendErrorAfterAcks"]},
-    {"main": "contract", "expect": "reachable", "note": "a success, a timeout and a send error in one execution", "invariants": ["NeverEveryOutcome"]}
+    {"main": "contract", "expect": "reachable", "note": "a success, a timeout and a send error in one execution", "invariants": ["NeverEveryOutcome"]},
+    {"main": "two_ack_pairs", "expect": "reachable", "note": "a pair completes although an ACK of the other is missing", "invariants": ["NeverSuccessBesideHalfPair"]},
+    {"main": "two_ack_pairs", "expect": "reachable", "note": "both pairs beat the send completion", "invariants": ["NeverTwoCompletePairs"]}
   ]
 }

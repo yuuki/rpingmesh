@@ -1018,10 +1018,11 @@ func (p *Prober) handleACKEvent(event *rdmabridge.CompletionEvent) {
 
 // applyAck records one ACK on the pending probe matching event's sequence
 // number via apply and, when the measurement is then complete, delivers the
-// result. ACKs may arrive in either order. An ACK whose source GID/QPN is not
-// the probed responder is dropped without touching the pending entry, so the
-// genuine ACKs can still complete it. fields adds the ACK's timestamps to the
-// debug log.
+// result. ACKs may arrive in either order, and those of a duplicated probe are
+// matched into pairs by T3 (probe.PendingMeasurement). An ACK whose source
+// GID/QPN is not the probed responder is dropped without touching the pending
+// entry, so the genuine ACKs can still complete it. fields adds the ACK's
+// timestamps to the debug log.
 func (p *Prober) applyAck(event *rdmabridge.CompletionEvent, which string, apply func(*probe.PendingMeasurement), fields func(*zerolog.Event) *zerolog.Event) {
 	seqNum := event.SequenceNum
 	p.pendingMu.Lock()
@@ -1060,8 +1061,8 @@ func (p *Prober) applyAck(event *rdmabridge.CompletionEvent, which string, apply
 }
 
 // finalizeIfCompleteLocked builds the ProbeResult and removes the pending
-// entry once both ACKs have arrived; nil while still waiting. Caller holds
-// pendingMu.
+// entry once both ACKs of one pair have arrived; nil while still waiting.
+// Caller holds pendingMu.
 func (p *Prober) finalizeIfCompleteLocked(seqNum uint64, pp *pendingProbe) *probe.ProbeResult {
 	if !pp.meas.Complete() {
 		return nil

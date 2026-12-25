@@ -132,6 +132,12 @@ All notable changes to this project are documented in this file.
   of the first copy while the prober waits for the rest of the probe. The
   network RTT (T5) or the prober delay (T6) was then too large by the delay of
   the copy, and was exported as valid.
+- When the network duplicates a probe, the responder answers twice, and the
+  prober no longer combines the first ACK of one answer with the second ACK of
+  the other. The responder delay and the network RTT were then wrong, and were
+  exported as valid. The prober now matches the two ACKs by the T3 that both
+  carry, which every released responder sends. A probe succeeds when both ACKs
+  of either answer arrive; with only one ACK of each it now times out.
 - The controller no longer shows a database password in its startup log or
   its errors for a `database_uri` that libpq and pgx would read as a
   keyword/value connection string (`host=db.example options=-cx://y

@@ -16,7 +16,7 @@ check says "apalache" (every execution of up to "steps" steps).
 
 Quint comes from specs/package-lock.json (npm ci). Apalache, whose release also
 contains the TLC that Quint runs, is a pinned release whose SHA-256 digest is
-checked before it is unpacked. Needs Node.js 20, Java 17 and the Python standard
+checked before it is unpacked. Needs Node.js 20, Java 21 and the Python standard
 library. Adapted from scripts/quint.py of github.com/yuuki/vmtier.
 """
 
@@ -236,7 +236,8 @@ def main(argv: list[str]) -> int:
             print(f"{'ok  ' if ok else 'FAIL'} {line}", flush=True)
             if not ok:
                 failed += 1
-                print("\n".join(output.splitlines()[-80:]), file=sys.stderr)
+                # All of it: a counterexample is hundreds of lines long.
+                print(output, file=sys.stderr, flush=True)
     print(f"{len(checks) - failed} of {len(checks)} checks ended as expected")
     return 1 if failed else 0
 

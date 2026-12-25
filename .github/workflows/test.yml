@@ -5,7 +5,8 @@ on:
     branches: [ main ]
   push:
     branches: [ main ]
-  # Weekly: longer fuzzing and a check against new runner images.
+  # Weekly: longer fuzzing, the formal model (quint, mbt) and a check against
+  # new runner images.
   schedule:
     - cron: '13 13 * * 0'
   workflow_dispatch:
@@ -196,6 +197,73 @@ jobs:
           path: '**/testdata/fuzz/**'
           if-no-files-found: ignore
           retention-days: 30
+
+  # Model-check the probe life cycle (make test-quint). Weekly and on demand
+  # only: it takes minutes and would hold up pull requests, which replay the
+  # committed executions of the model in unit. check.py allows 15 minutes for
+  # one check; the job allows more, so that check.py can report a check that
+  # timed out.
+  quint:
+    name: quint
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      # Node.js and Java 21 come with the runner image; its default Java can
+      # be older, and the pinned Apalache release needs 21.
+      - name: Model-check specs/probe_lifecycle.qnt
+        run: |
+          export JAVA_HOME="${JAVA_HOME_21_X64:?no Java 21 on this runner image}"
+          export PATH="$JAVA_HOME/bin:$PATH"
+          java -version
+          node --version
+          make test-quint
+
+  # Replay random executions of the model against the prober (make test-mbt),
+  # when quint runs. The log has the seed; QUINT_SEED=<seed> make test-mbt
+  # repeats the run.
+  mbt:
+    name: mbt
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@v7.1.0
+        with:
+          go-version-file: go.mod
+
+      - name: Set up Zig
+        uses: mlugg/setup-zig@v2.2.1
+        with:
+          version: 0.17.1
+
+      - name: Install system dependencies (protoc, libibverbs, librdmacm)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            protobuf-compiler libibverbs-dev librdmacm-dev
+
+      - name: Install protoc Go plugins
+        run: |
+          make install-protoc-plugins
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+      # Node.js, for Quint, comes with the runner image.
+      - name: Replay sampled executions of the model
+        run: |
+          node --version
+          make test-mbt
 
   # actionlint and zizmor on .github/. With GH_TOKEN, zizmor also runs the
   # audits that query the GitHub API (e.g. known-vulnerable actions).

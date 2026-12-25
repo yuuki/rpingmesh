@@ -59,10 +59,18 @@ class ManifestTest(unittest.TestCase):
     def test_the_manifest_of_the_repository(self):
         spec, checks = check.parse_manifest(json.loads((REPO / "specs" / "checks.json").read_text()))
         text = (REPO / "specs" / spec).read_text()
+        check.check_temporal(checks, text)
         for c in checks:
             self.assertIn(f"module {c.main} {{", text)
             for name in (*c.invariants, *filter(None, [c.temporal])):
                 self.assertRegex(text, rf"\b(val|temporal) {name}: bool =")
+
+    def test_rejects_a_state_property_as_temporal(self):
+        source = "  temporal Live: bool = eventually(x)\n  val Safe: bool = x\n  // temporal Old: bool = x\n"
+        check.check_temporal([a_check(invariants=(), temporal="Live"), a_check()], source)
+        for name in ("Safe", "Old", "Missing"):
+            with self.assertRaises(ValueError, msg=name):
+                check.check_temporal([a_check(invariants=(), temporal=name)], source)
 
     def test_rejects_ambiguous_checks(self):
         for bad in (

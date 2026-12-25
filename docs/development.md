@@ -71,9 +71,9 @@ guarantee that the success path runs end to end.
 [specs/README.md](../specs/README.md) describes a formal model of how the
 prober collects the six timestamps and finalizes a probe. Ordinary Go tests
 replay a few committed executions of the model against the prober
-(`TestProbeLifecycleTraces`). After a change to `sendProbe`, `handleACKEvent`
-or `cleanupStalePending`, also run `make test-mbt`; after a change to the
-model, run `make test-quint update-mbt-traces test-mbt`.
+(`TestProbeLifecycleTraces`). After a change to `sendProbe`, `handleACKEvent`,
+`cleanupStalePending` or `probe.PendingMeasurement`, also run `make test-mbt`;
+after a change to the model, run `make test-quint update-mbt-traces test-mbt`.
 
 ## Code complexity
 

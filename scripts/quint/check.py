@@ -91,6 +91,14 @@ def parse_manifest(data: dict) -> tuple[str, list[Check]]:
     return data["spec"], checks
 
 
+def check_temporal(checks: list[Check], source: str) -> None:
+    """Refuse a temporal check of something else than a temporal property: TLC
+    would look at it in the initial state only, and pass."""
+    declared = set(re.findall(r"^\s*temporal\s+(\w+)", source, re.MULTILINE))
+    if wrong := {c.temporal for c in checks if c.temporal} - declared:
+        raise ValueError(f"not declared as temporal: {sorted(wrong)}")
+
+
 def verdict(check: Check, status: int, output: str) -> tuple[bool, str]:
     """Whether a run ended as the check expects, and what it established.
 
@@ -199,6 +207,7 @@ def main(argv: list[str]) -> int:
 
     specs = args.manifest.resolve().parent
     spec, checks = parse_manifest(json.loads(args.manifest.read_text()))
+    check_temporal(checks, (specs / spec).read_text())
     checks = [c for c in checks if args.only in c.label]
     if not checks:
         print(f"no check matches {args.only!r}", file=sys.stderr)

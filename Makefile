@@ -354,7 +354,7 @@ test-mbt: build-zig generate
 update-mbt-traces: build-zig generate
 	$(QUINT_CHECK) --install-only
 	mkdir -p "$(MBT_SAMPLES)"
-	$(WITH_QUINT) quint run --mbt --main prober --step sampleStep --seed 1 --max-samples 500 --n-traces 500 \
+	$(WITH_QUINT) quint run --mbt --main contract --step sampleStep --seed 1 --max-samples 500 --n-traces 500 \
 		--max-steps 30 --verbosity 0 --out-itf "$(MBT_SAMPLES)/trace_{seq}.itf.json" specs/probe_lifecycle.qnt
 	RPINGMESH_MBT_UPDATE="$(MBT_SAMPLES)" go test -count=1 -run '^TestUpdateProbeLifecycleTraces$$' ./internal/agent
 

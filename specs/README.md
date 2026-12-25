@@ -10,7 +10,8 @@ it in two ways:
 1. **Model checking** shows that the design has the properties below, in every
    reachable state of small instances (TLC, and Apalache for one of them).
 2. **A model-based test** replays executions of the model against the Go
-   prober and compares the state after every step.
+   prober and compares the state after every step. The executions are those of
+   the contract, not of a variant that describes the code.
 
 The first says nothing about the code, and the second is a test, not a proof.
 [VERIFICATION.md](VERIFICATION.md) holds the results and their limits.
@@ -22,7 +23,8 @@ The first says nothing about the code, and the second is a test, not a proof.
 | `package.json`, `package-lock.json` | The pinned Quint version |
 | `../scripts/quint/check.py` | Runs `checks.json` |
 | `../internal/agent/prober_mbt_test.go` | The model-based test |
-| `../internal/agent/testdata/probe_lifecycle/` | Executions that ordinary `go test` replays |
+| `../internal/agent/testdata/probe_lifecycle/` | Executions that ordinary `go test` replays, and the digest of their model |
+| `../internal/agent/prober_concurrent_test.go` | The same functions in parallel, for the race detector |
 
 ## Running
 
@@ -47,7 +49,9 @@ The model follows the contract in
 [docs/architecture.md](../docs/architecture.md#6-timestamp-protocol) and
 [docs/design-notes.md](../docs/design-notes.md), not the code. Each step is
 what the prober does while it holds the lock of its pending table, or one move
-of the environment:
+of the environment. The prober emits a result after it has released the lock.
+Most instances join the two in one step; `separate_emit` has a step of its own
+for it, so other steps can happen in between.
 
 | Step | Meaning | In `internal/agent/prober.go` |
 |------|---------|-------------------------------|
@@ -55,16 +59,19 @@ of the environment:
 | `rejectTarget` | A malformed target creates no probe | `sendProbe`, GID parse error |
 | `sendOk` | The send returns T1 and T2 | `sendProbe` after the send |
 | `sendFail` | The send returns an error | `sendProbe`, error path |
-| `ackArrives` | An ACK of the probe is processed; also a copy, or one that is late | `handleACKEvent` |
-| `strayEvent` | An event that only looks like an ACK of the probe: wrong GID or QPN, failed completion, unknown ACK type, send event, epoch of an earlier process | `handleACKEvent` |
+| `ackArrives` | An ACK of the probe is processed; also a copy, or one that is late. A copy has a later receive time | `handleACKEvent` |
+| `strayEvent` | An event that only looks like an ACK of the probe: wrong GID or QPN, failed completion, unknown ACK type, an event that is no ACK, epoch of an earlier process | `handleACKEvent` |
 | `tick` | Time passes (one tick is the stale timeout) | `time.Now` |
 | `sweep` | Every stale pending probe is reported as a timeout | `cleanupStalePending` |
+| `emit` | A result that was decided is emitted; only in `separate_emit` | `emitResult` |
 | `recycle` | A new probe takes the place of a finalized one | none; makes executions endless |
 
 A timestamp is a tag that names the probe, the timestamp and the ACK pair it
-came from, instead of a time. The prober only copies timestamps at this stage,
-so a property that holds for tags holds for all values. The T3 that the second
-ACK repeats always has a tag of its own, which shows which ACK a T3 came from.
+came from, instead of a time. T5 and T6 are receive times, so those of a copy
+have tags of their own; so has the T3 that the second ACK repeats. A result
+therefore shows exactly which event each value came from. The life cycle never
+compares two timestamps, so their actual values do not matter, except for zero,
+which means "missing" (see the assumptions).
 
 ## Properties
 
@@ -74,19 +81,21 @@ Safety: nothing bad ever happens. These hold without any fairness assumption.
 |----------|---------|
 | `AtMostOnceResult` | A probe gets at most one result. |
 | `CompleteBeforeSuccess` | A success has all six timestamps, and the send completion and both ACKs did arrive. |
-| `NoConflictingResults` | A probe never has both a success and a failure. |
+| `NoConflictingResults` | A probe never has both a success and a failure. `AtMostOnceResult` implies this. |
 | `NoPendingAfterFinalization` | A probe with a result is not in the pending table. |
-| `AckOrderIndependence` | The timestamps of a success are the same for every order of arrival; once all three inputs have arrived, the result is that success, at once. |
+| `AckOrderIndependence` | The timestamps of a success are the same for every order of arrival, and those of the first copy of each ACK; once all three inputs have arrived, the result is that success, at once. |
 | `NoLostProbe` | A registered probe is pending or has a result. |
 | `FailuresAreJustified` | A timeout means that the probe is stale and lacks an input; a send error means that the send did not succeed. |
-| `AuthenticTimestamps` | Every recorded timestamp, also of a failed probe, is zero or was taken for this probe at its place. |
-| `SendingIsPending` | A probe whose send has not returned is still pending. Only with a single loop for sends and sweeps. |
+| `ExactTimestamps` | A pending probe, a success and a timeout hold exactly the timestamps of the inputs that arrived: none is lost, forged or taken from a later copy. A send error holds none. |
+| `SendingIsPending` | A probe whose send has not returned is still pending. Not part of the contract: it holds only with a single loop for sends and sweeps. |
+
+A result counts from the moment it is decided, also when it is not emitted yet.
 
 Liveness: something good happens in the end. It needs fairness.
 
 | Property | Meaning |
 |----------|---------|
-| `EventualFinalization` | Every registered probe gets a result. |
+| `EventualFinalization` | Every registered probe gets a result, and it is emitted. |
 
 ## Assumptions and guarantees
 
@@ -98,53 +107,74 @@ rely on:
 | Assumption | Needed by | Who provides it |
 |------------|-----------|-----------------|
 | The responder answers a probe with one ACK pair | `AckOrderIndependence` | The network, by not duplicating probes. Not guaranteed; see `two_ack_pairs` |
-| No other sender forges the responder's GID and QPN together | `AuthenticTimestamps`, `AckOrderIndependence` | The fabric |
-| Sends and sweeps never overlap (`SERIAL_LOOP`) | The prober's `AtMostOnceResult` | `probeLoop`, a single goroutine |
-| A send call returns (`SendsReturn`, weak fairness) | `EventualFinalization` | The timeout of the send completion |
+| No timestamp in a genuine input is zero | `CompleteBeforeSuccess` (its six timestamps) | The responder and the RNIC. Not checked by the life cycle; see `zero_t4`. `CalculateRTT` rejects such a result as `missing_timestamp` |
+| No other sender forges the responder's GID and QPN together | `ExactTimestamps`, `AckOrderIndependence` | The fabric |
 | Time passes (`TimePasses`, weak fairness) | `EventualFinalization` | The clock |
 | The sweep runs again and again, however many sends the loop makes (`SweepRecurs`, strong fairness) | `EventualFinalization` | `probeLoop`, which checks whether the sweep is due before each send |
+| A result that was decided is emitted (`ResultsEmitted`, weak fairness) | `EventualFinalization` | `emitResult`, which never blocks |
+| A send call returns (`SendsReturn`, weak fairness) | `EventualFinalization`, when one loop sends and sweeps | The timeout of the send completion |
 
 There is no assumption about ACKs: a probe gets a result even if none arrives.
+Safety does not assume that sends and sweeps run on one goroutine.
 
 ## Instances
 
-`contract` is the design contract: sends and sweeps may overlap, and a failed
-send is reported only if the probe is still pending. `prober` is the design as
-built: a single loop, which reports a failed send without that check. Both have
-three probes. `prober_endless` replaces finalized probes for ever, and
-`contract_one_probe` is small enough for Apalache.
+`contract` is the design contract with three probes: sends and sweeps may
+overlap. `prober` adds that one loop does both, as the prober runs today.
+`contract_endless` and `prober_endless` replace finalized probes for ever, so
+that probes compete for the loop without end. `separate_emit` splits
+the end of a probe from the emission of its result. `contract_one_probe` is
+small enough for Apalache.
 
 A property that passes could hold only because the model is too weak. Therefore
-`checks.json` also contains runs that must fail:
+`checks.json` also contains runs that must fail. Each instance is the contract
+without one mechanism or assumption:
 
 | Instance | Without | Violates |
 |----------|---------|----------|
-| `late_registration` | Registering the probe before the send | `AckOrderIndependence` |
-| `acks_suffice` | Waiting for T1 and T2 | `CompleteBeforeSuccess`, `AtMostOnceResult`, `NoConflictingResults` |
-| `any_source` | Checking the source of an ACK | `AuthenticTimestamps`, `AckOrderIndependence` |
+| `late_registration` | Registering the probe before the send | `AckOrderIndependence`, `NoLostProbe`, `FailuresAreJustified` |
+| `acks_suffice` | Waiting for T1 and T2 | `CompleteBeforeSuccess` |
+| `any_source` | Checking the source of an ACK | `ExactTimestamps`, `AckOrderIndependence` |
+| `any_event` | Dropping the other events that are no ACK of the probe | `ExactTimestamps` |
 | `last_t3_wins` | Keeping the T3 of the first ACK | `AckOrderIndependence` |
-| `entry_kept` | Removing the entry with the result | `NoPendingAfterFinalization`, `AtMostOnceResult` |
-| `overlapping_sweep` | The single loop, with the prober's error path | `AtMostOnceResult` |
+| `last_copy_wins` | Ignoring a copy of an ACK | `AckOrderIndependence` |
+| `entry_kept` | Removing the entry with the result | `NoPendingAfterFinalization`, `AtMostOnceResult`, `NoConflictingResults` |
+| `unchecked_send_error` | Reporting a failed send only for a pending probe | `AtMostOnceResult` |
 | `two_ack_pairs` | The assumption of one ACK pair | `AckOrderIndependence` |
+| `zero_t4` | The assumption that no timestamp is zero | `CompleteBeforeSuccess` |
 
-The four `FinalizedWith…` properties drop or weaken one fairness assumption
-each and must fail too. The `Never…` properties claim that an interesting
-situation never occurs; their counterexamples show that the model reaches it.
+`contract` must violate `SendingIsPending`. The five `FinalizedWith…`
+properties drop or weaken one fairness assumption each and must fail too. The
+`Never…` properties claim that an interesting situation never occurs; their
+counterexamples show that the model reaches it.
 
 ## The model-based test
 
 The test drives the prober's own `sendProbe`, `handleACKEvent` and
-`cleanupStalePending`. Only two things are replaced: the RDMA send
-(`Prober.transmit`), which blocks until the execution says how it ends, and the
-clock (`testing/synctest`). After every step it compares four parts of the
-state with the model: the sends in progress, the pending table, the timestamps
-collected so far, and every result with its timestamps. It uses
+`cleanupStalePending` through executions of `contract`. Only two things are
+replaced: the RDMA send (`Prober.transmit`), which blocks until the execution
+says how it ends, and the clock (`testing/synctest`). After every step it
+compares four parts of the state with the model: the calls of `sendProbe` that
+have not returned, the pending table, the timestamps collected so far, and the
+results with their outcome and timestamps. The driver itself checks the rest of
+each result: sequence number, flow label, services, source and target. It uses
 [quint-connect-go](https://github.com/senna-lang/quint-connect-go) to run Quint
 and to read its traces.
 
-The test fails unless the executions reach each of 27 situations, such as a
-success after each of the six orders of arrival (`mbtSituations`). The
-committed executions are a small choice that reaches all of them.
+One step of the model can be several events. A stray event is sent in every
+variant that must have no effect, such as a GID that differs in any one byte. A
+tick is 30 s or 1 ms in turn, so probes are swept both exactly at the timeout
+and just after it.
+
+The test fails unless the executions reach each situation of a list
+(`mbtSituations`), such as a success after each of the six orders of arrival.
+The committed executions are a small choice that reaches all of them. They
+carry a digest of the model, so a change of the model without new executions
+fails.
+
+The steps run one after another. `TestProbeLifecycleConcurrent` complements
+this: it runs sends, ACKs and sweeps in parallel and checks that each probe
+gets exactly one correct result.
 
 ## Changing the prober or the model
 

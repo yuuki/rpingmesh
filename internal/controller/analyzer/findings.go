@@ -497,11 +497,12 @@ func (s *solver) groupSiblings(found []solved) []*siblingGroup {
 }
 
 // commonScope returns the tier and scope that all of comps share, and the
-// member each of them is. ok is false when they share none.
+// member each of them is. ok is false when they share none. comps must not
+// be empty: every finding names at least one component.
 func (s *solver) commonScope(comps []int32) (key siblingKey, members []int32, ok bool) {
 	for j, c := range comps {
-		tier, member, scope, ok := s.sibling(c)
-		if !ok || (j > 0 && key != siblingKey{tier, scope}) {
+		tier, member, scope, placed := s.sibling(c)
+		if !placed || (j > 0 && key != siblingKey{tier, scope}) {
 			return siblingKey{}, nil, false
 		}
 		key = siblingKey{tier, scope}

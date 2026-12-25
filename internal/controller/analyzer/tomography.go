@@ -395,30 +395,11 @@ func (s *solver) kindOf(c int32) string {
 	}
 }
 
-// prepare makes one pass over the paths: it sums each component's trials,
-// records the paths with events and counts each composite component's
-// observed members. It returns false when the signal has no events at all.
+// prepare sums each component's trials, records the paths with events and
+// counts each composite component's observed members. It returns false when
+// the signal has no events at all.
 func (s *solver) prepare() bool {
-	sp := s.sp
-	s.trials = make([]float64, s.numComp)
-	s.pathCount = make([]int32, s.numComp)
-	interCount := make([]int32, s.numComp) // paths between two ToRs
-	failedCount := make([]int32, s.numComp)
-
-	rnicSeen := make([]bool, len(sp.rnics))
-	rnicInter := make([]bool, len(sp.rnics))
-	torSeen := make([]bool, len(sp.tors))
-	torInter := make([]bool, len(sp.tors))
-	torInRail := make([]bool, len(sp.tors))
-
-	// The slices of the paths with events are sized in one pass, so that
-	// a span in which most paths have events is not copied while it grows.
-	withEvents := 0
-	for i := range sp.paths {
-		if trials, events, _ := s.observation(&sp.paths[i]); trials > 0 && events > 0 {
-			withEvents++
-		}
-	}
+	withEvents := s.countPathsWithEvents()
 	if withEvents == 0 {
 		return false
 	}
@@ -430,9 +411,13 @@ func (s *solver) prepare() bool {
 	s.fcompsO = make([]int32, 1, withEvents+1)
 	s.fcomps = make([]int32, 0, withEvents*10)
 
+	s.trials = make([]float64, s.numComp)
+	s.pathCount = make([]int32, s.numComp)
+	interCount := make([]int32, s.numComp) // paths between two ToRs
+	seen := newObservedEnds(s.sp)
 	var buf [maxPathComponents]int32
-	for i := range sp.paths {
-		p := &sp.paths[i]
+	for i := range s.sp.paths {
+		p := &s.sp.paths[i]
 		trials, events, mask := s.observation(p)
 		if trials == 0 {
 			continue
@@ -442,27 +427,11 @@ func (s *solver) prepare() bool {
 			s.trials[c] += float64(trials)
 			s.pathCount[c]++
 		}
-
-		srcTor, dstTor := sp.rnics[p.src].tor, sp.rnics[p.dst].tor
-		rnicSeen[p.src], rnicSeen[p.dst] = true, true
-		torSeen[srcTor], torSeen[dstTor] = true, true
-		if srcTor != dstTor {
-			rnicInter[p.src], rnicInter[p.dst] = true, true
-			torInter[srcTor], torInter[dstTor] = true, true
+		if seen.add(s, p, comps) {
 			for _, c := range comps {
 				interCount[c]++
-				if c >= s.baseRail && c < s.fabric {
-					rail := c - s.baseRail
-					if sp.tors[srcTor].rail == rail {
-						torInRail[srcTor] = true
-					}
-					if sp.tors[dstTor].rail == rail {
-						torInRail[dstTor] = true
-					}
-				}
 			}
 		}
-
 		if events == 0 {
 			continue
 		}
@@ -473,17 +442,41 @@ func (s *solver) prepare() bool {
 		s.fmask = append(s.fmask, mask)
 		s.fcomps = append(s.fcomps, comps...)
 		s.fcompsO = append(s.fcompsO, int32(len(s.fcomps)))
-		for _, c := range comps {
-			failedCount[c]++
+	}
+
+	s.indexFailed()
+	s.observedMembers(seen)
+	s.indexWindows()
+	s.markCatchAlls(interCount)
+	s.initSearch()
+	return true
+}
+
+// countPathsWithEvents returns the number of paths with events. The slices
+// of those paths are sized by it, so that a span in which most paths have
+// events is not copied while it grows.
+func (s *solver) countPathsWithEvents() int {
+	n := 0
+	for i := range s.sp.paths {
+		if trials, events, _ := s.observation(&s.sp.paths[i]); trials > 0 && events > 0 {
+			n++
 		}
 	}
-	// Index the paths with events by component.
+	return n
+}
+
+// indexFailed indexes the paths with events by component, and lists the
+// components that have any.
+func (s *solver) indexFailed() {
 	s.failedOff = make([]int32, s.numComp+1)
+	for _, c := range s.fcomps {
+		s.failedOff[c+1]++
+	}
 	for c := 0; c < s.numComp; c++ {
-		s.failedOff[c+1] = s.failedOff[c] + failedCount[c]
-		if failedCount[c] > 0 {
+		if s.failedOff[c+1] > 0 {
 			s.active = append(s.active, int32(c))
 		}
+		s.failedOff[c+1] += s.failedOff[c]
 	}
 	s.failedList = make([]int32, s.failedOff[s.numComp])
 	next := make([]int32, s.numComp)
@@ -494,27 +487,65 @@ func (s *solver) prepare() bool {
 			next[c]++
 		}
 	}
+}
 
-	s.observedMembers(rnicSeen, rnicInter, torSeen, torInter, torInRail)
-	s.indexWindows()
-
+// initSearch sets the state of the search for an explanation to "nothing
+// explained yet".
+func (s *solver) initSearch() {
 	s.theta = make([]float64, s.numComp)
 	s.gain = make([]float64, s.numComp)
 	s.dirty = make([]bool, s.numComp)
+	for _, c := range s.active {
+		s.dirty[c] = true
+	}
 	s.selected = make([]bool, s.numComp)
 	s.banned = make([]bool, s.numComp)
 	s.splitOdds = make([]float64, s.numComp)
 	for c := range s.splitOdds {
 		s.splitOdds[c] = math.Inf(-1)
 	}
-	s.markCatchAlls(interCount)
 	s.eligible = make([]int8, s.numComp)
-	for _, c := range s.active {
-		s.dirty[c] = true
-	}
-	s.rnicStamp = make([]int32, len(sp.rnics))
-	s.torStamp = make([]int32, len(sp.tors))
+	s.rnicStamp = make([]int32, len(s.sp.rnics))
+	s.torStamp = make([]int32, len(s.sp.tors))
 	s.compStamp = make([]int32, s.numComp)
+}
+
+// observedEnds records the RNICs and ToRs at the ends of the observed paths.
+type observedEnds struct {
+	rnic, tor           []bool // on any path
+	rnicInter, torInter []bool // on a path between two ToRs
+	torInRail           []bool // on a path that crosses the ToR's rail
+}
+
+func newObservedEnds(sp *span) *observedEnds {
+	return &observedEnds{
+		rnic:      make([]bool, len(sp.rnics)),
+		tor:       make([]bool, len(sp.tors)),
+		rnicInter: make([]bool, len(sp.rnics)),
+		torInter:  make([]bool, len(sp.tors)),
+		torInRail: make([]bool, len(sp.tors)),
+	}
+}
+
+// add records the ends of p, a path that crosses comps, and reports whether
+// it runs between two ToRs.
+func (o *observedEnds) add(s *solver, p *spanPath, comps []int32) bool {
+	src, dst := s.sp.rnics[p.src].tor, s.sp.rnics[p.dst].tor
+	o.rnic[p.src], o.rnic[p.dst] = true, true
+	o.tor[src], o.tor[dst] = true, true
+	if src == dst {
+		return false
+	}
+	o.rnicInter[p.src], o.rnicInter[p.dst] = true, true
+	o.torInter[src], o.torInter[dst] = true, true
+	for _, c := range comps {
+		if c < s.baseRail || c >= s.fabric {
+			continue
+		}
+		rail := c - s.baseRail
+		o.torInRail[src] = o.torInRail[src] || s.sp.tors[src].rail == rail
+		o.torInRail[dst] = o.torInRail[dst] || s.sp.tors[dst].rail == rail
+	}
 	return true
 }
 
@@ -584,11 +615,11 @@ func (s *solver) indexWindows() {
 // spine group, a rail or the fabric. A component with one observed member
 // has the same paths as that member, so the member rule is waived for it and
 // the two come out as equally likely.
-func (s *solver) observedMembers(rnicSeen, rnicInter, torSeen, torInter, torInRail []bool) {
+func (s *solver) observedMembers(seen *observedEnds) {
 	sp := s.sp
 	s.members = make([]int32, s.numComp)
 	for r := range sp.rnics {
-		if !rnicSeen[r] {
+		if !seen.rnic[r] {
 			continue
 		}
 		rnic := &sp.rnics[r]
@@ -596,23 +627,23 @@ func (s *solver) observedMembers(rnicSeen, rnicInter, torSeen, torInter, torInRa
 			s.members[s.baseHost+rnic.host]++
 		}
 		s.members[s.baseTor+rnic.tor]++
-		if rnicInter[r] {
+		if seen.rnicInter[r] {
 			s.members[s.baseUplink+rnic.tor]++
 		}
 	}
 	for t := range sp.tors {
-		if !torSeen[t] {
+		if !seen.tor[t] {
 			continue
 		}
 		tor := &sp.tors[t]
 		s.members[s.background]++
-		if torInter[t] {
+		if seen.torInter[t] {
 			s.members[s.fabric]++
 		}
-		if torInter[t] && tor.group >= 0 {
+		if seen.torInter[t] && tor.group >= 0 {
 			s.members[s.baseGroup+tor.group]++
 		}
-		if torInRail[t] && tor.rail >= 0 {
+		if seen.torInRail[t] && tor.rail >= 0 {
 			s.members[s.baseRail+tor.rail]++
 		}
 	}
@@ -977,50 +1008,43 @@ func (s *solver) enoughMembers(c int32) bool {
 	}
 	gen := s.nextGen()
 	count := 0
-	mark := func(stamp []int32, id int32) bool {
-		if stamp[id] != gen {
-			stamp[id] = gen
-			count++
-		}
-		return count >= minFailedMembers
-	}
-	sp := s.sp
 	for _, f := range s.failed(c) {
-		p := &sp.paths[s.fpath[f]]
+		p := &s.sp.paths[s.fpath[f]]
 		for _, r := range [2]int32{p.src, p.dst} {
-			rnic := &sp.rnics[r]
-			tor := &sp.tors[rnic.tor]
-			var done bool
-			switch {
-			case c < s.baseTor:
-				if rnic.host == c-s.baseHost {
-					done = mark(s.rnicStamp, r)
-				}
-			case c < s.baseUplink:
-				if rnic.tor == c-s.baseTor {
-					done = mark(s.rnicStamp, r)
-				}
-			case c < s.baseGroup:
-				if rnic.tor == c-s.baseUplink {
-					done = mark(s.rnicStamp, r)
-				}
-			case c < s.baseRail:
-				if tor.group == c-s.baseGroup {
-					done = mark(s.torStamp, rnic.tor)
-				}
-			case c < s.fabric:
-				if tor.rail == c-s.baseRail {
-					done = mark(s.torStamp, rnic.tor)
-				}
-			default:
-				done = mark(s.torStamp, rnic.tor)
+			stamp, member, ok := s.memberAt(c, r)
+			if !ok || stamp[member] == gen {
+				continue
 			}
-			if done {
+			stamp[member] = gen
+			count++
+			if count >= minFailedMembers {
 				return true
 			}
 		}
 	}
 	return false
+}
+
+// memberAt returns the member of the composite component c that RNIC r
+// belongs to: the RNIC itself for a host, a ToR and its uplinks, the RNIC's
+// ToR for the tiers above. stamp is the scratch to count such members with.
+// ok is false when the RNIC is not part of c.
+func (s *solver) memberAt(c, r int32) (stamp []int32, member int32, ok bool) {
+	rnic := &s.sp.rnics[r]
+	switch {
+	case c < s.baseTor:
+		return s.rnicStamp, r, rnic.host == c-s.baseHost
+	case c < s.baseUplink:
+		return s.rnicStamp, r, rnic.tor == c-s.baseTor
+	case c < s.baseGroup:
+		return s.rnicStamp, r, rnic.tor == c-s.baseUplink
+	case c < s.baseRail:
+		return s.torStamp, rnic.tor, s.sp.tors[rnic.tor].group == c-s.baseGroup
+	case c < s.fabric:
+		return s.torStamp, rnic.tor, s.sp.tors[rnic.tor].rail == c-s.baseRail
+	default:
+		return s.torStamp, rnic.tor, true
+	}
 }
 
 // greedy adds components to the explanation, largest gain first, until none

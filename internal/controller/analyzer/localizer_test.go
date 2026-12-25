@@ -1330,3 +1330,52 @@ func TestLocalizer_LeavesOutProbesToRestartedResponders(t *testing.T) {
 	}
 	requireLocalized(t, step(12, true), KindLoss, "rnic/"+target)
 }
+
+// TestLocalizer_RefusalPrecedence pins which reason a summary is refused
+// for when several apply: an unconfirmed source comes before a stale target
+// queue, whose registration is then not looked up, and a service-tracing
+// summary is never counted, since it is not evidence in the first place.
+func TestLocalizer_RefusalPrecedence(t *testing.T) {
+	const registered, old = 7, 6
+	mesh, service := controller_agent.PinglistType_TOR_MESH, controller_agent.PinglistType_SERVICE_TRACING
+	tests := []struct {
+		name       string
+		src        string
+		ptype      controller_agent.PinglistType
+		qpn        uint32
+		recordFull bool
+		want       evidenceStats
+		lookups    int
+	}{
+		{name: "confirmed source, registered queue", src: "gid-own", ptype: mesh, qpn: registered, want: evidenceStats{accepted: 1}, lookups: 1},
+		{name: "confirmed source, stale queue", src: "gid-own", ptype: mesh, qpn: old, want: evidenceStats{staleQPN: 1}, lookups: 1},
+		{name: "foreign source, stale queue", src: "gid-other", ptype: mesh, qpn: old, want: evidenceStats{foreign: 1}},
+		{name: "unrecorded source, stale queue", src: "gid-other", ptype: mesh, qpn: old, recordFull: true, want: evidenceStats{unrecorded: 1}},
+		{name: "service tracing, stale queue", src: "gid-own", ptype: service, qpn: old},
+		{name: "service tracing, foreign source", src: "gid-other", ptype: service, qpn: old},
+		{name: "service tracing, unrecorded source", src: "gid-other", ptype: service, qpn: old, recordFull: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			lookups := 0
+			az, clock := newTestLocalizer(t, LocalizationConfig{
+				VerifySource:      func(_, gid string) bool { return gid == "gid-own" },
+				SourcesUnrecorded: func() bool { return tc.recordFull },
+				TargetQPN: func(string, uint64) uint32 {
+					lookups++
+					return registered
+				},
+			}, nil)
+			clock.ns = windowEnd(0)
+			s := obs{agent: "host-a", src: tc.src, srcTor: "tor-0", dst: "gid-dst", dstTor: "tor-1", total: 100}.summary(0)
+			s.PinglistType, s.TargetQpn = tc.ptype, tc.qpn
+			az.loc.observe(context.Background(), "host-a", []*controller_agent.PathSummary{s})
+			if got := az.loc.store.stats; got != tc.want {
+				t.Errorf("stats = %+v, want %+v", got, tc.want)
+			}
+			if lookups != tc.lookups {
+				t.Errorf("%d lookups of the target queue, want %d", lookups, tc.lookups)
+			}
+		})
+	}
+}

@@ -983,3 +983,91 @@ func TestRule_MixedRTTRatesDoNotImplicateARack(t *testing.T) {
 		})
 	}
 }
+
+// TestSolverMemberAt pins which RNICs and ToRs count as members of each kind
+// of composite component.
+func TestSolverMemberAt(t *testing.T) {
+	topo, err := ParseTopology([]byte(`
+version: 1
+tors:
+  tor-0: {rail: rail0, spine_group: pod-a}
+  tor-1: {rail: rail1, spine_group: pod-b}
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Two RNICs per ToR; those of one ToR share a host.
+	window := meshWindow(2, 2, 100, func(int, int, int, int) uint32 { return 0 })
+	for i := range window {
+		window[i].agent = "host-" + window[i].srcTor
+	}
+	sp := spanOf(t, topo, window)
+	s := newSolver(sp, testParams())
+	s.rnicStamp = make([]int32, len(sp.rnics))
+	s.torStamp = make([]int32, len(sp.tors))
+	if len(sp.hosts) != 2 || len(sp.tors) != 2 || len(sp.groups) != 2 || len(sp.rails) != 2 {
+		t.Fatalf("span has hosts %v, %d ToRs, groups %v, rails %v; want two of each", sp.hosts, len(sp.tors), sp.groups, sp.rails)
+	}
+	for r := range sp.rnics {
+		rnic := &sp.rnics[r]
+		tor := &sp.tors[rnic.tor]
+		for _, tc := range []struct {
+			kind      string
+			base, own int32 // first component of the kind, the RNIC's index in it
+			byRNIC    bool  // the members are RNICs, not ToRs
+		}{
+			{ComponentHost, s.baseHost, rnic.host, true},
+			{ComponentTor, s.baseTor, rnic.tor, true},
+			{ComponentTorUplink, s.baseUplink, rnic.tor, true},
+			{ComponentSpineGroup, s.baseGroup, tor.group, false},
+			{ComponentRail, s.baseRail, tor.rail, false},
+		} {
+			stamps, want := s.torStamp, rnic.tor
+			if tc.byRNIC {
+				stamps, want = s.rnicStamp, int32(r)
+			}
+			stamp, member, ok := s.memberAt(tc.base+tc.own, int32(r))
+			if !ok || member != want || &stamp[0] != &stamps[0] {
+				t.Errorf("%s of %s: member %d, ok %v; want %d in its own scratch", tc.kind, rnic.gid, member, ok, want)
+			}
+			if _, _, ok := s.memberAt(tc.base+1-tc.own, int32(r)); ok {
+				t.Errorf("%s is a member of the other %s", rnic.gid, tc.kind)
+			}
+		}
+		if _, member, ok := s.memberAt(s.fabric, int32(r)); !ok || member != rnic.tor {
+			t.Errorf("fabric: member %d, ok %v; want ToR %d", member, ok, rnic.tor)
+		}
+	}
+}
+
+// TestAbsorbOrAppend verifies that a folded finding is merged only into a
+// finding that names its scope alone, not into an ambiguous one that lists
+// the scope among other suspects.
+func TestAbsorbOrAppend(t *testing.T) {
+	scope := Suspect{Component: Component{Kind: ComponentRail, Rail: "rail0"}}
+	other := Suspect{Component: Component{Kind: ComponentRail, Rail: "rail1"}}
+	folded := Finding{Suspects: []Suspect{scope}, Members: []string{"tor-0", "tor-1"}, MemberCount: 2}
+	for _, tc := range []struct {
+		name     string
+		suspects []Suspect
+		absorbed bool
+	}{
+		{"names the scope alone", []Suspect{scope}, true},
+		{"lists the scope first of several", []Suspect{scope, other}, false},
+		{"names another scope", []Suspect{other}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := absorbOrAppend([]Finding{{Suspects: tc.suspects}}, folded)
+			wantLen, wantFirst := 2, 0
+			if tc.absorbed {
+				wantLen, wantFirst = 1, 2
+			}
+			if len(got) != wantLen || got[0].MemberCount != wantFirst || len(got[0].Members) != wantFirst {
+				t.Fatalf("got %+v; want %d findings, the first with %d members", got, wantLen, wantFirst)
+			}
+			if last := got[len(got)-1]; last.MemberCount != 2 || len(last.Members) != 2 {
+				t.Errorf("the folded members are missing: %+v", last)
+			}
+		})
+	}
+}

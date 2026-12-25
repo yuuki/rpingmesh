@@ -436,29 +436,53 @@ type siblingGroup struct {
 // degraded at once are then reported as what is known: the scope they share
 // and who they are.
 func (s *solver) foldSiblings(found []solved) []Finding {
-	type groupKey struct {
-		tier  int
-		scope int32
+	folded := make(map[int]struct{})
+	var merged []Finding
+	for _, g := range s.groupSiblings(found) {
+		s.addHintedSiblings(g)
+		if len(g.members) <= s.siblingLimit(g) {
+			continue
+		}
+		for _, i := range g.idx {
+			folded[i] = struct{}{}
+		}
+		merged = append(merged, s.foldGroup(g, found))
 	}
-	groups := make(map[groupKey]*siblingGroup)
-	var order []groupKey
-next:
+
+	kept := make([]Finding, 0, len(found))
 	for i, f := range found {
-		var key groupKey
-		var members []int32
-		for j, c := range f.comps {
-			tier, member, scope, ok := s.sibling(c)
-			if !ok || (j > 0 && (tier != key.tier || scope != key.scope)) {
-				continue next
-			}
-			key = groupKey{tier: tier, scope: scope}
-			members = append(members, member)
+		if _, gone := folded[i]; !gone {
+			kept = append(kept, f.Finding)
+		}
+	}
+	for _, m := range merged {
+		kept = absorbOrAppend(kept, m)
+	}
+	return kept
+}
+
+// siblingKey identifies a siblingGroup: a tier and the scope above it.
+type siblingKey struct {
+	tier  int
+	scope int32
+}
+
+// groupSiblings groups the findings by the tier and scope of their
+// suspects, in the order in which the groups first appear. A finding whose
+// suspects do not all share one tier and scope is in no group.
+func (s *solver) groupSiblings(found []solved) []*siblingGroup {
+	groups := make(map[siblingKey]*siblingGroup)
+	var order []*siblingGroup
+	for i, f := range found {
+		key, members, ok := s.commonScope(f.comps)
+		if !ok {
+			continue
 		}
 		g := groups[key]
 		if g == nil {
 			g = &siblingGroup{tier: key.tier, scope: key.scope, members: make(map[int32]struct{}), minExcess: math.Inf(1)}
 			groups[key] = g
-			order = append(order, key)
+			order = append(order, g)
 		}
 		for _, m := range members {
 			g.members[m] = struct{}{}
@@ -469,67 +493,66 @@ next:
 		}
 		g.idx = append(g.idx, i)
 	}
+	return order
+}
 
-	folded := make(map[int]struct{})
-	var merged []Finding
-	for _, key := range order {
-		g := groups[key]
-		s.addHintedSiblings(g)
-		if len(g.members) <= s.siblingLimit(g) {
-			continue
+// commonScope returns the tier and scope that all of comps share, and the
+// member each of them is. ok is false when they share none. comps must not
+// be empty: every finding names at least one component.
+func (s *solver) commonScope(comps []int32) (key siblingKey, members []int32, ok bool) {
+	for j, c := range comps {
+		tier, member, scope, placed := s.sibling(c)
+		if !placed || (j > 0 && key != siblingKey{tier, scope}) {
+			return siblingKey{}, nil, false
 		}
-		m := Finding{
-			Signal:      KindLoss,
-			State:       StateNotLocalizable,
-			MemberCount: len(g.members),
-			Suspects:    []Suspect{{Component: s.component(g.scope)}},
-		}
-		sus := &m.Suspects[0]
-		for _, i := range g.idx {
-			folded[i] = struct{}{}
-			var mass float64
-			for _, member := range found[i].Suspects {
-				mass += member.Confidence
-				sus.ExcessRatio = math.Max(sus.ExcessRatio, member.ExcessRatio)
-				sus.EvidenceNats = math.Max(sus.EvidenceNats, member.EvidenceNats)
-				sus.Windows = max(sus.Windows, member.Windows)
-			}
-			// The scope holds a fault at least as surely as its surest member.
-			sus.Confidence = math.Max(sus.Confidence, math.Min(mass, 1))
-		}
-		for member := range g.members {
-			m.Members = append(m.Members, s.memberName(g.tier, member))
-		}
-		sort.Strings(m.Members)
-		if len(m.Members) > maxMembersListed {
-			m.Members = m.Members[:maxMembersListed]
-		}
-		merged = append(merged, m)
+		key = siblingKey{tier, scope}
+		members = append(members, member)
 	}
+	return key, members, true
+}
 
-	kept := make([]Finding, 0, len(found))
-	for i, f := range found {
-		if _, gone := folded[i]; !gone {
-			kept = append(kept, f.Finding)
+// foldGroup returns the not-localizable finding on the group's scope that
+// takes the place of the group's findings.
+func (s *solver) foldGroup(g *siblingGroup, found []solved) Finding {
+	sus := Suspect{Component: s.component(g.scope)}
+	for _, i := range g.idx {
+		var mass float64
+		for _, member := range found[i].Suspects {
+			mass += member.Confidence
+			sus.ExcessRatio = math.Max(sus.ExcessRatio, member.ExcessRatio)
+			sus.EvidenceNats = math.Max(sus.EvidenceNats, member.EvidenceNats)
+			sus.Windows = max(sus.Windows, member.Windows)
+		}
+		// The scope holds a fault at least as surely as its surest member.
+		sus.Confidence = math.Max(sus.Confidence, math.Min(mass, 1))
+	}
+	names := make([]string, 0, len(g.members))
+	for member := range g.members {
+		names = append(names, s.memberName(g.tier, member))
+	}
+	sort.Strings(names)
+	return Finding{
+		Signal:      KindLoss,
+		State:       StateNotLocalizable,
+		MemberCount: len(names),
+		Members:     names[:min(len(names), maxMembersListed)],
+		Suspects:    []Suspect{sus},
+	}
+}
+
+// absorbOrAppend adds the folded finding m to kept. A finding that already
+// names the scope alone takes the folded members: reporting the scope twice
+// would say nothing more.
+func absorbOrAppend(kept []Finding, m Finding) []Finding {
+	scope := m.Suspects[0].Component.identity()
+	for i := range kept {
+		k := &kept[i]
+		if len(k.Suspects) == 1 && k.Suspects[0].Component.identity() == scope {
+			k.Members, k.MemberCount = m.Members, m.MemberCount
+			return kept
 		}
 	}
-	// A finding that already names the scope takes the folded members:
-	// reporting the scope twice would say nothing more.
-	for _, m := range merged {
-		scope := m.Suspects[0].Component.identity()
-		absorbed := false
-		for i := range kept {
-			if len(kept[i].Suspects) == 1 && kept[i].Suspects[0].Component.identity() == scope {
-				kept[i].Members, kept[i].MemberCount = m.Members, m.MemberCount
-				absorbed = true
-				break
-			}
-		}
-		if !absorbed {
-			kept = append(kept, m)
-		}
-	}
-	return kept
+	return append(kept, m)
 }
 
 // addHintedSiblings adds to g the members of its scope that no finding

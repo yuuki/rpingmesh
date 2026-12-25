@@ -119,7 +119,7 @@ func TestParseTopology_Rejects(t *testing.T) {
 		{
 			"spine group spans rails",
 			"version: 1\ntors:\n  leaf-1: {rail: rail0, spine_group: pod-a}\n  leaf-2: {rail: rail1, spine_group: pod-a}\n",
-			`spine_group "pod-a" spans rails`,
+			`line 4: spine_group "pod-a" spans rails: ToR "leaf-1" states rail "rail0", ToR "leaf-2" states rail "rail1"`,
 		},
 		{
 			"spine group with and without a rail",

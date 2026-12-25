@@ -39,7 +39,7 @@ make test           # Go tests of every pure-Go package (no Cgo, no RDMA hardwar
 make test-race      # Go tests with the race detector (Linux: every package except e2e/)
 make test-zig       # Zig unit tests (needs libibverbs headers, not hardware)
 make test-scripts   # Python tests of scripts/topology/ and scripts/quint/ (standard library only)
-make test-quint     # model-check the probe life cycle (Node.js 20, Java 17)
+make test-quint     # model-check the probe life cycle (Node.js 20, Java 21)
 make test-mbt       # replay random executions of that model against the prober (Node.js 20)
 make test-fuzz      # every Go fuzz target for FUZZTIME (default 30s)
 make bench          # benchmarks into bench.txt (compare runs with benchstat)
@@ -74,6 +74,8 @@ replay a few committed executions of the model against the prober
 (`TestProbeLifecycleTraces`). After a change to `sendProbe`, `handleACKEvent`,
 `cleanupStalePending` or `probe.PendingMeasurement`, also run `make test-mbt`;
 after a change to the model, run `make test-quint update-mbt-traces test-mbt`.
+CI does not run `make test-quint` and `make test-mbt` on pull requests, only
+every week on `main` and when the Tests workflow is started by hand.
 
 ## Code complexity
 

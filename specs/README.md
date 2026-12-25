@@ -32,7 +32,7 @@ None of this needs RDMA hardware. The first run downloads Quint and Apalache
 into `specs/node_modules/` and `.cache/`.
 
 ```sh
-make test-quint          # all model checks (Node.js 20, Java 17)
+make test-quint          # all model checks (Node.js 20, Java 21)
 make test-quint QUINT_ONLY=EventualFinalization   # checks whose label has this text
 make test-mbt            # 1000 new random executions against the prober (Node.js 20)
 make test-mbt MBT_TRACES=5000 MBT_STEPS=60
@@ -41,7 +41,12 @@ make update-mbt-traces   # choose the committed executions anew
 ```
 
 `make test-race`, and so `make check`, replays the committed executions
-without Quint. `make test-quint` and `make test-mbt` are not part of it.
+without Quint. `make test-quint` and `make test-mbt` are not part of it, and
+pull requests do not run them. CI runs both every week on `main`, and when the
+Tests workflow is started by hand (`quint` and `mbt` in
+`.github/workflows/test.yml`). The log of a failed `quint` job has the whole
+counterexample. The log of a failed `mbt` job has the seed: repeat the run on
+the same commit with `QUINT_SEED=<seed> make test-mbt`.
 
 ## The model
 

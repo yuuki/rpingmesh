@@ -329,8 +329,9 @@ test-integration: test-e2e-controller
 
 # ---------------------------------------------------------------------------
 # Formal model of the probe life cycle (specs/README.md). Needs Node.js 20 and,
-# for test-quint, Java 17. Not part of `make check`, which replays the committed
-# executions of the model as ordinary Go tests.
+# for test-quint, Java 21. Not part of `make check`, which replays the committed
+# executions of the model as ordinary Go tests. CI runs both every week and on
+# demand (.github/workflows/test.yml), not on pull requests.
 # ---------------------------------------------------------------------------
 
 QUINT_CHECK := python3 scripts/quint/check.py specs/checks.json --quint-home "$(QUINT_HOME)" \

@@ -1,0 +1,82 @@
+"""Tests of the verdicts of check.py: a tool that stops for another reason than
+the expected one must never count as the expected outcome."""
+
+import json
+import pathlib
+import sys
+import unittest
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import check  # noqa: E402
+
+REPO = pathlib.Path(__file__).resolve().parent.parent.parent
+PASSED = ("Model checking completed. No error has been found.\n"
+          "802 states generated, 48 distinct states found, 0 states left on queue.\n"
+          "The depth of the complete state graph search is 8.\n"
+          "[ok] No violation found (769ms).\n")
+VIOLATED = ("Error: Invariant q_inv is violated.\n"
+            "418 states generated, 83 distinct states found, 58 states left on queue.\n"
+            "error: found a counterexample\n")
+
+
+def a_check(expect="pass", **kwargs):
+    kwargs.setdefault("invariants", ("P",))
+    return check.Check(main="m", expect=expect, **kwargs)
+
+
+class VerdictTest(unittest.TestCase):
+    def ok(self, c, status, output):
+        return check.verdict(c, status, output)[0]
+
+    def test_tlc_pass(self):
+        self.assertTrue(self.ok(a_check(), 0, PASSED))
+        self.assertFalse(self.ok(a_check(), 1, VIOLATED))
+        self.assertFalse(self.ok(a_check(), 0, ""))
+
+    def test_tlc_pass_needs_a_complete_search_with_steps(self):
+        self.assertFalse(self.ok(a_check(), 0, PASSED.replace("0 states left", "5 states left")))
+        self.assertFalse(self.ok(a_check(), 0, PASSED.replace("48 distinct", "1 distinct")))
+
+    def test_tlc_counterexample(self):
+        temporal = VIOLATED.replace("Invariant q_inv is", "Temporal property q_temporalProps was")
+        for expect in ("violation", "reachable"):
+            self.assertTrue(self.ok(a_check(expect), 1, VIOLATED))
+            self.assertTrue(self.ok(a_check(expect, invariants=(), temporal="T"), 1, temporal))
+            self.assertFalse(self.ok(a_check(expect), 0, PASSED))
+            self.assertFalse(self.ok(a_check(expect), 1, "Error: Deadlock reached.\nerror: found a counterexample\n"))
+            self.assertFalse(self.ok(a_check(expect), 1, "java.lang.OutOfMemoryError\n"))
+
+    def test_apalache(self):
+        passing, violating = (a_check(e, backend="apalache", steps=5) for e in ("pass", "violation"))
+        violated = "state invariant 0 violated.\nerror: found a counterexample\n"
+        self.assertTrue(self.ok(passing, 0, "[ok] No violation found (3ms).\n"))
+        self.assertFalse(self.ok(passing, 1, violated))
+        self.assertTrue(self.ok(violating, 1, violated))
+        self.assertFalse(self.ok(violating, 1, "reached a deadlock\nerror: found a counterexample\n"))
+
+
+class ManifestTest(unittest.TestCase):
+    def test_the_manifest_of_the_repository(self):
+        spec, checks = check.parse_manifest(json.loads((REPO / "specs" / "checks.json").read_text()))
+        text = (REPO / "specs" / spec).read_text()
+        for c in checks:
+            self.assertIn(f"module {c.main} {{", text)
+            for name in (*c.invariants, *filter(None, [c.temporal])):
+                self.assertRegex(text, rf"\b(val|temporal) {name}: bool =")
+
+    def test_rejects_ambiguous_checks(self):
+        for bad in (
+            {"main": "m", "expect": "violation", "invariants": ["A", "B"]},
+            {"main": "m", "expect": "pass"},
+            {"main": "m", "expect": "pass", "invariants": ["A"], "temporal": "T"},
+            {"main": "m", "expect": "maybe", "invariants": ["A"]},
+            {"main": "m", "expect": "pass", "invariants": ["A"], "backend": "apalache"},
+            {"main": "m", "expect": "pass", "invariants": ["A"], "steps": 4},
+            {"main": "m", "expect": "pass", "invariant": ["A"]},
+        ):
+            with self.assertRaises(ValueError, msg=str(bad)):
+                check.parse_manifest({"spec": "s.qnt", "checks": [bad]})
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,44 @@
+{
+  "spec": "probe_lifecycle.qnt",
+  "checks": [
+    {"main": "contract", "expect": "pass", "note": "every safety property, when sends and sweeps may overlap",
+     "invariants": ["AtMostOnceResult", "CompleteBeforeSuccess", "NoConflictingResults", "NoPendingAfterFinalization", "AckOrderIndependence", "NoLostProbe", "FailuresAreJustified", "AuthenticTimestamps"]},
+    {"main": "prober", "expect": "pass", "note": "the same for the structure of the prober",
+     "invariants": ["AtMostOnceResult", "CompleteBeforeSuccess", "NoConflictingResults", "NoPendingAfterFinalization", "AckOrderIndependence", "NoLostProbe", "FailuresAreJustified", "AuthenticTimestamps", "SendingIsPending"]},
+    {"main": "prober_endless", "expect": "pass", "note": "the same with endless probes",
+     "invariants": ["AtMostOnceResult", "CompleteBeforeSuccess", "NoConflictingResults", "NoPendingAfterFinalization", "AckOrderIndependence", "NoLostProbe", "FailuresAreJustified", "AuthenticTimestamps", "SendingIsPending"]},
+    {"main": "contract_one_probe", "expect": "pass", "backend": "apalache", "steps": 7, "note": "a second model checker; 7 steps reach every state of this instance",
+     "invariants": ["AtMostOnceResult", "CompleteBeforeSuccess", "NoConflictingResults", "NoPendingAfterFinalization", "AckOrderIndependence", "NoLostProbe", "FailuresAreJustified", "AuthenticTimestamps"]},
+
+    {"main": "contract", "expect": "pass", "temporal": "EventualFinalization"},
+    {"main": "prober", "expect": "pass", "temporal": "EventualFinalization"},
+    {"main": "prober_endless", "expect": "pass", "temporal": "EventualFinalization"},
+
+    {"main": "prober", "expect": "violation", "temporal": "FinalizedWithoutSends", "note": "a send call that never returns"},
+    {"main": "prober", "expect": "violation", "temporal": "FinalizedWithoutTime", "note": "a clock that stops"},
+    {"main": "prober", "expect": "violation", "temporal": "FinalizedWithoutSweep", "note": "a sweep that never runs"},
+    {"main": "prober_endless", "expect": "violation", "temporal": "FinalizedWithWeakSweep", "note": "a loop that always prefers the next send to the sweep"},
+
+    {"main": "late_registration", "expect": "violation", "invariants": ["AckOrderIndependence"], "note": "an ACK that beats the send completion is lost"},
+    {"main": "acks_suffice", "expect": "violation", "invariants": ["CompleteBeforeSuccess"], "note": "a success without T1 and T2"},
+    {"main": "acks_suffice", "expect": "violation", "invariants": ["AtMostOnceResult"], "note": "a success, then a send error"},
+    {"main": "acks_suffice", "expect": "violation", "invariants": ["NoConflictingResults"], "note": "a success, then a send error"},
+    {"main": "any_source", "expect": "violation", "invariants": ["AuthenticTimestamps"], "note": "forged timestamps are recorded"},
+    {"main": "any_source", "expect": "violation", "invariants": ["AckOrderIndependence"], "note": "forged timestamps are reported as a success"},
+    {"main": "last_t3_wins", "expect": "violation", "invariants": ["AckOrderIndependence"], "note": "T3 depends on which ACK came last"},
+    {"main": "entry_kept", "expect": "violation", "invariants": ["NoPendingAfterFinalization"], "note": "the entry outlives its result"},
+    {"main": "entry_kept", "expect": "violation", "invariants": ["AtMostOnceResult"], "note": "the entry is finalized again"},
+    {"main": "overlapping_sweep", "expect": "violation", "invariants": ["AtMostOnceResult"], "note": "a timeout, then an unconditional send error"},
+    {"main": "overlapping_sweep", "expect": "violation", "backend": "apalache", "steps": 5, "invariants": ["AtMostOnceResult"], "note": "the same, found by the second model checker"},
+    {"main": "two_ack_pairs", "expect": "violation", "invariants": ["AckOrderIndependence"], "note": "T3 of one ACK pair with T4 of the other"},
+    {"main": "two_ack_pairs", "expect": "pass", "note": "what a duplicated probe does not break",
+     "invariants": ["AtMostOnceResult", "CompleteBeforeSuccess", "NoConflictingResults", "NoPendingAfterFinalization", "NoLostProbe", "FailuresAreJustified", "AuthenticTimestamps", "SendingIsPending"]},
+
+    {"main": "prober", "expect": "reachable", "invariants": ["NeverSuccessBeforeSendReturns"], "note": "both ACKs beat the send completion"},
+    {"main": "prober", "expect": "reachable", "invariants": ["NeverSecondAckFirst"]},
+    {"main": "prober", "expect": "reachable", "invariants": ["NeverAllSucceed"]},
+    {"main": "prober", "expect": "reachable", "invariants": ["NeverPartialTimeout"]},
+    {"main": "prober", "expect": "reachable", "invariants": ["NeverSendErrorAfterAcks"]},
+    {"main": "prober", "expect": "reachable", "invariants": ["NeverEveryOutcome"], "note": "a success, a timeout and a send error in one execution"}
+  ]
+}

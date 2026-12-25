@@ -10,6 +10,7 @@
         check-nfpm package package-agent package-controller \
         package-build-agent package-build-agent-el9 package-build-controller \
         archive archive-agent archive-controller \
+        test-quint test-mbt update-mbt-traces \
         obs-up obs-down obs-seed obs-verify obs-logs help
 
 # Directories
@@ -76,6 +77,19 @@ FUZZTIME                   ?= 30s
 # Extra flags for each fuzz run, e.g. FUZZFLAGS=-parallel=2 on a shared host.
 FUZZFLAGS                  ?=
 BENCH_COUNT                ?= 6
+
+# Quint itself is pinned by specs/package-lock.json. The Apalache release also
+# contains the TLC that Quint runs; its digest is checked before use.
+APALACHE_VERSION           ?= 0.62.4
+APALACHE_SHA256            ?= 8ac8488422c30d552735bae11b92a2d014d8e02e8608702acc08f9a2d8a9abb2
+QUINT_HOME                 ?= $(CURDIR)/.cache/quint
+# Checks that test-quint runs at the same time, and a text that selects some.
+QUINT_JOBS                 ?= 3
+QUINT_ONLY                 ?=
+# Executions that test-mbt samples and their steps. QUINT_SEED=<seed> repeats
+# a run; the test logs the seed.
+MBT_TRACES                 ?= 1000
+MBT_STEPS                  ?= 40
 
 # `go run pkg@version` would otherwise build a tool with the Go version of the
 # tool's own go.mod, and a golangci-lint built with an older Go refuses this
@@ -202,10 +216,12 @@ test-go:
 	go test $(PURE_GO_TEST_PKGS)
 	@echo "==> Tests complete"
 
-# Run the Python tests of the scripts/topology tooling (stdlib only).
+# Run the Python tests of the scripts/topology and scripts/quint tooling
+# (stdlib only).
 test-scripts:
-	@echo "==> Running scripts/topology tests..."
+	@echo "==> Running script tests..."
 	python3 -m unittest discover -s scripts/topology -p 'test_*.py'
+	python3 -m unittest discover -s scripts/quint -p 'test_*.py'
 	@echo "==> Script tests complete"
 
 # Run Zig unit tests (types.zig, ring.zig, cq.zig, etc.). Pure Zig, no Go/CGO
@@ -310,6 +326,37 @@ test-fuzz: build-zig generate
 # The soft-RoCE suite (test-e2e) additionally needs a privileged container
 # and the rdma_rxe module.
 test-integration: test-e2e-controller
+
+# ---------------------------------------------------------------------------
+# Formal model of the probe life cycle (specs/README.md). Needs Node.js 20 and,
+# for test-quint, Java 17. Not part of `make check`, which replays the committed
+# executions of the model as ordinary Go tests.
+# ---------------------------------------------------------------------------
+
+QUINT_CHECK := python3 scripts/quint/check.py specs/checks.json --quint-home "$(QUINT_HOME)" \
+	--apalache-version $(APALACHE_VERSION) --apalache-sha256 $(APALACHE_SHA256)
+WITH_QUINT := PATH="$(CURDIR)/specs/node_modules/.bin:$$PATH" QUINT_HOME="$(QUINT_HOME)"
+MBT_SAMPLES := $(CURDIR)/.cache/mbt-samples
+
+# Model checking with TLC and Apalache: every check of specs/checks.json must
+# end as it says there.
+test-quint:
+	$(QUINT_CHECK) --jobs $(QUINT_JOBS) --only "$(QUINT_ONLY)"
+
+# Model-based test: sample executions of the model and replay them, and the
+# committed ones, against the prober. No RDMA hardware.
+test-mbt: build-zig generate
+	$(QUINT_CHECK) --install-only
+	$(WITH_QUINT) RPINGMESH_MBT_TRACES=$(MBT_TRACES) RPINGMESH_MBT_STEPS=$(MBT_STEPS) \
+		go test -race -count=1 -v -run '^TestProbeLifecycle' ./internal/agent
+
+# Choose the committed executions anew after a change of the model.
+update-mbt-traces: build-zig generate
+	$(QUINT_CHECK) --install-only
+	mkdir -p "$(MBT_SAMPLES)"
+	$(WITH_QUINT) quint run --mbt --main prober --step sampleStep --seed 1 --max-samples 500 --n-traces 500 \
+		--max-steps 30 --verbosity 0 --out-itf "$(MBT_SAMPLES)/trace_{seq}.itf.json" specs/probe_lifecycle.qnt
+	RPINGMESH_MBT_UPDATE="$(MBT_SAMPLES)" go test -count=1 -run '^TestUpdateProbeLifecycleTraces$$' ./internal/agent
 
 # Benchmarks of every non-e2e package, written to bench.txt (gitignored);
 # compare two runs with benchstat. Linux only, like test-race.
@@ -523,8 +570,11 @@ help:
 	@echo "  test-integration     Container-based integration tests (alias of test-e2e-controller)"
 	@echo "  bench                Run Go benchmarks into bench.txt (compare with benchstat)"
 	@echo "  vuln                 govulncheck ./..."
+	@echo "  test-quint           Model-check specs/probe_lifecycle.qnt with TLC and Apalache (Node.js, Java)"
+	@echo "  test-mbt             Replay sampled executions of the model against the prober (Node.js)"
+	@echo "  update-mbt-traces    Choose the committed executions anew after a change of the model"
 	@echo "  test-zig             Run Zig unit tests (zig build test)"
-	@echo "  test-scripts         Run the Python tests of scripts/topology/"
+	@echo "  test-scripts         Run the Python tests of scripts/topology/ and scripts/quint/"
 	@echo "  vet                  Run go vet ./..."
 	@echo "  complexity           Rank the most complex functions with cccc (settings in cccc.toml)"
 	@echo "  test-all             Run go test on all packages except ./e2e/..., plus test-zig (Linux, full build env)"

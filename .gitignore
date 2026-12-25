@@ -30,3 +30,8 @@ __pycache__/
 !/internal/agent/servicetrace/*.o
 /controller
 /agent
+
+# Quint toolchain and model checker output (make test-quint)
+/.cache/
+/specs/node_modules/
+/specs/_apalache-out/

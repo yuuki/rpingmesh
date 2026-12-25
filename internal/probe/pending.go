@@ -13,6 +13,10 @@ package probe
 // first and only reports completion once all three are present. The two ACKs
 // may themselves also arrive out of order (second before first).
 //
+// The network can deliver an ACK twice. The first copy of each ACK counts: a
+// later copy has a later receive time (T5 or T6), which would make the RTT
+// depend on when the copy arrived.
+//
 // PendingMeasurement is NOT safe for concurrent use; callers must provide their
 // own synchronization (the prober guards it with its pending-map mutex).
 //
@@ -53,8 +57,12 @@ func (m *PendingMeasurement) ApplySend(t1, t2 uint64) {
 // ApplyFirstAck records the timestamps associated with the first ACK: T3 (the
 // responder recv timestamp echoed in the ACK) and T5 (the prober's recv
 // timestamp for this ACK). The first ACK's T3 is treated as authoritative and
-// overwrites any value previously supplied by an out-of-order second ACK.
+// overwrites any value previously supplied by an out-of-order second ACK. A
+// repeated first ACK changes nothing.
 func (m *PendingMeasurement) ApplyFirstAck(t3, t5 uint64) {
+	if m.firstAckArrived {
+		return
+	}
 	m.T3 = t3
 	m.T5 = t5
 	m.firstAckArrived = true
@@ -64,8 +72,11 @@ func (m *PendingMeasurement) ApplyFirstAck(t3, t5 uint64) {
 // T4 (both carried in the ACK payload) and T6 (the prober's recv time for this
 // ACK, captured by the caller). T3 from the second ACK is only used when the
 // first ACK has not yet supplied it, so that the first ACK's value wins once
-// both arrive regardless of ordering.
+// both arrive regardless of ordering. A repeated second ACK changes nothing.
 func (m *PendingMeasurement) ApplySecondAck(t3, t4, t6 uint64) {
+	if m.secondAckArrived {
+		return
+	}
 	if !m.firstAckArrived {
 		m.T3 = t3
 	}

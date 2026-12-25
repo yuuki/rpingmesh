@@ -23,6 +23,7 @@ conventions.
 | `packaging/` | systemd units and nfpm package definitions |
 | `dashboards/`, `deploy/observability/` | Grafana dashboards, alert rules, local metrics stack |
 | `scripts/topology/` | Read-only tools for multi-rail ToR maps and QoS (`traffic_class`) facts |
+| `specs/`, `scripts/quint/` | Formal model of the probe life cycle in Quint, and the runner of its checks |
 | `e2e/` | End-to-end tests (Docker, soft-RoCE) |
 | `docs/design/` | Design documents |
 
@@ -37,7 +38,9 @@ make check          # pre-PR gate: lint, lint-actions, test-race, test-zig, test
 make test           # Go tests of every pure-Go package (no Cgo, no RDMA hardware)
 make test-race      # Go tests with the race detector (Linux: every package except e2e/)
 make test-zig       # Zig unit tests (needs libibverbs headers, not hardware)
-make test-scripts   # Python tests of scripts/topology/ (standard library only)
+make test-scripts   # Python tests of scripts/topology/ and scripts/quint/ (standard library only)
+make test-quint     # model-check the probe life cycle (Node.js 20, Java 17)
+make test-mbt       # replay random executions of that model against the prober (Node.js 20)
 make test-fuzz      # every Go fuzz target for FUZZTIME (default 30s)
 make bench          # benchmarks into bench.txt (compare runs with benchstat)
 make lint           # golangci-lint and go mod tidy -diff
@@ -62,6 +65,15 @@ The end-to-end suites run in Docker:
 metrics and tolerates runs in which no probe succeeds. Soft-RoCE in the CI
 topology does not complete every probe and ACK exchange, so that test does not
 guarantee that the success path runs end to end.
+
+## Changing the probe life cycle
+
+[specs/README.md](../specs/README.md) describes a formal model of how the
+prober collects the six timestamps and finalizes a probe. Ordinary Go tests
+replay a few committed executions of the model against the prober
+(`TestProbeLifecycleTraces`). After a change to `sendProbe`, `handleACKEvent`,
+`cleanupStalePending` or `probe.PendingMeasurement`, also run `make test-mbt`;
+after a change to the model, run `make test-quint update-mbt-traces test-mbt`.
 
 ## Code complexity
 

@@ -198,6 +198,8 @@ ResponderDelay =  T4 - T3                // responder processing
 ProberDelay    = (T6 - T1) - (T5 - T2)   // prober processing
 ```
 
+If the network delivers an ACK more than once, the first copy counts.
+
 Each difference uses a single clock: T2/T5 and T3/T4 come from one NIC each,
 and T1/T6 from the prober host. The two hosts' clocks therefore never need to
 be synchronized. A measurement is rejected as invalid when NetworkRTT,

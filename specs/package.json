@@ -1,0 +1,12 @@
+{
+  "name": "rpingmesh-specs",
+  "private": true,
+  "description": "Pinned Quint toolchain for the formal models in this directory; see README.md.",
+  "license": "Apache-2.0",
+  "devDependencies": {
+    "@informalsystems/quint": "0.35.0"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

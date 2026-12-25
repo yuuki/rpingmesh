@@ -132,6 +132,10 @@ type Prober struct {
 	probeInterval time.Duration
 	probeTimeout  uint32 // ms
 
+	// transmit sends one probe and waits for its send completion. nil means
+	// the RDMA queue; tests set it to run the probe life cycle without one.
+	transmit func(targetGID [16]byte, targetQPN uint32, seqNum uint64, flowLabel uint32, timeoutMS uint32) rdmabridge.SendResult
+
 	// Per-pinglist-type send-rate limiters, so ToR-mesh and inter-ToR
 	// targets can be capped at independent per-target rates. Each limiter's
 	// aggregate rate is pps * (targets of that type) * rateMultiplier,
@@ -834,11 +838,17 @@ func (p *Prober) sendProbe(target *controller_agent.PingTarget, rotationEpoch ui
 
 	// The per-send flow label reaches ibv_ah_attr.grh.flow_label through a
 	// fresh AH created in the Zig bridge.
-	result := p.queue.SendProbe(targetGID, target.GetTargetQpn(), seqNum, flowLabel, p.probeTimeout)
+	transmit := p.transmit
+	if transmit == nil {
+		transmit = p.queue.SendProbe
+	}
+	result := transmit(targetGID, target.GetTargetQpn(), seqNum, flowLabel, p.probeTimeout)
 	if result.Error != nil {
-		// No ACK will ever complete this probe: drop the entry and count the
-		// loss in probe_failed_total now rather than at the stale sweep.
+		// Without T1 and T2 this probe cannot complete: drop the entry and
+		// count the loss in probe_failed_total now rather than at the stale
+		// sweep, unless a sweep has already reported the probe.
 		p.pendingMu.Lock()
+		_, unreported := p.pending[seqNum]
 		delete(p.pending, seqNum)
 		p.pendingMu.Unlock()
 
@@ -848,6 +858,9 @@ func (p *Prober) sendProbe(target *controller_agent.PingTarget, rotationEpoch ui
 			Uint64("seq", seqNum).
 			Uint32("flow_label", flowLabel).
 			Msg("Failed to send probe packet")
+		if !unreported {
+			return
+		}
 		failed := newFailedResult(seqNum, target, flowLabel, probe.FailureSendError, fmt.Sprintf("probe send failed: %v", result.Error))
 		failed.Services = pp.services
 		p.emitResult(failed)

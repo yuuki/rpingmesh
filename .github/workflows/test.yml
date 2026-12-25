@@ -151,11 +151,13 @@ jobs:
 
   # Every Go fuzz target (make test-fuzz): briefly on pull requests and
   # pushes, longer on the weekly schedule. A crasher is uploaded so it can be
-  # committed as a regression seed.
+  # committed as a regression seed. The targets run one after another, so the
+  # weekly run takes FUZZTIME and some seconds for each: about 50 minutes for
+  # 15 targets. Its limit leaves room for about 10 more.
   fuzz:
     name: fuzz
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: ${{ github.event_name == 'schedule' && 90 || 45 }}
     env:
       FUZZTIME: ${{ github.event_name == 'schedule' && '3m' || '15s' }}
     steps:

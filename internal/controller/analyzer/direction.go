@@ -55,6 +55,12 @@ func (t *tally) add(p *spanPath) {
 	t.failed += float64(min(p.failed, p.probes))
 }
 
+// remove takes back an add of p.
+func (t *tally) remove(p *spanPath) {
+	t.probes -= float64(p.probes)
+	t.failed -= float64(min(p.failed, p.probes))
+}
+
 // excessNats returns the log-likelihood that the loss of t gains over the
 // baseline rate when it is put at its observed rate, 0 when the observed
 // rate is not above the baseline.
@@ -142,112 +148,21 @@ func (t tally) judge(baseline, excess float64) verdict {
 // and the solver names it or its host. Neither is any RNIC when every agent
 // restarts at once: no target is left that others reach normally.
 func (sp *span) markUnanswering(baseline float64) int {
-	n := len(sp.rnics)
-	if n == 0 || baseline <= 0 {
+	if len(sp.rnics) == 0 || baseline <= 0 {
 		return 0
 	}
-	class := func(p *spanPath) int {
-		src, dst := sp.rnics[p.src].tor, sp.rnics[p.dst].tor
-		if src == dst {
-			return classMesh
-		}
-		if a, b := &sp.tors[src], &sp.tors[dst]; a.known() && b.known() && a.group != b.group {
-			return classFar
-		}
-		return classNear
-	}
-
-	// Per RNIC and class: the probes sent to it.
-	inbound := make([][numClasses]tally, n)
-	for i := range sp.paths {
-		p := &sp.paths[i]
-		inbound[p.dst][class(p)].add(p)
-	}
-	// lossy[c][r]: the probes sent to r in class c are lost.
-	var lossy [numClasses][]bool
-	any := false
-	for c := 0; c < numClasses; c++ {
-		lossy[c] = make([]bool, n)
-	}
-	for r := 0; r < n; r++ {
-		for c := 0; c < numClasses; c++ {
-			if inbound[r][c].excessNats(baseline) >= hintNats {
-				lossy[c][r] = true
-				any = true
-			}
-		}
-	}
-	if !any {
+	d := &directions{sp: sp, baseline: baseline}
+	if !d.tallyInbound() {
 		return 0
 	}
-
-	// Per RNIC and lossy class: the paths to it that were probed often
-	// enough to show the loss, and those of them with lost probes.
-	inPaths := make([][numClasses]int32, n)
-	inLossy := make([][numClasses]int32, n)
-	for i := range sp.paths {
-		p := &sp.paths[i]
-		c := class(p)
-		if !lossy[c][p.dst] {
-			continue
-		}
-		in := inbound[p.dst][c]
-		if float64(p.probes)*in.failed/in.probes >= minExpectedLost {
-			inPaths[p.dst][c]++
-			if p.failed > 0 {
-				inLossy[p.dst][c]++
-			}
-		}
-	}
-
-	// Per RNIC and class: its own probes to the targets that the other
-	// RNICs reach normally.
-	reachedByOthers := func(p *spanPath, c int) bool {
-		if !lossy[c][p.dst] {
-			return true
-		}
-		others := inbound[p.dst][c]
-		others.probes -= float64(p.probes)
-		others.failed -= float64(min(p.failed, p.probes))
-		return others.excessNats(baseline) < hintNats
-	}
-	own := make([][numClasses]tally, n)
-	for i := range sp.paths {
-		p := &sp.paths[i]
-		if c := class(p); reachedByOthers(p, c) {
-			own[p.src][c].add(p)
-		}
-	}
-	// Per RNIC and class: the same probes of the RNICs whose probes to it
-	// are lost, without their path to this RNIC.
-	probers := make([][numClasses]tally, n)
-	for i := range sp.paths {
-		p := &sp.paths[i]
-		c := class(p)
-		if p.failed == 0 || !lossy[c][p.dst] {
-			continue
-		}
-		others := own[p.src][c]
-		if reachedByOthers(p, c) {
-			others.probes -= float64(p.probes)
-			others.failed -= float64(min(p.failed, p.probes))
-		}
-		probers[p.dst][c].probes += others.probes
-		probers[p.dst][c].failed += others.failed
-	}
+	d.countLossyPaths()
+	d.tallyOwn()
+	d.tallyProbers()
 
 	marked := 0
-	for r := 0; r < n; r++ {
+	for r := range sp.rnics {
 		for c := 0; c < numClasses; c++ {
-			if !lossy[c][r] {
-				continue
-			}
-			if inPaths[r][c] == 0 || float64(inLossy[r][c]) < minLossyPathShare*float64(inPaths[r][c]) {
-				continue
-			}
-			in := inbound[r][c]
-			excess := in.failed/in.probes - baseline
-			if own[r][c].judge(baseline, excess) == clear && probers[r][c].judge(baseline, excess) == clear {
+			if d.unanswering(r, c) {
 				sp.rnics[r].unanswering = true
 				marked++
 				break
@@ -255,4 +170,139 @@ func (sp *span) markUnanswering(baseline float64) int {
 		}
 	}
 	return marked
+}
+
+// pathClass returns the class of a path.
+func (sp *span) pathClass(p *spanPath) int {
+	src, dst := sp.rnics[p.src].tor, sp.rnics[p.dst].tor
+	if src == dst {
+		return classMesh
+	}
+	if a, b := &sp.tors[src], &sp.tors[dst]; a.known() && b.known() && a.group != b.group {
+		return classFar
+	}
+	return classNear
+}
+
+// directions is the evidence of one markUnanswering, per RNIC and class of
+// paths. Its methods fill it in the order of the fields.
+type directions struct {
+	sp       *span
+	baseline float64
+
+	// inbound: the probes sent to the RNIC.
+	inbound [][numClasses]tally
+	// lossy: the probes sent to the RNIC are lost.
+	lossy [][numClasses]bool
+	// inPaths and inLossy, in the lossy classes only: the paths to the RNIC
+	// that were probed often enough to show the loss, and those of them
+	// with lost probes.
+	inPaths, inLossy [][numClasses]int32
+	// own: the RNIC's own probes to the targets that the other RNICs reach
+	// normally.
+	own [][numClasses]tally
+	// probers: the own probes of the RNICs whose probes to this RNIC are
+	// lost, without their path to it.
+	probers [][numClasses]tally
+}
+
+// tallyInbound sums the probes sent to each RNIC, and reports whether those
+// to any RNIC are lost.
+func (d *directions) tallyInbound() bool {
+	sp := d.sp
+	d.inbound = make([][numClasses]tally, len(sp.rnics))
+	for i := range sp.paths {
+		p := &sp.paths[i]
+		d.inbound[p.dst][sp.pathClass(p)].add(p)
+	}
+	d.lossy = make([][numClasses]bool, len(sp.rnics))
+	found := false
+	for r := range d.inbound {
+		for c, in := range d.inbound[r] {
+			if in.excessNats(d.baseline) >= hintNats {
+				d.lossy[r][c] = true
+				found = true
+			}
+		}
+	}
+	return found
+}
+
+// countLossyPaths counts the paths to each RNIC whose probes are lost.
+func (d *directions) countLossyPaths() {
+	sp := d.sp
+	d.inPaths = make([][numClasses]int32, len(sp.rnics))
+	d.inLossy = make([][numClasses]int32, len(sp.rnics))
+	for i := range sp.paths {
+		p := &sp.paths[i]
+		c := sp.pathClass(p)
+		if !d.lossy[p.dst][c] {
+			continue
+		}
+		in := d.inbound[p.dst][c]
+		if float64(p.probes)*in.failed/in.probes < minExpectedLost {
+			continue
+		}
+		d.inPaths[p.dst][c]++
+		if p.failed > 0 {
+			d.inLossy[p.dst][c]++
+		}
+	}
+}
+
+// reachedByOthers reports whether the RNICs other than the prober of p, a
+// path of class c, reach its target normally.
+func (d *directions) reachedByOthers(p *spanPath, c int) bool {
+	if !d.lossy[p.dst][c] {
+		return true
+	}
+	others := d.inbound[p.dst][c]
+	others.remove(p)
+	return others.excessNats(d.baseline) < hintNats
+}
+
+// tallyOwn sums each RNIC's own probes to the targets that the other RNICs
+// reach normally.
+func (d *directions) tallyOwn() {
+	sp := d.sp
+	d.own = make([][numClasses]tally, len(sp.rnics))
+	for i := range sp.paths {
+		p := &sp.paths[i]
+		if c := sp.pathClass(p); d.reachedByOthers(p, c) {
+			d.own[p.src][c].add(p)
+		}
+	}
+}
+
+// tallyProbers sums, for each RNIC, the own probes of the RNICs whose
+// probes to it are lost, without their path to it.
+func (d *directions) tallyProbers() {
+	sp := d.sp
+	d.probers = make([][numClasses]tally, len(sp.rnics))
+	for i := range sp.paths {
+		p := &sp.paths[i]
+		c := sp.pathClass(p)
+		if p.failed == 0 || !d.lossy[p.dst][c] {
+			continue
+		}
+		others := d.own[p.src][c]
+		if d.reachedByOthers(p, c) {
+			others.remove(p)
+		}
+		d.probers[p.dst][c].probes += others.probes
+		d.probers[p.dst][c].failed += others.failed
+	}
+}
+
+// unanswering reports whether the three conditions of markUnanswering hold
+// for RNIC r in class c.
+func (d *directions) unanswering(r, c int) bool {
+	if !d.lossy[r][c] || d.inPaths[r][c] == 0 ||
+		float64(d.inLossy[r][c]) < minLossyPathShare*float64(d.inPaths[r][c]) {
+		return false
+	}
+	in := d.inbound[r][c]
+	excess := in.failed/in.probes - d.baseline
+	return d.own[r][c].judge(d.baseline, excess) == clear &&
+		d.probers[r][c].judge(d.baseline, excess) == clear
 }

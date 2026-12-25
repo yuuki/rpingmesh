@@ -171,59 +171,23 @@ func (l *localizer) currentFindings() []Finding {
 }
 
 // observe folds the cluster-network summaries of one report into the
-// evidence store.
+// evidence store. The lookups in the registrations run before the store's
+// lock is taken.
 func (l *localizer) observe(ctx context.Context, agentID string, summaries []*controller_agent.PathSummary) {
 	nowNs := uint64(l.now().UnixNano())
-	// An agent's summaries name few source RNICs: each is verified once
-	// per report, before the store's lock is taken.
-	var verified map[string]bool
-	unconfirmed := false
-	if l.cfg.VerifySource != nil {
-		verified = make(map[string]bool, 4)
-		for _, s := range summaries {
-			if s == nil {
-				continue
-			}
-			src := s.GetSourceGid()
-			if _, done := verified[src]; !done {
-				verified[src] = l.cfg.VerifySource(agentID, src)
-				unconfirmed = unconfirmed || !verified[src]
-			}
-		}
-	}
-	// Whether the reporter's registration may be missing from a full record.
-	unrecorded := unconfirmed && l.cfg.SourcesUnrecorded != nil && l.cfg.SourcesUnrecorded()
-	// Keep registry lookups outside the evidence lock.
-	var stale []bool
-	if l.cfg.TargetQPN != nil {
-		for i, s := range summaries {
-			if s == nil || s.GetPinglistType() == controller_agent.PinglistType_SERVICE_TRACING || (verified != nil && !verified[s.GetSourceGid()]) {
-				continue
-			}
-			if qpn := l.cfg.TargetQPN(s.GetTargetGid(), s.GetWindowStartUnixNs()); qpn != 0 && qpn != s.GetTargetQpn() {
-				if stale == nil {
-					stale = make([]bool, len(summaries))
-				}
-				stale[i] = true
-			}
-		}
-	}
+	sources := l.verifySources(agentID, summaries)
+	stale := l.staleTargets(summaries, sources)
+
 	dropped := 0
 	l.mu.Lock()
 	before := l.store.stats
 	for i, s := range summaries {
 		switch {
+		case s == nil:
 		case stale != nil && stale[i]:
 			l.store.stats.staleQPN++
-		case s == nil:
-		case verified != nil && !verified[s.GetSourceGid()]:
-			switch {
-			case s.GetPinglistType() == controller_agent.PinglistType_SERVICE_TRACING:
-			case unrecorded:
-				l.store.stats.unrecorded++
-			default:
-				l.store.stats.foreign++
-			}
+		case sources.refuse(s.GetSourceGid()):
+			l.store.stats.countRefusedSource(s, sources.unrecorded)
 		case l.store.observe(agentID, s, nowNs):
 			dropped++
 		}
@@ -231,6 +195,75 @@ func (l *localizer) observe(ctx context.Context, agentID string, summaries []*co
 	after := l.store.stats
 	l.mu.Unlock()
 	l.metrics.recordDroppedPaths(ctx, dropped)
+	l.recordRefusals(ctx, before, after)
+}
+
+// sourceCheck is the outcome of VerifySource for the source RNICs of one
+// report.
+type sourceCheck struct {
+	// verified holds the answer by source GID; nil accepts every source.
+	verified map[string]bool
+	// unrecorded: a source was not confirmed while the record of
+	// registrations is full, so the reporter's may be missing from it.
+	unrecorded bool
+}
+
+// refuse reports whether the summaries of the RNIC gid are no evidence.
+func (c sourceCheck) refuse(gid string) bool {
+	return c.verified != nil && !c.verified[gid]
+}
+
+// verifySources asks VerifySource about every source RNIC of a report. An
+// agent's summaries name few of them: each is verified once per report.
+func (l *localizer) verifySources(agentID string, summaries []*controller_agent.PathSummary) sourceCheck {
+	if l.cfg.VerifySource == nil {
+		return sourceCheck{}
+	}
+	verified := make(map[string]bool, 4)
+	unconfirmed := false
+	for _, s := range summaries {
+		if s == nil {
+			continue
+		}
+		src := s.GetSourceGid()
+		if _, done := verified[src]; !done {
+			verified[src] = l.cfg.VerifySource(agentID, src)
+			unconfirmed = unconfirmed || !verified[src]
+		}
+	}
+	return sourceCheck{
+		verified:   verified,
+		unrecorded: unconfirmed && l.cfg.SourcesUnrecorded != nil && l.cfg.SourcesUnrecorded(),
+	}
+}
+
+// staleTargets marks, by index, the summaries whose probes went to another
+// queue than the one the target has registered. It returns nil when there
+// are none.
+func (l *localizer) staleTargets(summaries []*controller_agent.PathSummary, sources sourceCheck) []bool {
+	if l.cfg.TargetQPN == nil {
+		return nil
+	}
+	var stale []bool
+	for i, s := range summaries {
+		if s == nil || s.GetPinglistType() == controller_agent.PinglistType_SERVICE_TRACING || sources.refuse(s.GetSourceGid()) {
+			continue
+		}
+		qpn := l.cfg.TargetQPN(s.GetTargetGid(), s.GetWindowStartUnixNs())
+		if qpn == 0 || qpn == s.GetTargetQpn() {
+			continue
+		}
+		if stale == nil {
+			stale = make([]bool, len(summaries))
+		}
+		stale[i] = true
+	}
+	return stale
+}
+
+// recordRefusals adds what the store refused between two readings of its
+// counters to the metrics.
+func (l *localizer) recordRefusals(ctx context.Context, before, after evidenceStats) {
 	l.metrics.recordRefused(ctx, RefusedStaleQPN, after.staleQPN-before.staleQPN)
 	l.metrics.recordRefused(ctx, RefusedForeign, after.foreign-before.foreign)
 	l.metrics.recordRefused(ctx, RefusedUnrecorded, after.unrecorded-before.unrecorded)
@@ -550,119 +583,170 @@ func buildSpan(windows []*windowSnapshot, topo *Topology) *span {
 	if len(windows) > MaxLocalizationWindows {
 		windows = windows[len(windows)-MaxLocalizationWindows:]
 	}
-	sp := &span{
-		windows:    len(windows),
-		lossEvents: make([][]spanEvent, len(windows)),
-	}
 	most := 0
 	for _, w := range windows {
 		most = max(most, len(w.pathKeys))
 	}
-	rnicIdx := make(map[string]int32)
-	torIdx := make(map[string]int32)
-	groupIdx := make(map[string]int32)
-	railIdx := make(map[string]int32)
-	pathIdx := make(map[pathKey]int32, most)
-	sp.paths = make([]spanPath, 0, most)
-
-	rail := func(name string) int32 {
-		if name == "" {
-			return -1
-		}
-		idx, ok := railIdx[name]
-		if !ok {
-			idx = int32(len(sp.rails))
-			sp.rails = append(sp.rails, name)
-			railIdx[name] = idx
-		}
-		return idx
+	b := &spanBuilder{
+		sp: &span{
+			windows:    len(windows),
+			lossEvents: make([][]spanEvent, len(windows)),
+			paths:      make([]spanPath, 0, most),
+		},
+		topo:     topo,
+		rnicIdx:  make(map[string]int32),
+		torIdx:   make(map[string]int32),
+		groupIdx: make(map[string]int32),
+		railIdx:  make(map[string]int32),
+		pathIdx:  make(map[pathKey]int32, most),
 	}
-	tor := func(name string) int32 {
-		if idx, ok := torIdx[name]; ok {
-			return idx
-		}
-		facts, _ := topo.Lookup(name)
-		t := spanTor{name: name, group: -1, rail: rail(facts.Rail)}
-		if facts.SpineGroup != "" {
-			idx, ok := groupIdx[facts.SpineGroup]
-			if !ok {
-				idx = int32(len(sp.groups))
-				sp.groups = append(sp.groups, facts.SpineGroup)
-				sp.groupRail = append(sp.groupRail, t.rail)
-				groupIdx[facts.SpineGroup] = idx
-			}
-			t.group = idx
-		}
-		idx := int32(len(sp.tors))
-		sp.tors = append(sp.tors, t)
-		torIdx[name] = idx
-		return idx
-	}
-
 	// Resolve membership before pooling. A move in either direction
 	// invalidates earlier paths, including A -> B -> A round trips.
 	for wi, w := range windows {
-		for _, r := range w.rnics {
-			torID := tor(r.tor)
-			idx, ok := rnicIdx[r.gid]
-			if !ok {
-				idx = int32(len(sp.rnics))
-				sp.rnics = append(sp.rnics, spanRNIC{gid: r.gid, agent: r.agent, tor: torID, host: -1})
-				rnicIdx[r.gid] = idx
-			} else {
-				if sp.rnics[idx].tor != torID {
-					sp.rnics[idx].torSince = wi
-					sp.rnics[idx].tor = torID
-				}
-				if r.agent != "" {
-					sp.rnics[idx].agent = r.agent
-				}
-			}
-			if r.torConflict {
-				sp.rnics[idx].torSince = wi + 1
-			}
-		}
+		b.addRNICs(wi, w)
 	}
-	var local []int32
 	for wi, w := range windows {
-		local = local[:0]
-		for _, r := range w.rnics {
-			local = append(local, rnicIdx[r.gid])
+		b.poolPaths(wi, w)
+	}
+	b.addHosts()
+	return b.sp
+}
+
+// spanBuilder is the state of one buildSpan: the span and the indexes of
+// its entries by name.
+type spanBuilder struct {
+	sp   *span
+	topo *Topology
+
+	rnicIdx, torIdx, groupIdx, railIdx map[string]int32
+	pathIdx                            map[pathKey]int32
+
+	// local is the scratch of poolPaths: the span's index of each RNIC of
+	// the window.
+	local []int32
+}
+
+// intern returns the index of name in names, which it appends to when idx
+// does not know the name yet; added reports that.
+func intern(idx map[string]int32, names *[]string, name string) (i int32, added bool) {
+	if i, ok := idx[name]; ok {
+		return i, false
+	}
+	i = int32(len(*names))
+	*names = append(*names, name)
+	idx[name] = i
+	return i, true
+}
+
+// rail returns the index of a rail, -1 when it is not stated.
+func (b *spanBuilder) rail(name string) int32 {
+	if name == "" {
+		return -1
+	}
+	idx, _ := intern(b.railIdx, &b.sp.rails, name)
+	return idx
+}
+
+// group returns the index of a spine group on the given rail, -1 when it is
+// not stated.
+func (b *spanBuilder) group(name string, rail int32) int32 {
+	if name == "" {
+		return -1
+	}
+	idx, added := intern(b.groupIdx, &b.sp.groups, name)
+	if added {
+		b.sp.groupRail = append(b.sp.groupRail, rail)
+	}
+	return idx
+}
+
+// tor returns the index of a ToR, with its topology facts.
+func (b *spanBuilder) tor(name string) int32 {
+	if idx, ok := b.torIdx[name]; ok {
+		return idx
+	}
+	facts, _ := b.topo.Lookup(name)
+	rail := b.rail(facts.Rail)
+	idx := int32(len(b.sp.tors))
+	b.sp.tors = append(b.sp.tors, spanTor{name: name, group: b.group(facts.SpineGroup, rail), rail: rail})
+	b.torIdx[name] = idx
+	return idx
+}
+
+// addRNICs adds the RNICs of window wi, and records from which window on
+// each RNIC has been under its latest ToR.
+func (b *spanBuilder) addRNICs(wi int, w *windowSnapshot) {
+	sp := b.sp
+	for _, r := range w.rnics {
+		tor := b.tor(r.tor)
+		idx, ok := b.rnicIdx[r.gid]
+		if !ok {
+			idx = int32(len(sp.rnics))
+			sp.rnics = append(sp.rnics, spanRNIC{gid: r.gid, agent: r.agent, tor: tor, host: -1})
+			b.rnicIdx[r.gid] = idx
 		}
-		for i, key := range w.pathKeys {
-			// The probes to an RNIC whose responder changed around this
-			// window are lost for that reason, whatever the network does.
-			if w.rnics[key.dst].restarted {
-				sp.restartedPaths++
-				continue
-			}
-			ev := &w.pathEv[i]
-			src, dst := local[key.src], local[key.dst]
-			if wi < sp.rnics[src].torSince || wi < sp.rnics[dst].torSince {
-				continue
-			}
-			spanKey := pathKey{src: uint32(src), dst: uint32(dst)}
-			idx, ok := pathIdx[spanKey]
-			if !ok {
-				idx = int32(len(sp.paths))
-				sp.paths = append(sp.paths, spanPath{src: src, dst: dst})
-				pathIdx[spanKey] = idx
-			}
-			p := &sp.paths[idx]
-			if ev.probes > 0 {
-				sp.rnics[src].reports = true
-			}
-			p.probes = saturatingAdd(p.probes, ev.probes)
-			p.failed = saturatingAdd(p.failed, ev.failed)
-			if ev.failed > 0 {
-				p.lossMask |= 1 << uint(wi)
-				sp.lossEvents[wi] = append(sp.lossEvents[wi], spanEvent{path: idx, count: ev.failed})
-			}
+		rnic := &sp.rnics[idx]
+		if rnic.tor != tor {
+			rnic.tor, rnic.torSince = tor, wi
+		}
+		if r.agent != "" {
+			rnic.agent = r.agent
+		}
+		if r.torConflict {
+			rnic.torSince = wi + 1
 		}
 	}
+}
 
-	// A host component needs at least two RNICs: with one, the host and the
-	// RNIC have the same paths.
+// poolPaths adds the evidence of window wi to the span's paths.
+func (b *spanBuilder) poolPaths(wi int, w *windowSnapshot) {
+	sp := b.sp
+	b.local = b.local[:0]
+	for _, r := range w.rnics {
+		b.local = append(b.local, b.rnicIdx[r.gid])
+	}
+	for i, key := range w.pathKeys {
+		// The probes to an RNIC whose responder changed around this
+		// window are lost for that reason, whatever the network does.
+		if w.rnics[key.dst].restarted {
+			sp.restartedPaths++
+			continue
+		}
+		ev := &w.pathEv[i]
+		src, dst := b.local[key.src], b.local[key.dst]
+		if wi < sp.rnics[src].torSince || wi < sp.rnics[dst].torSince {
+			continue
+		}
+		idx := b.path(src, dst)
+		p := &sp.paths[idx]
+		if ev.probes > 0 {
+			sp.rnics[src].reports = true
+		}
+		p.probes = saturatingAdd(p.probes, ev.probes)
+		p.failed = saturatingAdd(p.failed, ev.failed)
+		if ev.failed > 0 {
+			p.lossMask |= 1 << uint(wi)
+			sp.lossEvents[wi] = append(sp.lossEvents[wi], spanEvent{path: idx, count: ev.failed})
+		}
+	}
+}
+
+// path returns the index of the path between two RNICs of the span.
+func (b *spanBuilder) path(src, dst int32) int32 {
+	key := pathKey{src: uint32(src), dst: uint32(dst)}
+	idx, ok := b.pathIdx[key]
+	if !ok {
+		idx = int32(len(b.sp.paths))
+		b.sp.paths = append(b.sp.paths, spanPath{src: src, dst: dst})
+		b.pathIdx[key] = idx
+	}
+	return idx
+}
+
+// addHosts adds a host component for each agent with at least two RNICs:
+// with one, the host and the RNIC have the same paths.
+func (b *spanBuilder) addHosts() {
+	sp := b.sp
 	perAgent := make(map[string]int32)
 	for i := range sp.rnics {
 		if agent := sp.rnics[i].agent; agent != "" {
@@ -671,17 +755,9 @@ func buildSpan(windows []*windowSnapshot, topo *Topology) *span {
 	}
 	hostIdx := make(map[string]int32)
 	for i := range sp.rnics {
-		agent := sp.rnics[i].agent
-		if agent == "" || perAgent[agent] < 2 {
-			continue
+		// No agent is counted under "".
+		if agent := sp.rnics[i].agent; perAgent[agent] >= 2 {
+			sp.rnics[i].host, _ = intern(hostIdx, &sp.hosts, agent)
 		}
-		idx, ok := hostIdx[agent]
-		if !ok {
-			idx = int32(len(sp.hosts))
-			sp.hosts = append(sp.hosts, agent)
-			hostIdx[agent] = idx
-		}
-		sp.rnics[i].host = idx
 	}
-	return sp
 }

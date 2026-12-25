@@ -101,6 +101,41 @@ func ParseTopology(data []byte) (*Topology, error) {
 		return nil, fmt.Errorf("file is larger than %d bytes", MaxTopologyFileBytes)
 	}
 
+	root, err := decodeTopologyRoot(data)
+	if err != nil {
+		return nil, err
+	}
+	version, tors, err := topologySections(root)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkTopologyVersion(version); err != nil {
+		return nil, err
+	}
+	if err := checkTorsNode(tors); err != nil {
+		return nil, err
+	}
+
+	b := &topologyBuilder{
+		topo: &Topology{
+			tors:      make(map[string]TorFacts, len(tors.Content)/2),
+			groupRail: make(map[string]string),
+		},
+		groupFirstTor: make(map[string]string),
+		rails:         make(map[string]struct{}),
+	}
+	for i := 0; i+1 < len(tors.Content); i += 2 {
+		if err := b.addTor(tors.Content[i], tors.Content[i+1]); err != nil {
+			return nil, err
+		}
+	}
+	b.topo.rails = len(b.rails)
+	return b.topo, nil
+}
+
+// decodeTopologyRoot decodes the single YAML document of a topology file
+// and returns its top-level mapping.
+func decodeTopologyRoot(data []byte) (*yaml.Node, error) {
 	var doc yaml.Node
 	dec := yaml.NewDecoder(bytes.NewReader(data))
 	if err := dec.Decode(&doc); err != nil {
@@ -120,8 +155,12 @@ func ParseTopology(data []byte) (*Topology, error) {
 	if root.Kind != yaml.MappingNode {
 		return nil, fmt.Errorf("line %d: the document must be a mapping with the keys version and tors", root.Line)
 	}
+	return root, nil
+}
 
-	var version, tors *yaml.Node
+// topologySections returns the values of the top-level keys, nil for a key
+// that is not set.
+func topologySections(root *yaml.Node) (version, tors *yaml.Node, err error) {
 	for i := 0; i+1 < len(root.Content); i += 2 {
 		key, value := root.Content[i], root.Content[i+1]
 		var slot **yaml.Node
@@ -131,79 +170,116 @@ func ParseTopology(data []byte) (*Topology, error) {
 		case key.Kind == yaml.ScalarNode && key.Value == "tors":
 			slot = &tors
 		default:
-			return nil, fmt.Errorf("line %d: unknown key %q (known keys: version, tors)", key.Line, key.Value)
+			return nil, nil, fmt.Errorf("line %d: unknown key %q (known keys: version, tors)", key.Line, key.Value)
 		}
 		if *slot != nil {
-			return nil, fmt.Errorf("line %d: key %q is set twice", key.Line, key.Value)
+			return nil, nil, fmt.Errorf("line %d: key %q is set twice", key.Line, key.Value)
 		}
 		*slot = resolveAlias(value)
 	}
+	return version, tors, nil
+}
 
+// checkTopologyVersion checks the value of the version key (nil: not set).
+func checkTopologyVersion(version *yaml.Node) error {
 	if version == nil {
-		return nil, fmt.Errorf("version is required (this controller reads version %d)", TopologyVersion)
+		return fmt.Errorf("version is required (this controller reads version %d)", TopologyVersion)
 	}
 	if version.Kind != yaml.ScalarNode || version.Tag != "!!int" || version.Value != strconv.Itoa(TopologyVersion) {
-		return nil, fmt.Errorf("line %d: unsupported version %q (this controller reads version %d)",
+		return fmt.Errorf("line %d: unsupported version %q (this controller reads version %d)",
 			version.Line, version.Value, TopologyVersion)
 	}
+	return nil
+}
+
+// checkTorsNode checks that the value of the tors key (nil: not set) is a
+// mapping of an acceptable size.
+func checkTorsNode(tors *yaml.Node) error {
 	if tors == nil || isNullNode(tors) {
-		return nil, errors.New("tors must list at least one ToR")
+		return errors.New("tors must list at least one ToR")
 	}
 	if tors.Kind != yaml.MappingNode {
-		return nil, fmt.Errorf("line %d: tors must be a mapping of ToR IDs", tors.Line)
+		return fmt.Errorf("line %d: tors must be a mapping of ToR IDs", tors.Line)
 	}
 	count := len(tors.Content) / 2
 	if count == 0 {
-		return nil, errors.New("tors must list at least one ToR")
+		return errors.New("tors must list at least one ToR")
 	}
 	if count > MaxTopologyTors {
-		return nil, fmt.Errorf("tors lists %d ToRs (max %d)", count, MaxTopologyTors)
+		return fmt.Errorf("tors lists %d ToRs (max %d)", count, MaxTopologyTors)
 	}
+	return nil
+}
 
-	topo := &Topology{
-		tors:      make(map[string]TorFacts, count),
-		groupRail: make(map[string]string),
+// topologyBuilder collects the ToRs of a topology file and checks them
+// against each other.
+type topologyBuilder struct {
+	topo *Topology
+	// groupFirstTor is the first ToR listed of each spine group, for the
+	// error about a group that spans rails.
+	groupFirstTor map[string]string
+	rails         map[string]struct{}
+}
+
+// addTor adds one entry of the tors mapping.
+func (b *topologyBuilder) addTor(key, value *yaml.Node) error {
+	id, err := parseTorID(key)
+	if err != nil {
+		return err
 	}
-	groupFirstTor := make(map[string]string)
-	rails := make(map[string]struct{})
-	for i := 0; i+1 < len(tors.Content); i += 2 {
-		key := tors.Content[i]
-		if key.Kind != yaml.ScalarNode || key.Tag == "!!null" || key.Tag == "!!merge" {
-			return nil, fmt.Errorf("line %d: a ToR ID must be a string", key.Line)
-		}
-		id := key.Value
-		if id == "" {
-			return nil, fmt.Errorf("line %d: a ToR ID must not be empty", key.Line)
-		}
-		if err := checkTopologyName("ToR ID", id); err != nil {
-			return nil, fmt.Errorf("line %d: %w", key.Line, err)
-		}
-		if probe.IsReservedTorID(id) {
-			return nil, fmt.Errorf("line %d: ToR ID %q is reserved for RNICs without a ToR", key.Line, id)
-		}
-		if _, dup := topo.tors[id]; dup {
-			return nil, fmt.Errorf("line %d: ToR %q is listed twice", key.Line, id)
-		}
-		facts, err := parseTorFacts(id, tors.Content[i+1])
-		if err != nil {
-			return nil, err
-		}
-		if group := facts.SpineGroup; group != "" {
-			if first, seen := groupFirstTor[group]; !seen {
-				groupFirstTor[group] = id
-				topo.groupRail[group] = facts.Rail
-			} else if topo.groupRail[group] != facts.Rail {
-				return nil, fmt.Errorf("line %d: spine_group %q spans rails: ToR %q states rail %q, ToR %q states rail %q",
-					key.Line, group, first, topo.groupRail[group], id, facts.Rail)
-			}
-		}
-		if facts.Rail != "" {
-			rails[facts.Rail] = struct{}{}
-		}
-		topo.tors[id] = facts
+	if _, dup := b.topo.tors[id]; dup {
+		return fmt.Errorf("line %d: ToR %q is listed twice", key.Line, id)
 	}
-	topo.rails = len(rails)
-	return topo, nil
+	facts, err := parseTorFacts(id, value)
+	if err != nil {
+		return err
+	}
+	if err := b.addGroup(id, facts); err != nil {
+		return fmt.Errorf("line %d: %w", key.Line, err)
+	}
+	if facts.Rail != "" {
+		b.rails[facts.Rail] = struct{}{}
+	}
+	b.topo.tors[id] = facts
+	return nil
+}
+
+// addGroup records the rail of the ToR's spine group, which must be the
+// same for every ToR of the group.
+func (b *topologyBuilder) addGroup(id string, facts TorFacts) error {
+	group := facts.SpineGroup
+	if group == "" {
+		return nil
+	}
+	first, seen := b.groupFirstTor[group]
+	if !seen {
+		b.groupFirstTor[group] = id
+		b.topo.groupRail[group] = facts.Rail
+		return nil
+	}
+	if rail := b.topo.groupRail[group]; rail != facts.Rail {
+		return fmt.Errorf("spine_group %q spans rails: ToR %q states rail %q, ToR %q states rail %q",
+			group, first, rail, id, facts.Rail)
+	}
+	return nil
+}
+
+// parseTorID reads a key of the tors mapping.
+func parseTorID(key *yaml.Node) (string, error) {
+	if key.Kind != yaml.ScalarNode || key.Tag == "!!null" || key.Tag == "!!merge" {
+		return "", fmt.Errorf("line %d: a ToR ID must be a string", key.Line)
+	}
+	id := key.Value
+	if id == "" {
+		return "", fmt.Errorf("line %d: a ToR ID must not be empty", key.Line)
+	}
+	if err := checkTopologyName("ToR ID", id); err != nil {
+		return "", fmt.Errorf("line %d: %w", key.Line, err)
+	}
+	if probe.IsReservedTorID(id) {
+		return "", fmt.Errorf("line %d: ToR ID %q is reserved for RNICs without a ToR", key.Line, id)
+	}
+	return id, nil
 }
 
 // parseTorFacts reads the facts of one ToR: a mapping with the optional keys

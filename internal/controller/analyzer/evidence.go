@@ -313,6 +313,20 @@ type evidenceStats struct {
 	accepted uint64
 }
 
+// countRefusedSource counts a summary whose source RNIC is not confirmed to
+// be the reporter's. unrecorded: the reporter's registration may be missing
+// from a full record. Service-tracing summaries are never evidence, so they
+// do not count as refused.
+func (st *evidenceStats) countRefusedSource(s *controller_agent.PathSummary, unrecorded bool) {
+	switch {
+	case s.GetPinglistType() == controller_agent.PinglistType_SERVICE_TRACING:
+	case unrecorded:
+		st.unrecorded++
+	default:
+		st.foreign++
+	}
+}
+
 // refused is the number of summaries refused as evidence.
 func (s evidenceStats) refused() uint64 {
 	return s.unattributable + s.outOfRange + s.implausible + s.foreign + s.unrecorded + s.staleQPN

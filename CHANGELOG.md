@@ -128,6 +128,10 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- A copy of an ACK, which the network can deliver, no longer replaces T5 or T6
+  of the first copy while the prober waits for the rest of the probe. The
+  network RTT (T5) or the prober delay (T6) was then too large by the delay of
+  the copy, and was exported as valid.
 - The controller no longer shows a database password in its startup log or
   its errors for a `database_uri` that libpq and pgx would read as a
   keyword/value connection string (`host=db.example options=-cx://y

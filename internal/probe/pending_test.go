@@ -142,6 +142,38 @@ func TestPendingMeasurement_FirstAckT3Wins(t *testing.T) {
 	}
 }
 
+// A network can deliver one ACK twice. The copy arrives later, so its receive
+// time (T5 or T6) must not replace that of the first copy: the measurement
+// would depend on when the copy arrived.
+func TestPendingMeasurement_FirstCopyOfAckWins(t *testing.T) {
+	first := func(m *PendingMeasurement) { m.ApplyFirstAck(300, 500) }
+	firstCopy := func(m *PendingMeasurement) { m.ApplyFirstAck(300, 550) }
+	second := func(m *PendingMeasurement) { m.ApplySecondAck(300, 400, 600) }
+	secondCopy := func(m *PendingMeasurement) { m.ApplySecondAck(300, 400, 650) }
+
+	want := [6]uint64{100, 200, 300, 400, 500, 600}
+	for name, acks := range map[string][]func(*PendingMeasurement){
+		"copy of the first ACK":  {first, firstCopy, second},
+		"copy of the second ACK": {second, secondCopy, first},
+		"copies of both":         {first, second, firstCopy, secondCopy},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := NewPendingMeasurement()
+			for _, apply := range acks {
+				apply(m)
+			}
+			m.ApplySend(100, 200)
+			if !m.Complete() {
+				t.Fatal("measurement is not complete")
+			}
+			r := m.Result()
+			if got := [6]uint64{r.T1, r.T2, r.T3, r.T4, r.T5, r.T6}; got != want {
+				t.Errorf("T1..T6 = %v, want %v", got, want)
+			}
+		})
+	}
+}
+
 // TestPendingMeasurement_ResultFeedsCalculateRTT verifies that a completed
 // measurement produces a ProbeResult that CalculateRTT accepts as valid once
 // the caller-owned Success flag is set.

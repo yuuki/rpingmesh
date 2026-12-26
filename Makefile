@@ -328,7 +328,8 @@ test-fuzz: build-zig generate
 test-integration: test-e2e-controller
 
 # ---------------------------------------------------------------------------
-# Formal model of the probe life cycle (specs/README.md). Needs Node.js 20 and,
+# Formal models of the probe life cycle (specs/README.md) and of CQ polling
+# (specs/CQ_POLLING.md; test-quint only). Needs Node.js 20 and,
 # for test-quint, Java 21. Not part of `make check`, which replays the committed
 # executions of the model as ordinary Go tests. CI runs both every week and on
 # demand (.github/workflows/test.yml), not on pull requests.
@@ -574,7 +575,7 @@ help:
 	@echo "  test-integration     Container-based integration tests (alias of test-e2e-controller)"
 	@echo "  bench                Run Go benchmarks into bench.txt (compare with benchstat)"
 	@echo "  vuln                 govulncheck ./..."
-	@echo "  test-quint           Model-check specs/probe_lifecycle.qnt with TLC and Apalache (Node.js, Java)"
+	@echo "  test-quint           Model-check the models in specs/ with TLC and Apalache (Node.js, Java)"
 	@echo "  test-mbt             Replay sampled executions of the model against the prober (Node.js)"
 	@echo "  update-mbt-traces    Choose the committed executions anew after a change of the model"
 	@echo "  test-zig             Run Zig unit tests (zig build test)"

@@ -200,7 +200,7 @@ jobs:
           if-no-files-found: ignore
           retention-days: 30
 
-  # Model-check the probe life cycle (make test-quint). Weekly and on demand
+  # Model-check the probe life cycle and CQ polling (make test-quint). Weekly and on demand
   # only: it takes minutes and would hold up pull requests, which replay the
   # committed executions of the model in unit. check.py allows 15 minutes for
   # one check; the job allows more, so that check.py can report a check that
@@ -218,7 +218,7 @@ jobs:
 
       # Node.js and Java 21 come with the runner image; its default Java can
       # be older, and the pinned Apalache release needs 21.
-      - name: Model-check specs/probe_lifecycle.qnt
+      - name: Model-check the Quint models in specs/
         run: |
           export JAVA_HOME="${JAVA_HOME_21_X64:?no Java 21 on this runner image}"
           export PATH="$JAVA_HOME/bin:$PATH"

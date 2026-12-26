@@ -28,6 +28,22 @@ func TestProbeLifecycleConcurrent(t *testing.T) {
 			}
 		}, false)
 	})
+	t.Run("two ACK pairs", func(t *testing.T) {
+		// The network duplicated the probe: the ACKs of two pairs, one of which
+		// is incomplete for some probes, and the send completion.
+		runConcurrently(t, 2000, func(c *concurrentProbe, i int) []func() {
+			return []func(){
+				func() {
+					c.ofPair(1).firstAck(5)
+					if i%3 != 0 {
+						c.ofPair(1).secondAck()
+					}
+				},
+				func() { c.secondAck(); c.firstAck(5) },
+				func() { c.sendReturns(nil) },
+			}
+		}, false)
+	})
 	t.Run("last input and sweep", func(t *testing.T) {
 		// The last input of a stale probe and the sweep: the result of that
 		// input or a timeout.
@@ -61,6 +77,12 @@ func TestProbeLifecycleConcurrent(t *testing.T) {
 type concurrentProbe struct {
 	prober *Prober
 	call   *sendCall
+	pair   uint64 // of its ACKs
+}
+
+// ofPair is the same probe with the ACKs of another pair.
+func (c *concurrentProbe) ofPair(pair uint64) *concurrentProbe {
+	return &concurrentProbe{prober: c.prober, call: c.call, pair: pair}
 }
 
 func (c *concurrentProbe) sendReturns(err error) {
@@ -68,13 +90,13 @@ func (c *concurrentProbe) sendReturns(err error) {
 	<-c.call.returned
 }
 
-func (c *concurrentProbe) firstAck(t5 uint64) { c.ack(rdmabridge.AckTypeFirst, 0, t5) }
-func (c *concurrentProbe) secondAck()         { c.ack(rdmabridge.AckTypeSecond, 4, 99) }
+func (c *concurrentProbe) firstAck(t5 uint64) { c.ack(rdmabridge.AckTypeFirst, 0, 100*c.pair+t5) }
+func (c *concurrentProbe) secondAck()         { c.ack(rdmabridge.AckTypeSecond, 100*c.pair+4, 99) }
 
 func (c *concurrentProbe) ack(ackType uint8, t4, receivedAt uint64) {
 	c.prober.handleACKEvent(&rdmabridge.CompletionEvent{
 		SequenceNum: c.call.seq, IsAck: true, AckType: ackType, SourceGID: c.call.gid, SourceQPN: c.call.qpn,
-		T3: 3, T4: t4, TimestampNS: receivedAt,
+		T3: 100*c.pair + 3, T4: t4, TimestampNS: receivedAt,
 	})
 }
 
@@ -128,7 +150,8 @@ func runConcurrently(t *testing.T, probes int, prepare func(*concurrentProbe, in
 			if r.SequenceNum != call.seq || r.Success == (r.FailureReason != "") {
 				t.Fatalf("probe %d: result %+v", i, r)
 			}
-			if got := [5]uint64{r.T1, r.T2, r.T3, r.T4, r.T5}; r.Success && (got != [5]uint64{1, 2, 3, 4, 5} || r.T6 == 0) {
+			pair := r.T3 / 100 * 100
+			if got := [5]uint64{r.T1, r.T2, r.T3, r.T4, r.T5}; r.Success && (got != [5]uint64{1, 2, pair + 3, pair + 4, pair + 5} || r.T6 == 0) {
 				t.Fatalf("probe %d: success with T1..T5 = %v, T6 = %d", i, got, r.T6)
 			}
 			if r.Success {

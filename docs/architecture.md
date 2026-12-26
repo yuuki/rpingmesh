@@ -200,6 +200,14 @@ ProberDelay    = (T6 - T1) - (T5 - T2)   // prober processing
 
 If the network delivers an ACK more than once, the first copy counts.
 
+If the network duplicates the probe itself, the responder answers each copy
+with an ACK pair of its own. Both ACKs of a pair carry the same T3, so the
+prober matches them by T3 and never combines T3 and T5 of one pair with T4 and
+T6 of the other. The first pair to be complete gives the result; when both are
+complete before the send completion, the pair that answered first does. The
+prober keeps up to two pairs per probe and drops the ACKs of any further pair.
+A probe times out when no pair it keeps is complete.
+
 Each difference uses a single clock: T2/T5 and T3/T4 come from one NIC each,
 and T1/T6 from the prober host. The two hosts' clocks therefore never need to
 be synchronized. A measurement is rejected as invalid when NetworkRTT,

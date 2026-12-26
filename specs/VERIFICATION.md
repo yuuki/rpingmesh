@@ -7,40 +7,50 @@ differ between machines; the state counts of the passing checks do not.
 
 ## Summary
 
-- The contract has the eight safety properties and `EventualFinalization` in
+- The contract has the eleven safety properties and `EventualFinalization` in
   every reachable state of its finite instances. With a single loop for sends
-  and sweeps, `SendingIsPending` holds as well. `AckOrderIndependence` needs the
-  assumption that the network does not duplicate a probe.
-- The work found two faults in the prober, and both are fixed. A repeated ACK
-  could make an RTT too large; a failed send could have reported a probe twice
-  if a sweep ever ran during a send. See [Findings](#findings).
+  and sweeps, `SendingIsPending` holds as well.
+- When the network duplicates a probe, the timestamps of a success still come
+  from one ACK pair, and a probe of which one pair is complete succeeds.
+  `AckOrderIndependence` and `FailuresAreJustified` need the assumption that the
+  network does not duplicate a probe; see
+  [Two ACK pairs](#two-ack-pairs).
+- The work found three faults in the prober, and all are fixed. A repeated ACK
+  could make an RTT too large; a duplicated probe could mix the timestamps of
+  two answers; a failed send could have reported a probe twice if a sweep ever
+  ran during a send. See [Findings](#findings).
 - The fixed prober agreed with the contract in every step of 1000 random
-  executions of 40 steps and of the 9 committed ones.
-- The tests that run in CI detected 77 of 80 faults that were put into the
-  prober on purpose. The tests that existed before detected 17.
+  executions of 40 steps with one ACK pair and 1000 with two, and of the 13
+  committed ones.
+- The tests that run in CI detected 85 of 88 faults that were put into the
+  prober on purpose.
 
 ## Model checking
 
-`make test-quint`: 39 of 39 checks ended as expected, in 6 min 54 s.
+`make test-quint`: 48 of 48 checks ended as expected, in 12 min 31 s.
 
 | Instance | Probes | Checked | Distinct states | Depth | Time |
 |----------|--------|---------|-----------------|-------|------|
-| `contract` | 3 | 8 safety properties | 110,592 | 16 | 41 s |
-| `contract` | 3 | `EventualFinalization` | 110,592 | 16 | 97 s |
-| `contract_endless` | 3, replaced for ever | `EventualFinalization` | 110,592 | 16 | 98 s |
-| `prober` | 3 | 9 safety properties | 44,668 | 19 | 29 s |
-| `prober` | 3 | `EventualFinalization` | 44,668 | 19 | 44 s |
-| `prober_endless` | 3, replaced for ever | 9 safety properties | 44,668 | 19 | 30 s |
-| `prober_endless` | 3, replaced for ever | `EventualFinalization` | 44,668 | 19 | 46 s |
-| `separate_emit` | 2 | 8 safety properties | 5,476 | 14 | 24 s |
-| `separate_emit` | 2 | `EventualFinalization` | 5,476 | 14 | 21 s |
-| `two_ack_pairs` | 2 | 7 safety properties, without `AckOrderIndependence` | 8,100 | 12 | 18 s |
-| `contract_one_probe` | 1 | 8 safety properties, with Apalache | all executions of up to 7 steps | – | 282 s |
+| `contract` | 3 | 11 safety properties | 110,592 | 16 | 68 s |
+| `contract` | 3 | `EventualFinalization` | 110,592 | 16 | 152 s |
+| `contract_endless` | 3, replaced for ever | `EventualFinalization` | 110,592 | 16 | 161 s |
+| `two_ack_pairs` | 2 | 9 safety properties, see [Two ACK pairs](#two-ack-pairs) | 58,564 | 16 | 45 s |
+| `two_ack_pairs` | 2 | `EventualFinalization` | 58,564 | 16 | 69 s |
+| `three_ack_pairs` | 1 | 6 safety properties | 1,657 | 12 | 28 s |
+| `prober` | 3 | 12 safety properties | 44,668 | 19 | 50 s |
+| `prober` | 3 | `EventualFinalization` | 44,668 | 19 | 71 s |
+| `prober_endless` | 3, replaced for ever | 12 safety properties | 44,668 | 19 | 50 s |
+| `prober_endless` | 3, replaced for ever | `EventualFinalization` | 44,668 | 19 | 73 s |
+| `separate_emit` | 2 | 11 safety properties | 5,476 | 14 | 31 s |
+| `separate_emit` | 2 | `EventualFinalization` | 5,476 | 14 | 29 s |
+| `contract_one_probe` | 1 | 11 safety properties, with Apalache | all executions of up to 7 steps | – | 436 s |
 
 TLC explored each instance completely: no state was left in its queue.
 Apalache is a second, independent model checker. TLC finds 48 states with a
 depth of 8 for `contract_one_probe`, counting the initial state, so 7 steps
-reach all of them.
+reach all of them. `contract_one_probe` has room for one ACK pair only, which
+halves the time of Apalache; it needs no more, because its probe has one pair.
+Only TLC checks the instances with two pairs.
 
 The probes of `contract` are independent of each other: its 110,592 states are
 the 48 states of one probe to the third power. For the safety properties of
@@ -48,36 +58,64 @@ one probe, more probes add nothing. They matter for liveness, where probes
 compete for the loop: a sweep that waits until every pending probe is stale
 passes with two endless probes and fails with three.
 
-The other 28 checks must find a counterexample, and did:
+The other 35 checks must find a counterexample, and did:
 
-- 17 checks of instances that lack a mechanism or an assumption, or of a
+- 22 checks of instances that lack a mechanism or an assumption, or of a
   property that is not part of the contract;
 - 5 checks of `EventualFinalization` with one fairness assumption dropped or
   weakened;
-- 6 checks that an interesting situation is reachable, for example a success,
-  a timeout and a send error in one execution.
+- 8 checks that an interesting situation is reachable, for example a success,
+  a timeout and a send error in one execution, or a success beside an
+  incomplete second ACK pair.
+
+### Two ACK pairs
+
+Two properties of the contract do not hold in `two_ack_pairs`, and `checks.json`
+expects their violation. They are unchanged, and hold with one ACK pair.
+
+- `AckOrderIndependence` demands a success once the send completion, a first ACK
+  and a second ACK have arrived. The counterexample has the first ACK of one
+  pair and the second ACK of the other. T3 and T4 then come from two receptions
+  of the probe, so there is no correct success to report. No prober can have
+  both this property and `SinglePairSuccess`.
+- `FailuresAreJustified` calls a timeout unjustified in the same situation.
+
+What holds instead is `SinglePairSuccess`, `CompletePairSucceeds` and
+`FailuresLackAPair`. They do not say which pair is reported when both are
+complete before the send completion: that depends on the order of arrival. The
+RTT may then differ, but each is a correct measurement of the probe.
+
+`ExactTimestamps` was restated: the earlier version allowed a result to hold T3
+of one pair and T4 of the other. With one pair it says what it said before.
 
 ## Conformance of the prober
 
-The executions are those of the instance `contract`. They include what the
-probe loop of today rules out, such as a sweep during a send.
+The executions are those of the instances `contract` and `two_ack_pairs`. They
+include what the probe loop of today rules out, such as a sweep during a send.
 
 | Test | Executions | Result | Time |
 |------|------------|--------|------|
-| `TestProbeLifecycleTraces` | 9 committed, 30 steps each | no mismatch, all 36 situations | 0.4 s |
-| `TestProbeLifecycleTracesStalledConsumer` | the same, nobody reads the results | no mismatch | 0.4 s |
-| `TestProbeLifecycleModel` | 1000 random, 40 steps each, seed `12394596974147020948` | no mismatch, all 36 situations | 76 s |
-| `TestProbeLifecycleConcurrent` | 8000 probes, steps in parallel | one correct result each | 0.9 s |
+| `TestProbeLifecycleTraces` | 9 committed of `contract`, 30 steps each | no mismatch, all 36 situations | 0.7 s |
+| `TestProbeLifecycleTraces` | 4 committed of `two_ack_pairs`, 30 steps each | no mismatch, all 9 situations | 0.2 s |
+| `TestProbeLifecycleTracesStalledConsumer` | the same 13, nobody reads the results | no mismatch | 0.8 s |
+| `TestProbeLifecycleModel` | 1000 random of `contract`, 40 steps each, seed `5793737066611700588` | no mismatch, all 36 situations | 173 s |
+| `TestProbeLifecycleModel` | 1000 random of `two_ack_pairs`, 40 steps each, seed `12341778708145230286` | no mismatch, all 8 required situations | 130 s |
+| `TestProbeLifecycleConcurrent` | 10,000 probes, steps in parallel | one correct result each | 1.3 s |
 
-All of them ran with the race detector.
+All of them ran with the race detector, and the two runs of
+`TestProbeLifecycleModel` at the same time; `make test-mbt` took 3 min. Random
+executions rarely complete both ACK pairs before the send completion (4 of 1000
+in one run), so only the committed ones must reach that situation.
 
 ### Can the tests find a fault?
 
 Each fault was put into a copy of the source, one at a time. Two adversarial
-reviews of this work contributed most of them. "Replay" is the replay of the
-committed executions and "Parallel" is `TestProbeLifecycleConcurrent`; both run
-in CI. "Earlier" are the tests of `internal/agent` and `internal/probe` that
-existed before.
+reviews of the first version of this work contributed most of them. "Replay" is
+the replay of the committed executions and "Parallel" is
+`TestProbeLifecycleConcurrent`; both run in CI. "Earlier" are the tests of
+`internal/agent` and `internal/probe` that existed before the model; this column
+was not measured again, and `TestPendingMeasurement_FirstAckT3Wins` no longer
+exists. The unchanged prober passed the same run.
 
 | Fault | Replay | Parallel | Earlier |
 |-------|--------|----------|---------|
@@ -87,10 +125,7 @@ existed before.
 | Complete after two second ACKs | detected | – | – |
 | A copy of the first ACK replaces T5 | detected | detected | – |
 | A copy of the second ACK replaces T6 | detected | – | – |
-| A copy of the second ACK replaces T3 | detected | – | – |
-| Second ACK overwrites T3 | detected | – | `TestPendingMeasurement_FirstAckT3Wins` |
-| Second ACK overwrites T3 during the send | detected | – | – |
-| T3 of a second ACK that comes first is dropped | detected | – | `TestPendingMeasurement_FirstAckT3Wins` |
+| T3 of a second ACK that comes first is dropped | detected | detected | `TestPendingMeasurement_FirstAckT3Wins` |
 | Accept an ACK from another GID | detected | – | – |
 | Compare only the last byte of the GID | detected | – | – |
 | Accept an ACK from another QPN | detected | – | – |
@@ -162,6 +197,27 @@ existed before.
 | `probeLoop` runs each send on its own goroutine | – | – | – |
 | `probeLoop` never sweeps | – | – | – |
 
+These faults are in the matching of ACK pairs. "Unit" are the tests of
+`internal/probe`, which run in CI too.
+
+| Fault | Replay | Parallel | Unit |
+|-------|--------|----------|------|
+| Combine ACKs without a look at T3, as before the fix | detected | detected | detected |
+| Keep only the pair that answered first | detected | detected | detected |
+| A new pair replaces the one before | detected | detected | detected |
+| A third pair replaces the second | – | – | detected |
+| Match only the second ACK by T3 | detected | detected | detected |
+| Match T3 rounded to 1 µs | detected | detected | detected |
+| One ACK of each pair completes the probe | detected | detected | detected |
+| The later of two complete pairs is reported | detected | – | detected |
+| A timeout shows the pair that answered last | detected | – | detected |
+| A timeout mixes the two pairs | detected | – | detected |
+| Only the first pair can complete the probe | detected | detected | detected |
+
+An earlier version of the first table had three more faults, in which the second
+ACK replaced T3. Both ACKs of a pair carry the same T3, so these no longer
+change anything.
+
 The replay cannot see the locks, because it is sequential. Two faults marked
 "by chance" split a locked section; the parallel test finds them only when a
 sweep hits the gap. It did so in 20 of 20 runs on an idle machine, and in about
@@ -185,12 +241,14 @@ table, for example a sweep on a goroutine of its own.
    timeout and then a send error. `probeLoop` sends and sweeps on one goroutine,
    so this could not happen in the agent. Now the prober does not rely on that.
    The instance `unchecked_send_error` shows the fault.
-3. **Open: a duplicated probe can mix two ACK pairs.** If the network
-   duplicates the probe packet, the responder answers twice, and the prober can
-   combine T3 of one pair with T4 of the other (instance `two_ack_pairs`). The
-   responder delay and the network RTT are then wrong. The other safety
-   properties still hold. Both ACKs of a pair carry the same T3, so the prober
-   could notice this by comparing the two values. It does not do so today.
+3. **Fixed: a duplicated probe mixed two ACK pairs.** If the network duplicates
+   the probe packet, the responder answers twice, and the prober combined the
+   first ACK and the second ACK that came first, whichever pair they were of.
+   The responder delay and the network RTT were then wrong, and the result still
+   counted as valid. Now the prober matches the ACKs by T3. The instance
+   `any_pair` shows the fault. The responder of every release from v0.1.0 to
+   v0.11.1 puts one value of T3 into both ACKs (read in the source of all 18),
+   so the prober works with each of them.
 4. **By design: `Success` does not say that all six timestamps are valid.** The
    prober counts inputs, not values. An input with a zero timestamp still
    completes a probe (instance `zero_t4`); `CalculateRTT` then rejects the
@@ -213,6 +271,14 @@ counts whole stale timeouts.
 executions it ran, one step after the other. `TestProbeLifecycleConcurrent`
 runs steps in parallel, but only the interleavings that happen to occur, for
 one probe at a time.
+
+**ACK pairs are matched by T3 alone, and at most two are kept.** If two
+receptions of a probe had the same T3, their ACKs could still be mixed
+(`equal_t3`). T3 is the receive time of a packet in nanoseconds, so this needs a
+coarse clock or a clock that is set back. If the network delivers a probe three
+times or more and ACKs of the first two pairs are lost, a complete third pair is
+dropped and the probe times out (`three_ack_pairs`). The prober does not count
+duplicated probes.
 
 **Not in the model:**
 

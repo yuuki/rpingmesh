@@ -349,14 +349,17 @@ test-quint:
 test-mbt: build-zig generate
 	$(QUINT_CHECK) --install-only
 	$(WITH_QUINT) RPINGMESH_MBT_TRACES=$(MBT_TRACES) RPINGMESH_MBT_STEPS=$(MBT_STEPS) \
-		go test -race -count=1 -v -run '^TestProbeLifecycle' ./internal/agent
+		go test -race -count=1 -v -timeout 60m -run '^TestProbeLifecycle' ./internal/agent
 
 # Choose the committed executions anew after a change of the model.
 update-mbt-traces: build-zig generate
 	$(QUINT_CHECK) --install-only
-	mkdir -p "$(MBT_SAMPLES)"
-	$(WITH_QUINT) quint run --mbt --main contract --step sampleStep --seed 1 --max-samples 500 --n-traces 500 \
-		--max-steps 30 --verbosity 0 --out-itf "$(MBT_SAMPLES)/trace_{seq}.itf.json" specs/probe_lifecycle.qnt
+	mkdir -p "$(MBT_SAMPLES)/contract" "$(MBT_SAMPLES)/two_ack_pairs"
+	for main in contract two_ack_pairs; do \
+		$(WITH_QUINT) quint run --mbt --main $$main --step sampleStep --seed 1 --max-samples 500 --n-traces 500 \
+			--max-steps 30 --verbosity 0 --out-itf "$(MBT_SAMPLES)/$$main/trace_{seq}.itf.json" \
+			specs/probe_lifecycle.qnt || exit 1; \
+	done
 	RPINGMESH_MBT_UPDATE="$(MBT_SAMPLES)" go test -count=1 -run '^TestUpdateProbeLifecycleTraces$$' ./internal/agent
 
 # Benchmarks of every non-e2e package, written to bench.txt (gitignored);

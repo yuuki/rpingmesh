@@ -17,23 +17,40 @@ package probe
 // later copy has a later receive time (T5 or T6), which would make the RTT
 // depend on when the copy arrived.
 //
+// The network can also duplicate the probe itself. The responder then answers
+// each copy with an ACK pair of its own, and T3 and T4 of different pairs do
+// not belong together. Both ACKs of a pair carry the same T3, so the
+// measurement keeps the ACKs apart by T3 and completes with the first pair of
+// which both ACKs arrived. It keeps up to maxAckPairs pairs, so that a lost
+// ACK of one pair does not lose the probe when the other pair is complete.
+//
 // PendingMeasurement is NOT safe for concurrent use; callers must provide their
 // own synchronization (the prober guards it with its pending-map mutex).
 //
 // This logic is deliberately kept free of any RDMA/cgo dependency so it can be
 // unit-tested on any platform.
 type PendingMeasurement struct {
-	T1 uint64 // Prober send time (CLOCK_MONOTONIC via Zig)
-	T2 uint64 // NIC HW timestamp of probe send completion (or SW fallback)
-	T3 uint64 // Responder recv timestamp
-	T4 uint64 // Responder first ACK send completion timestamp
-	T5 uint64 // Prober first ACK recv timestamp
-	T6 uint64 // Prober second ACK recv time (CLOCK_MONOTONIC, same domain as T1)
-
-	sendApplied      bool
-	firstAckArrived  bool
-	secondAckArrived bool
+	t1, t2      uint64
+	sendApplied bool
+	// pairs is filled in the order in which the pairs answered.
+	pairs [maxAckPairs]ackPair
 }
+
+// maxAckPairs bounds the ACK pairs kept for one probe: the pair of the probe
+// and that of one duplicate. ACKs of any further pair are dropped.
+const maxAckPairs = 2
+
+// ackPair holds the timestamps of the two ACKs that answer one received copy
+// of the probe.
+type ackPair struct {
+	t3                          uint64 // identifies the pair once an ACK arrived
+	t4, t6                      uint64 // from the second ACK
+	t5                          uint64 // from the first ACK
+	firstArrived, secondArrived bool
+}
+
+func (a *ackPair) used() bool     { return a.firstArrived || a.secondArrived }
+func (a *ackPair) complete() bool { return a.firstArrived && a.secondArrived }
 
 // NewPendingMeasurement creates an empty pending measurement. It is registered
 // at probe-send time BEFORE the send so that an ACK arriving before the send
@@ -49,60 +66,79 @@ func NewPendingMeasurement() *PendingMeasurement {
 // handlers cannot finalize (and delete) the entry before the send path has
 // recorded T1/T2 — even if both ACKs have already arrived.
 func (m *PendingMeasurement) ApplySend(t1, t2 uint64) {
-	m.T1 = t1
-	m.T2 = t2
+	m.t1 = t1
+	m.t2 = t2
 	m.sendApplied = true
 }
 
 // ApplyFirstAck records the timestamps associated with the first ACK: T3 (the
 // responder recv timestamp echoed in the ACK) and T5 (the prober's recv
-// timestamp for this ACK). The first ACK's T3 is treated as authoritative and
-// overwrites any value previously supplied by an out-of-order second ACK. A
-// repeated first ACK changes nothing.
+// timestamp for this ACK). A repeated first ACK of the same pair changes
+// nothing.
 func (m *PendingMeasurement) ApplyFirstAck(t3, t5 uint64) {
-	if m.firstAckArrived {
+	pair := m.pairOf(t3)
+	if pair == nil || pair.firstArrived {
 		return
 	}
-	m.T3 = t3
-	m.T5 = t5
-	m.firstAckArrived = true
+	pair.t3, pair.t5 = t3, t5
+	pair.firstArrived = true
 }
 
 // ApplySecondAck records the timestamps associated with the second ACK: T3 and
 // T4 (both carried in the ACK payload) and T6 (the prober's recv time for this
-// ACK, captured by the caller). T3 from the second ACK is only used when the
-// first ACK has not yet supplied it, so that the first ACK's value wins once
-// both arrive regardless of ordering. A repeated second ACK changes nothing.
+// ACK, captured by the caller). A repeated second ACK of the same pair changes
+// nothing.
 func (m *PendingMeasurement) ApplySecondAck(t3, t4, t6 uint64) {
-	if m.secondAckArrived {
+	pair := m.pairOf(t3)
+	if pair == nil || pair.secondArrived {
 		return
 	}
-	if !m.firstAckArrived {
-		m.T3 = t3
-	}
-	m.T4 = t4
-	m.T6 = t6
-	m.secondAckArrived = true
+	pair.t3, pair.t4, pair.t6 = t3, t4, t6
+	pair.secondArrived = true
 }
 
-// Complete reports whether all three inputs — the send-side timestamps and
-// both ACKs — have arrived, so the measurement is ready to be finalized into a
+// pairOf returns the pair that an ACK with the given T3 belongs to: a known
+// pair, an unused one for a new T3, or nil when maxAckPairs others are known.
+func (m *PendingMeasurement) pairOf(t3 uint64) *ackPair {
+	for i := range m.pairs {
+		if pair := &m.pairs[i]; !pair.used() || pair.t3 == t3 {
+			return pair
+		}
+	}
+	return nil
+}
+
+// Complete reports whether the send-side timestamps and both ACKs of one pair
+// have arrived, so the measurement is ready to be finalized into a
 // ProbeResult. Requiring sendApplied guarantees T1/T2 are present in the
 // result and that an ACK-only arrival (before the send completes) cannot
 // finalize the entry prematurely.
 func (m *PendingMeasurement) Complete() bool {
-	return m.sendApplied && m.firstAckArrived && m.secondAckArrived
+	return m.sendApplied && m.reported().complete()
 }
 
-// Result copies the six timestamps into a ProbeResult. Caller-owned fields
-// (sequence number, target metadata, Success) are filled in by the caller.
+// Result copies the timestamps into a ProbeResult; those that have not arrived
+// are zero. T3 to T6 are always of one ACK pair. Caller-owned fields (sequence
+// number, target metadata, Success) are filled in by the caller.
 func (m *PendingMeasurement) Result() ProbeResult {
+	pair := m.reported()
 	return ProbeResult{
-		T1: m.T1,
-		T2: m.T2,
-		T3: m.T3,
-		T4: m.T4,
-		T5: m.T5,
-		T6: m.T6,
+		T1: m.t1,
+		T2: m.t2,
+		T3: pair.t3,
+		T4: pair.t4,
+		T5: pair.t5,
+		T6: pair.t6,
 	}
+}
+
+// reported returns the pair that a result shows: of the complete pairs the one
+// that answered first, or, when none is complete, the one that answered first.
+func (m *PendingMeasurement) reported() *ackPair {
+	for i := range m.pairs {
+		if m.pairs[i].complete() {
+			return &m.pairs[i]
+		}
+	}
+	return &m.pairs[0]
 }

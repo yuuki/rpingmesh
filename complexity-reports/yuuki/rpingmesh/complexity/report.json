@@ -1,9 +1,9 @@
 {
   "repository": "yuuki/rpingmesh/complexity",
   "ref": "refs/heads/main",
-  "commit": "22e2df9cfac0d821d4f09a5cbe8c3e78c6a9f20d",
+  "commit": "e2accd1844fb965d9c119f91a148af57a8bf852d",
   "base_ref": "refs/heads/main",
-  "timestamp": "2026-12-25T20:31:40.859155218Z",
+  "timestamp": "2026-12-26T02:36:58.784556777Z",
   "custom_metrics": [
     {
       "key": "code_complexity",
@@ -12,12 +12,12 @@
         {
           "key": "function_count",
           "name": "Function count",
-          "value": 1233
+          "value": 1237
         },
         {
           "key": "cognitive_sum",
           "name": "Cognitive: total",
-          "value": 4227
+          "value": 4237
         },
         {
           "key": "cognitive_max",
@@ -37,7 +37,7 @@
         {
           "key": "cyclomatic_sum",
           "name": "Cyclomatic: total",
-          "value": 4668
+          "value": 4679
         },
         {
           "key": "cyclomatic_max",

@@ -26,8 +26,8 @@ make test-quint                            # the checks of all models
 - The responder never waits for a send completion. It can wait for a free send
   slot, up to 1 s per probe, when all 32 are in use. This wait ends without any
   completion, but only because it has a deadline.
-- One weakness lies outside the properties: the agent does not repair a send
-  queue that stopped after an error. See [Findings](#findings).
+- A send queue that an error stopped is noticed and restarted. This needed a
+  change of the poller; see [Findings](#findings).
 
 This is a statement about the model. No test compares the code with it; the
 [mapping](#mapping-to-the-code) was made by reading the code.
@@ -48,6 +48,7 @@ Safety needs no fairness assumption.
 | `AhOutlivesWr` | The address handle (AH) of an outstanding send exists and is the one the send was posted with. |
 | `SendQueueHasRoom` | There are never more outstanding sends than slots, so neither the send queue nor the CQ overflows. |
 | `EveryProbeAccounted` | A probe that nobody works on any more was answered, or counted as a failed pair, or dropped: exactly one of these. |
+| `StoppedQueueNoticed` | While the send queue is stopped by an error, the poller has yet to handle that error, or its last attempt to restart the queue failed. |
 | `NoUseAfterDestroy` | The QP and the AHs are destroyed only after the responder and the poller have ended. |
 | `NoAhAfterDestroy` | A stop leaves no AH behind, unless the QP could not be destroyed. |
 
@@ -63,6 +64,7 @@ Liveness needs fairness. Each property names only what it needs.
 | `ReclamationByPoller` | The same for slots that were posted, also when the responder is stuck and the event ring is full. | `PollerRuns`, `SendsComplete` |
 | `EventualOutcome` | Every probe that arrives is answered, counted or dropped in the end. | All four |
 | `EventualAnswer` | If nothing fails, every probe that is not dropped gets both ACKs sent. | All four, instance `no_failures` |
+| `EventualRepair` | A send queue that an error stopped runs again, or the attempt to restart it failed. Then the next failed send leads to the next attempt. | `PollerRuns` |
 | `EventualTeardown` | A stop ends with everything destroyed, although no send may ever complete. | `PollerRuns`, `ResponderRuns`, `StopRuns` |
 
 **Sent is not delivered.** A completion with success means that the RNIC has sent
@@ -79,10 +81,11 @@ What the environment has to provide:
 |------------|--------------|-----------------|
 | Every signaled send completes, with success or an error (`SendsComplete`, weak fairness) | `rnicStep` | RNIC and driver. Needed for reclamation only |
 | Reading a completion removes it from the CQ | `POLL_CONSUMES`; `repeated_completions` violates `AtMostOnceAck` without it | [`ibv_poll_cq(3)`](https://github.com/linux-rdma/rdma-core/blob/master/libibverbs/man/ibv_poll_cq.3). Some `rdma_rxe` versions break this in the extended API; `cq.zig` therefore uses `ibv_poll_cq` with software timestamps |
-| Sends of a QP execute and complete in the order in which they were posted | `sq` and `cq` are lists | RNIC. The safety properties do not need it: they also held in a trial in which the RNIC executed the sends of `responder` in any order (157,476 states) |
+| Sends of a QP execute and complete in the order in which they were posted | `sq` and `cq` are lists | RNIC. The safety properties do not need it: they also held in a trial, before SQE was added to the model, in which the RNIC executed the sends of `responder` in any order (157,476 states) |
 | A send that `ibv_post_send` rejects raises no completion, and one that it accepts raises one | `responderIsRejected`, `pollerPostsSecond` | [`ibv_post_send(3)`](https://github.com/linux-rdma/rdma-core/blob/master/libibverbs/man/ibv_post_send.3); every send is `IBV_SEND_SIGNALED` |
 | `ibv_post_send` can be called by two threads on one QP | each post is one step | The provider's lock; see the comment on `postUdSend` in `memory.zig` |
 | Only `wr_id` and `status` are valid in a completion with an error | `pollerTakes` uses nothing else | [`ibv_poll_cq(3)`](https://github.com/linux-rdma/rdma-core/blob/master/libibverbs/man/ibv_poll_cq.3) |
+| A QP leaves SQE by `ibv_modify_qp` to RTS, also while another thread posts. Each send posted in SQE completes with an error | `pollerRepairs`, `rnicSends` | Driver and RNIC. The kernel's MAD layer and IPoIB repair their QPs in this way |
 | The RNIC uses no buffer or AH of a QP that was destroyed | `destroyQp` | RNIC and driver |
 | The completion time of a send and of a receive is not 0, and two receives have different times | tags instead of times | RNIC clock. Not guaranteed if the clock is coarse or set back |
 | Threads and goroutines get to run (weak fairness) | `PollerRuns`, `ResponderRuns`, `StopRuns` | Linux and the Go runtime |
@@ -110,6 +113,7 @@ model, and `checks.json` has an instance without it that must fail:
 | `no_join` | Ending both threads before the QP is destroyed | `NoUseAfterDestroy` |
 | `ahs_before_qp` | Destroying the last AHs after the QP | `AhOutlivesWr` |
 | `ahs_despite_qp` | Keeping them if the QP could not be destroyed | `AhOutlivesWr` |
+| `no_repair` | Moving the QP from SQE back to RTS | `StoppedQueueNoticed`, `EventualRepair` |
 | `ahs_left` | Destroying the AHs of slots that a stop finds in use | `NoAhAfterDestroy` |
 | `leak_without_ah`, `leak_rejected_first`, `leak_failed_first`, `leak_rejected_second`, `leak_finished_pair` | Freeing the slot at the named one of the five places where a pair ends | `NoLeakedSlot`; `leak_failed_first` also `EventualReclamation` |
 
@@ -150,6 +154,7 @@ nothing back: this model has no assumption about the prober.
 | `pollerTakes`, a probe | `cq.zig` `deliverRecv`; `ring.zig` `push` |
 | `pollerTakes`, a send | `cq.zig` `signalSendCompletion`, by `sendSlotMode`; `PendingSecondAcks.add` |
 | `pollerEndsPoll` | `cq.zig` `pollCqClassic`, `pollCqExtended`: `MAX_POLL_BATCH` |
+| `pollerRepairs` | `cq.zig` `finishPoll`, `repairSendQueue` |
 | `pollerPostsSecond` | `cq.zig` `flushPendingSecondAcks` |
 | `pollerCleans`, `pollerFrees` | `types.zig` `releaseSendSlot`: AH and mode, then `freeSendSlot` |
 | `pollerExits` | `cq.zig` `drainCq` and the poller loops: `running` |
@@ -169,27 +174,28 @@ nothing back: this model has no assumption about the prober.
 |-------|------|
 | `slots` | `send_slot_states`, `send_slot_modes`, `send_slot_ah`, `send_slot_remote_qpn` and `send_bufs` of `UdQueue` |
 | `pending` | `PendingSecondAcks` |
+| `sqStopped` | The state SQE of the QP |
+| `sendFailed` | `PendingSecondAcks.send_failed` |
 | `counted` | `async_ack_failures`, but for each probe |
 | `dropped` | The drop count of the event ring, or the error that `handleEvent` logs (nothing on a stop) |
 
 `responderPublishes` and `responderHasWaited` belong to variants and never happen in
-the implementation. `wire`, `delivered`, `arrived`, `hist` and the `probe` of a
+the implementation. `wire`, `delivered`, `repairFailed`, `arrived`, `hist` and the `probe` of a
 send exist for the properties only (and to recycle probes): every other step
 finds a probe through its slot, as the code does.
 
 ## Findings
 
-1. **A send queue that stopped is not repaired** (not fixed here, and not seen on
-   hardware). After a send completes with an error, a UD QP can go to the *send
-   queue error* state, in which every later send fails, too. It stays there until
-   somebody moves it back with `ibv_modify_qp`: the
+1. **Fixed: a send queue that stopped was not repaired** (found by reading, not
+   seen on hardware). After a send completes with an error, a UD QP can go to the
+   *send queue error* state (SQE), in which every later send fails, too. It stays
+   there until somebody moves it back with `ibv_modify_qp`: the
    [state table of the Linux kernel](https://github.com/torvalds/linux/blob/master/drivers/infiniband/core/verbs.c)
-   has this transition for UD. The agent never does that: it changes the state of a QP only when it
-   creates it. The model lets every send fail from any point on, so all
-   safety properties, and the return of the slots, hold in this case as well.
-   But the responder would answer no probe until the agent restarts, and its
-   probers would see it as unreachable. The log line `ACK pairs failed after
-   posting` is the sign to look for.
+   has this transition for UD. The agent never did that, so the responder would
+   have answered no probe until the agent restarted. Now the poller does it at
+   the end of a poll in which a send failed. The instance `no_repair` shows the
+   fault. A QP in the *error* state (ERR), to which `rdma_rxe` goes, is still not
+   repaired.
 2. **"Never blocks" has a limit.** With all slots in use the responder waits up to
    1 s for each probe. If completions stopped altogether, it would handle one
    probe per second, and the event ring would drop the rest. It would still end
@@ -201,44 +207,47 @@ finds a probe through its slot, as the code does.
 ## Verification results
 
 Measured on Linux x86-64 with 4 CPUs, Quint 0.35.0, the TLC of Apalache 0.62.4
-and three checks at a time. Times differ between machines; the state counts of
-the passing checks do not. About 20 s of each time is the start of Quint and TLC.
+and two checks at a time, with other work on the machine. Times differ between
+machines; the state counts of the passing checks do not. About 30 s of each time
+is the start of Quint and TLC.
 
-`make test-quint QUINT_JOBS=3 QUINT_ONLY=responder_ack`: 61 of 62 checks ended as
-expected, in 9 min 7 s. The other one was a wrong claim that a situation can be
-reached, not a property. It was replaced by `NeverInterleaves`, which then ended as
-expected in a run of its own.
+`make test-quint QUINT_JOBS=2 QUINT_ONLY=responder_ack`: all 68 checks ended as
+expected, in 27 min 51 s.
 
 | Instance | Checked | Distinct states | Depth | Time |
 |----------|---------|-----------------|-------|------|
-| `responder` | all 12 safety properties | 90,662 | 52 | 34 s |
-| `responder_endless` | all 12 safety properties | 133,716 | 55 | 35 s |
-| `tiny_ring` | all 12 safety properties | 29,476 | 52 | 31 s |
-| `no_failures` | all 12 safety properties | 4,406 | 52 | 25 s |
-| `lossy_network` | all 12 safety properties | 29,894 | 37 | 23 s |
-| `responder` | `NonBlockingResponder` | 90,662 | 52 | 32 s |
-| `responder` | `EventualReclamation` | 90,662 | 52 | 35 s |
-| `responder` | `ReclamationByPoller` | 90,662 | 52 | 35 s |
-| `responder` | `EventualOutcome` | 90,662 | 52 | 36 s |
-| `responder` | `EventualTeardown` | 90,662 | 52 | 32 s |
-| `responder_endless` | `NonBlockingResponder` | 133,716 | 55 | 42 s |
-| `responder_endless` | `EventualReclamation` | 133,716 | 55 | 37 s |
-| `responder_endless` | `ReclamationByPoller` | 133,716 | 55 | 35 s |
-| `responder_endless` | `EventualOutcome` | 133,716 | 55 | 50 s |
-| `responder_endless` | `EventualTeardown` | 133,716 | 55 | 40 s |
-| `tiny_ring` | `NonBlockingResponder` | 29,476 | 52 | 28 s |
-| `tiny_ring` | `EventualReclamation` | 29,476 | 52 | 27 s |
-| `tiny_ring` | `ReclamationByPoller` | 29,476 | 52 | 25 s |
-| `tiny_ring` | `EventualOutcome` | 29,476 | 52 | 29 s |
-| `tiny_ring` | `EventualTeardown` | 29,476 | 52 | 27 s |
-| `no_failures` | `EventualAnswer` | 4,406 | 52 | 25 s |
+| `responder` | all 13 safety properties | 171,990 | 52 | 53 s |
+| `responder_endless` | all 13 safety properties | 337,920 | 70 | 59 s |
+| `tiny_ring` | all 13 safety properties | 55,708 | 52 | 39 s |
+| `no_failures` | all 13 safety properties | 4,406 | 52 | 36 s |
+| `lossy_network` | all 13 safety properties | 50,078 | 37 | 38 s |
+| `responder` | `NonBlockingResponder` | 171,990 | 52 | 57 s |
+| `responder` | `EventualReclamation` | 171,990 | 52 | 65 s |
+| `responder` | `ReclamationByPoller` | 171,990 | 52 | 63 s |
+| `responder` | `EventualOutcome` | 171,990 | 52 | 76 s |
+| `responder` | `EventualRepair` | 171,990 | 52 | 56 s |
+| `responder` | `EventualTeardown` | 171,990 | 52 | 69 s |
+| `responder_endless` | `NonBlockingResponder` | 337,920 | 70 | 100 s |
+| `responder_endless` | `EventualReclamation` | 337,920 | 70 | 88 s |
+| `responder_endless` | `ReclamationByPoller` | 337,920 | 70 | 84 s |
+| `responder_endless` | `EventualOutcome` | 337,920 | 70 | 123 s |
+| `responder_endless` | `EventualRepair` | 337,920 | 70 | 72 s |
+| `responder_endless` | `EventualTeardown` | 337,920 | 70 | 99 s |
+| `tiny_ring` | `NonBlockingResponder` | 55,708 | 52 | 45 s |
+| `tiny_ring` | `EventualReclamation` | 55,708 | 52 | 62 s |
+| `tiny_ring` | `ReclamationByPoller` | 55,708 | 52 | 58 s |
+| `tiny_ring` | `EventualOutcome` | 55,708 | 52 | 69 s |
+| `tiny_ring` | `EventualRepair` | 55,708 | 52 | 53 s |
+| `tiny_ring` | `EventualTeardown` | 55,708 | 52 | 52 s |
+| `no_failures` | `EventualAnswer` | 4,406 | 52 | 48 s |
 
-TLC explored each of these instances completely. The other 41 checks must find a
-counterexample, and did: 32 for a missing mechanism, a weaker environment or a
-missing assumption, and 9 for situations that must be reachable.
+TLC explored each of these instances completely. The other 44 checks must find a
+counterexample, and did: 34 for a missing mechanism, a weaker environment or a
+missing assumption, and 10 for situations that must be reachable.
 
-A check needs up to 2.5 GB of memory in each of its two Java processes. With four
-checks at a time, a machine with 15 GB ran out of memory; the default is three.
+Each check runs two Java processes that may take up to 4 GB each. In a container
+with 15 GB, three checks beside a compiler ran out of memory, and the checks that
+were killed were reported as failed.
 
 ## Limits
 
@@ -251,7 +260,8 @@ checks at a time, a machine with 15 GB ran out of memory; the default is three.
   `send_slot_modes` and `send_slot_ah` are trusted to make each step look like
   one. The scan of `allocSendSlot` is one step.
 - **The code is not checked against the model.** The Zig unit tests check single
-  steps of it, such as the reclaim after a failed first ACK.
+  steps of it, such as the reclaim after a failed first ACK and the repair of the
+  send queue.
 - **Time has no length.** The model shows that a wait ends, not that it ends
   within 1 s, and says nothing about whether T4 is later than T3.
 - **Timestamps are tags.** They show which event a value came from, not how
@@ -265,5 +275,5 @@ checks at a time, a machine with 15 GB ran out of memory; the default is three.
 - **Not in the model:** receive slots and their reposting, malformed probes, the
   contents of an ACK other than its timestamps and address, sleeping and waking
   (see `cq_polling.qnt`), a failure of `ibv_dereg_mr`, the memory of a queue whose
-  QP could not be destroyed, a restart of the responder on the same queue, and
+  QP could not be destroyed, the state ERR of a QP, a restart of the responder on the same queue, and
   the removal of the device.

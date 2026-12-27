@@ -295,22 +295,94 @@ fn pollCqCompletions(queue: *types.UdQueue, cq: *c.ibv_cq_ex) usize {
     // Post the second ACKs only after the poll session has ended
     // (ibv_end_poll in the extended path), so no send is posted while the
     // provider is in the middle of iterating the CQ.
-    flushPendingSecondAcks(queue, &pending);
+    finishPoll(queue, &pending, Verbs);
     return n;
+}
+
+/// Do what a poll left behind. The send queue is repaired first: a second ACK
+/// posted before that would only be flushed.
+fn finishPoll(queue: *types.UdQueue, pending: *const PendingSecondAcks, comptime verbs: type) void {
+    if (pending.send_failed) repairSendQueue(queue, verbs);
+    flushPendingSecondAcks(queue, pending);
+}
+
+// ---------------------------------------------------------------------------
+// Send queue repair
+// ---------------------------------------------------------------------------
+
+/// The verbs repairSendQueue() calls; its tests pass a substitute.
+const Verbs = struct {
+    fn queryQp(qp: *c.ibv_qp, attr: *c.ibv_qp_attr, mask: c_int, init_attr: *c.ibv_qp_init_attr) c_int {
+        return c.ibv_query_qp(qp, attr, mask, init_attr);
+    }
+    fn modifyQp(qp: *c.ibv_qp, attr: *c.ibv_qp_attr, mask: c_int) c_int {
+        return c.ibv_modify_qp(qp, attr, mask);
+    }
+};
+
+/// Move the QP back to RTS if a failed send stopped its send queue.
+///
+/// A send that completes with an error can take a UD QP to the send queue
+/// error state (SQE). It still receives there, but every later send is
+/// flushed with an error until somebody moves the QP back, so without this
+/// the queue would stay mute for good. Receives, the QPN and the CQ are not
+/// touched. A send that fails before the repair completes with an error, too,
+/// which leads here again: so a failed repair, or a query that is ahead of
+/// the state change, is retried with the next send.
+///
+/// The transition names SQE as the current state because the driver may still
+/// believe that the QP is in RTS. The sender thread may post at the same time;
+/// verbs calls on one QP are thread-safe.
+///
+/// A QP in the error state (ERR) is not repaired: that needs a reset, which
+/// loses the posted receives. It is logged once.
+fn repairSendQueue(queue: *types.UdQueue, comptime verbs: type) void {
+    if (queue.qp_failed) return;
+
+    var attr = std.mem.zeroes(c.ibv_qp_attr);
+    var init_attr = std.mem.zeroes(c.ibv_qp_init_attr);
+    const query_ret = verbs.queryQp(queue.qp, &attr, c.IBV_QP_STATE, &init_attr);
+    if (query_ret != 0) {
+        log.debug("@{x} ibv_query_qp() failed with errno={d}", .{ @intFromPtr(queue), query_ret });
+        return;
+    }
+    if (attr.qp_state == c.IBV_QPS_ERR) {
+        queue.qp_failed = true;
+        log.warn("QP {d} is in the error state after a failed send; it stays unusable until the agent restarts", .{queue.qpn});
+        return;
+    }
+    if (attr.qp_state != c.IBV_QPS_SQE) return;
+
+    attr = std.mem.zeroes(c.ibv_qp_attr);
+    attr.qp_state = c.IBV_QPS_RTS;
+    attr.cur_qp_state = c.IBV_QPS_SQE;
+    const modify_ret = verbs.modifyQp(queue.qp, &attr, c.IBV_QP_STATE | c.IBV_QP_CUR_STATE);
+
+    // Log the 1st, 2nd, 4th, 8th, ... time: every send may fail.
+    queue.send_queue_repairs += 1;
+    if (std.math.isPowerOfTwo(queue.send_queue_repairs)) {
+        if (modify_ret == 0) {
+            log.warn("QP {d}: a failed send stopped the send queue; restarted it (attempt {d})", .{ queue.qpn, queue.send_queue_repairs });
+        } else {
+            log.warn("QP {d}: a failed send stopped the send queue; restarting it failed with errno={d} (attempt {d})", .{ queue.qpn, modify_ret, queue.send_queue_repairs });
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
 // Asynchronous ACK pairs
 // ---------------------------------------------------------------------------
 
-/// Second ACKs whose first ACK completed during one CQ poll, waiting to be
-/// posted once the poll ends. A slot has at most one WR in flight and its
+/// What one CQ poll leaves to do once it ends: the second ACKs whose first ACK
+/// completed, and a look at the QP if a send failed. A slot has at most one WR in flight and its
 /// second ACK is posted only by the flush, so a slot appears at most once
 /// and NUM_SEND_SLOTS entries always suffice.
 pub const PendingSecondAcks = struct {
     slots: [types.NUM_SEND_SLOTS]u32 = undefined,
     t4_ns: [types.NUM_SEND_SLOTS]u64 = undefined,
     len: usize = 0,
+    /// A send completed with an error (see repairSendQueue).
+    send_failed: bool = false,
 
     /// Queue slot's second ACK with T4 = t4_ns. Returns false when full,
     /// which the invariant above rules out; the caller then fails the pair.
@@ -585,6 +657,7 @@ pub fn processSendCompletion(queue: *types.UdQueue, cq: *c.ibv_cq_ex, pending: *
 /// mailbox invariant comment in types.zig.
 fn signalSendCompletion(queue: *types.UdQueue, wr_id: u64, timestamp_ns: u64, status: i32, pending: *PendingSecondAcks) void {
     const slot_index = types.wrIdSlot(wr_id);
+    if (status != 0) pending.send_failed = true;
     switch (queue.sendSlotMode(slot_index)) {
         .AsyncFirstAck => {
             if (status == 0 and pending.add(slot_index, timestamp_ns)) return;
@@ -741,6 +814,9 @@ fn testQueue() types.UdQueue {
     queue.send_slot_modes = @splat(std.atomic.Value(u8).init(@backingInt(types.SendSlotMode.Sync)));
     queue.send_slot_remote_qpn = @splat(0);
     queue.async_ack_failures = std.atomic.Value(u64).init(0);
+    queue.send_queue_repairs = 0;
+    queue.qp_failed = false;
+    queue.qpn = 7;
     queue.send_completion_wr_id = std.atomic.Value(u64).init(types.SEND_WR_ID_NONE);
     queue.send_completion_timestamp = std.atomic.Value(u64).init(0);
     queue.send_completion_status = std.atomic.Value(i32).init(0);
@@ -786,6 +862,8 @@ test "an errored first-ACK completion fails the pair and reclaims its slot" {
     try std.testing.expectEqual(types.SlotState.Free, slotState(&queue, slot));
     try std.testing.expectEqual(types.SendSlotMode.Sync, queue.sendSlotMode(slot));
     try std.testing.expectEqual(@as(u64, 1), queue.async_ack_failures.load(.monotonic));
+    // The poll ends with a look at the state of the QP.
+    try std.testing.expect(pending.send_failed);
     // Asynchronous pairs never touch the mailbox.
     try std.testing.expectEqual(types.SEND_WR_ID_NONE, queue.send_completion_wr_id.load(.acquire));
 }
@@ -805,7 +883,128 @@ test "a successful first-ACK completion queues the second ACK and keeps the slot
     try std.testing.expectEqual(types.SlotState.InUse, slotState(&queue, slot));
     try std.testing.expectEqual(@as(usize, 1), pending.len);
     try std.testing.expectEqual(slot, pending.slots[0]);
+    try std.testing.expect(!pending.send_failed);
     try std.testing.expectEqual(@as(u64, 0), queue.async_ack_failures.load(.monotonic));
+}
+
+/// A QP in a given state for repairSendQueue().
+const FakeVerbs = struct {
+    var state: c_uint = 0;
+    var query_ret: c_int = 0;
+    var modify_ret: c_int = 0;
+    var queries: usize = 0;
+    var modifies: usize = 0;
+
+    fn reset(qp_state: c_uint) void {
+        state = qp_state;
+        query_ret = 0;
+        modify_ret = 0;
+        queries = 0;
+        modifies = 0;
+    }
+
+    fn queryQp(_: *c.ibv_qp, attr: *c.ibv_qp_attr, mask: c_int, _: *c.ibv_qp_init_attr) c_int {
+        queries += 1;
+        if (query_ret != 0) return query_ret;
+        std.debug.assert(mask & c.IBV_QP_STATE != 0);
+        attr.qp_state = state;
+        return 0;
+    }
+
+    /// Accepts only the one transition the repair may ask for.
+    fn modifyQp(_: *c.ibv_qp, attr: *c.ibv_qp_attr, mask: c_int) c_int {
+        modifies += 1;
+        if (modify_ret != 0) return modify_ret;
+        if (mask != c.IBV_QP_STATE | c.IBV_QP_CUR_STATE or attr.cur_qp_state != state or
+            state != c.IBV_QPS_SQE or attr.qp_state != c.IBV_QPS_RTS) return 22;
+        state = attr.qp_state;
+        return 0;
+    }
+
+    /// The state in which the last send was posted.
+    var posted_in: ?c_uint = null;
+
+    fn postSend(_: [*c]c.ibv_qp, _: [*c]c.ibv_send_wr, _: [*c][*c]c.ibv_send_wr) callconv(.c) c_int {
+        posted_in = state;
+        return 0;
+    }
+};
+
+test "a failed send of a poll is repaired before the second ACKs are posted" {
+    std.testing.log_level = .err;
+    var queue = testQueue();
+    var ctx = std.mem.zeroes(c.ibv_context);
+    ctx.ops.post_send = FakeVerbs.postSend;
+    var qp = std.mem.zeroes(c.ibv_qp);
+    qp.context = &ctx;
+    queue.qp = &qp;
+    var mr = std.mem.zeroes(c.ibv_mr);
+    const bufs = try std.heap.page_allocator.alignedAlloc(u8, .fromByteUnits(types.PAGE_SIZE), types.NUM_SEND_SLOTS * types.SLOT_SIZE);
+    defer std.heap.page_allocator.free(bufs);
+    queue.send_bufs = .{ .buf = bufs.ptr, .mr = &mr, .num_slots = types.NUM_SEND_SLOTS, .size = bufs.len };
+
+    var ah = std.mem.zeroes(c.ibv_ah);
+    var pending = PendingSecondAcks{};
+    // Both first ACKs complete in one poll; the second of them fails.
+    for ([_]c_uint{ c.IBV_WC_SUCCESS, c.IBV_WC_LOC_QP_OP_ERR }) |status| {
+        const slot = queue.allocSendSlot() orelse return error.TestUnexpectedResult;
+        queue.setSendSlotMode(slot, .AsyncFirstAck);
+        if (status == c.IBV_WC_SUCCESS) queue.setSendSlotAh(slot, &ah);
+        var wc = std.mem.zeroes(c.ibv_wc);
+        wc.wr_id = types.sendWrId(slot);
+        wc.status = status;
+        dispatchClassicWc(&queue, &wc, &pending);
+    }
+    FakeVerbs.reset(c.IBV_QPS_SQE);
+    FakeVerbs.posted_in = null;
+    finishPoll(&queue, &pending, FakeVerbs);
+    try std.testing.expectEqual(@as(?c_uint, c.IBV_QPS_RTS), FakeVerbs.posted_in);
+
+    // Without a failed send, nobody asks for the state of the QP.
+    FakeVerbs.reset(c.IBV_QPS_RTS);
+    finishPoll(&queue, &PendingSecondAcks{}, FakeVerbs);
+    try std.testing.expectEqual(@as(usize, 0), FakeVerbs.queries);
+}
+
+test "repairSendQueue moves a QP from SQE to RTS, and again after a failed attempt" {
+    std.testing.log_level = .err;
+    var queue = testQueue();
+    var qp = std.mem.zeroes(c.ibv_qp);
+    queue.qp = &qp;
+
+    FakeVerbs.reset(c.IBV_QPS_SQE);
+    FakeVerbs.modify_ret = 5;
+    repairSendQueue(&queue, FakeVerbs);
+    try std.testing.expectEqual(@as(c_uint, c.IBV_QPS_SQE), FakeVerbs.state);
+
+    FakeVerbs.modify_ret = 0;
+    repairSendQueue(&queue, FakeVerbs);
+    try std.testing.expectEqual(@as(c_uint, c.IBV_QPS_RTS), FakeVerbs.state);
+    try std.testing.expectEqual(@as(u64, 2), queue.send_queue_repairs);
+}
+
+test "repairSendQueue leaves a QP alone that is not in SQE" {
+    std.testing.log_level = .err;
+    var queue = testQueue();
+    var qp = std.mem.zeroes(c.ibv_qp);
+    queue.qp = &qp;
+
+    // An error need not stop the send queue.
+    FakeVerbs.reset(c.IBV_QPS_RTS);
+    repairSendQueue(&queue, FakeVerbs);
+    // An unknown state is no reason to change it.
+    FakeVerbs.query_ret = 5;
+    repairSendQueue(&queue, FakeVerbs);
+    try std.testing.expectEqual(@as(usize, 2), FakeVerbs.queries);
+    try std.testing.expectEqual(@as(usize, 0), FakeVerbs.modifies);
+
+    // ERR is final: it is looked at once, although each send fails from now on.
+    FakeVerbs.reset(c.IBV_QPS_ERR);
+    repairSendQueue(&queue, FakeVerbs);
+    repairSendQueue(&queue, FakeVerbs);
+    try std.testing.expectEqual(@as(usize, 1), FakeVerbs.queries);
+    try std.testing.expectEqual(@as(usize, 0), FakeVerbs.modifies);
+    try std.testing.expectEqual(@as(u64, 0), queue.send_queue_repairs);
 }
 
 test "recvEvent maps the packet, GRH and completion onto the Go-facing event" {

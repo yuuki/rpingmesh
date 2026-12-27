@@ -69,6 +69,7 @@ module responder_ack {
     sq: List[Wr],                 // posted, not executed yet
     cq: List[Cqe],                // completions that the poller has not read
     qpAlive: bool,
+    sqStopped: bool,              // the QP is in the send queue error state (SQE)
     wire: Set[Sent],
     delivered: Set[(AckKind, ProbeId)], // reached the prober's RNIC
     // The queue, shared by the poller and the responder.
@@ -77,6 +78,7 @@ module responder_ack {
     poller: PollerAt,
     polled: int,                  // completions read in this poll
     pending: List[{ slot: SlotId, t4: int }], // PendingSecondAcks
+    sendFailed: bool,             // it has read an error in this poll
     releasing: SlotId,            // it is about to free this slot; 0 is none
     // Between the poller and the responder.
     ring: List[ProbeId],
@@ -87,6 +89,7 @@ module responder_ack {
     // The stopping goroutine.
     stop: StopAt,
     // For the properties.
+    repairFailed: bool,           // the last try to leave SQE failed
     arrived: Set[ProbeId],
     hist: ProbeId -> History,
   }
@@ -122,6 +125,7 @@ module responder_ack {
   const DROP_WHEN_FULL: bool     // a full event ring drops the event
   const JOIN_THREADS: bool       // both threads are gone before the QP goes
   const AHS_AFTER_QP: bool       // destroy the last AHs after the QP
+  const REPAIR: bool             // leave SQE after an error
   const KEEP_AHS: bool           // keep them if the QP could not be destroyed
   const AHS_AT_STOP: bool        // destroy the AHs of the slots still in use
   // The ways in which a slot is given back: "ah" (no AH), "post" (first ACK
@@ -169,13 +173,13 @@ module responder_ack {
 
   action init = all {
     s' = {
-      sq: List(), cq: List(), qpAlive: true, wire: Set(), delivered: Set(),
+      sq: List(), cq: List(), qpAlive: true, sqStopped: false, wire: Set(), delivered: Set(),
       slots: SLOTS.mapBy(_ => FREE_SLOT),
-      poller: Check, polled: 0, pending: List(), releasing: 0,
+      poller: Check, polled: 0, pending: List(), sendFailed: false, releasing: 0,
       ring: List(),
       responder: Ready, probe: 0, slot: 0,
       stop: NotStopping,
-      arrived: Set(), hist: PROBES.mapBy(_ => NEW),
+      repairFailed: false, arrived: Set(), hist: PROBES.mapBy(_ => NEW),
     }
   }
 
@@ -193,18 +197,22 @@ module responder_ack {
 
   // The RNIC executes the oldest WR: it reads the slot's buffer, sends the ACK
   // and adds a completion. A completion with an error does not tell whether
-  // the ACK was sent. One with success says nothing about its delivery.
-  action rnicSends(ok: bool, sent: bool, arrives: bool): bool = all {
+  // the ACK was sent. One with success says nothing about its delivery. An error
+  // can stop the send queue: every WR is then flushed, that is, it completes
+  // with an error and is not sent.
+  action rnicSends(ok: bool, sent: bool, arrives: bool, stops: bool): bool = all {
     s.qpAlive,
     s.sq.length() > 0,
     ok implies sent,
     FAILURES or ok,
     arrives implies sent,
     LOSSES or arrives == sent,
+    s.sqStopped implies not(sent) and stops,
+    stops implies not(ok),
     val w = s.sq.head()
     val x = s.slots.get(w.slot)
     val ack = { kind: w.kind, pkt: if (w.kind == First) x.first else x.second, ah: w.ah, probe: w.probe }
-    s' = { ...s, sq: s.sq.tail(), cq: s.cq.append({ recv: false, wr: w, ok: ok }),
+    s' = { ...s, sq: s.sq.tail(), cq: s.cq.append({ recv: false, wr: w, ok: ok }), sqStopped: stops,
       wire: if (sent) s.wire.union(Set(ack)) else s.wire,
       delivered: if (arrives) s.delivered.union(Set((w.kind, w.probe))) else s.delivered,
       hist: s.hist.setBy(w.probe, h =>
@@ -216,7 +224,8 @@ module responder_ack {
     nondet ok = oneOf(Set(true, false))
     nondet sent = oneOf(Set(true, false))
     nondet arrives = oneOf(Set(true, false))
-    rnicSends(ok, sent, arrives)
+    nondet stops = oneOf(Set(true, false))
+    rnicSends(ok, sent, arrives, stops)
   }
 
   // A finished probe is forgotten, so that a new one can take its name.
@@ -241,7 +250,8 @@ module responder_ack {
     val w = e.wr
     all {
       e.recv implies ringAccepts or DROP_WHEN_FULL,
-      val read = { ...s, cq: if (POLL_CONSUMES) s.cq.tail() else s.cq, poller: InPoll, polled: s.polled + 1 }
+      val read = { ...s, cq: if (POLL_CONSUMES) s.cq.tail() else s.cq, poller: InPoll, polled: s.polled + 1,
+        sendFailed: s.sendFailed or not(e.ok) }
       s' =
         if (e.recv) {
           if (ringAccepts) { ...read, ring: s.ring.append(w.probe) }
@@ -277,7 +287,21 @@ module responder_ack {
     s.poller == InPoll,
     s.releasing == 0,
     s.polled == POLL_BATCH or s.cq.length() == 0,
-    s' = { ...s, polled: 0, poller: if (s.pending.length() > 0) Flush else Check },
+    not(REPAIR and s.sendFailed),
+    s' = { ...s, polled: 0, sendFailed: false, poller: if (s.pending.length() > 0) Flush else Check },
+  }
+
+  // The same after an error: before anything else is posted, the poller looks at
+  // the state of the QP and moves it from SQE to RTS. Either call can fail.
+  action pollerRepairs(done: bool): bool = all {
+    REPAIR,
+    s.poller == InPoll,
+    s.releasing == 0,
+    s.sendFailed,
+    s.polled == POLL_BATCH or s.cq.length() == 0,
+    s.sqStopped or done,
+    s' = { ...s, polled: 0, sendFailed: false, poller: if (s.pending.length() > 0) Flush else Check,
+      sqStopped: s.sqStopped and not(done), repairFailed: not(done) },
   }
 
   // Post the second ACK of the next slot, with T4. Without an AH, or if
@@ -315,6 +339,8 @@ module responder_ack {
     pollerCleans,
     pollerFrees,
     pollerEndsPoll,
+    nondet done = oneOf(Set(true, false))
+    pollerRepairs(done),
     nondet accepted = oneOf(Set(true, false))
     pollerPostsSecond(accepted),
     pollerExits,
@@ -567,6 +593,15 @@ module responder_ack {
     }
   })
 
+  // A send queue that stopped is noticed: the error that tells the poller is in
+  // the CQ or was read in this poll, or the last repair failed. In that case
+  // the next send fails and leads to the next one.
+  val StoppedQueueNoticed: bool = (s.sqStopped and s.qpAlive) implies or {
+    s.sendFailed,
+    s.cq.select(e => not(e.ok)).length() > 0,
+    s.repairFailed,
+  }
+
   // The QP and the AHs go only when nobody uses them.
   val NoUseAfterDestroy: bool =
     Set(QpDestroyed, QpKept, Destroyed).contains(s.stop) implies (s.responder == Stopped and s.poller == Exited)
@@ -614,6 +649,11 @@ module responder_ack {
   // responder is stuck and the event ring is full.
   temporal ReclamationByPoller: bool = (PollerRuns and SendsComplete) implies PostedSlotsReturn
 
+  // A send queue that stopped runs again, or the attempt to restart it failed.
+  // The next failed send makes the next attempt.
+  temporal EventualRepair: bool = PollerRuns implies
+    always(s.sqStopped implies eventually(not(s.sqStopped) or s.repairFailed or stopSeen))
+
   // Every probe that arrives is answered, counted or dropped in the end.
   temporal EventualOutcome: bool =
     (PollerRuns and ResponderRuns and SendsComplete and DeadlinePasses) implies Finished
@@ -653,6 +693,8 @@ module responder_ack {
   val NeverAllAnswered: bool = not(PROBES.forall(p => s.hist.get(p).ok2 == 1))
   // The completion reports an error although the ACK was sent.
   val NeverSentButFailed: bool = PROBES.forall(p => s.hist.get(p).sent2 == s.hist.get(p).ok2)
+  // An error stops the send queue while a second ACK waits to be posted.
+  val NeverStopped: bool = not(s.sqStopped and s.pending.length() > 0)
   val NeverDestroyed: bool = s.stop != Destroyed
   // Not a property: a send completion says nothing about the delivery.
   val SuccessMeansDelivered: bool = PROBES.forall(p => and {
@@ -670,7 +712,7 @@ module responder {
     SECOND_AFTER_FIRST = true, CHECK_STATUS = true, STAMP_T4 = true, T4_PER_SLOT = true,
     KEEP_SLOT = true, PUBLISH_FIRST = true, FREE_LAST = true, ASYNC = true,
     BOUNDED_WAIT = true, STOP_ENDS_WAIT = true, DROP_WHEN_FULL = true, JOIN_THREADS = true,
-    AHS_AFTER_QP = true, KEEP_AHS = true, AHS_AT_STOP = true,
+    AHS_AFTER_QP = true, KEEP_AHS = true, AHS_AT_STOP = true, REPAIR = true,
     RELEASES = Set("ah", "post", "first", "flush", "second")).*
 }
 
@@ -681,7 +723,7 @@ module responder_endless {
     SECOND_AFTER_FIRST = true, CHECK_STATUS = true, STAMP_T4 = true, T4_PER_SLOT = true,
     KEEP_SLOT = true, PUBLISH_FIRST = true, FREE_LAST = true, ASYNC = true,
     BOUNDED_WAIT = true, STOP_ENDS_WAIT = true, DROP_WHEN_FULL = true, JOIN_THREADS = true,
-    AHS_AFTER_QP = true, KEEP_AHS = true, AHS_AT_STOP = true,
+    AHS_AFTER_QP = true, KEEP_AHS = true, AHS_AT_STOP = true, REPAIR = true,
     RELEASES = Set("ah", "post", "first", "flush", "second")).*
 }
 
@@ -692,7 +734,7 @@ module tiny_ring {
     SECOND_AFTER_FIRST = true, CHECK_STATUS = true, STAMP_T4 = true, T4_PER_SLOT = true,
     KEEP_SLOT = true, PUBLISH_FIRST = true, FREE_LAST = true, ASYNC = true,
     BOUNDED_WAIT = true, STOP_ENDS_WAIT = true, DROP_WHEN_FULL = true, JOIN_THREADS = true,
-    AHS_AFTER_QP = true, KEEP_AHS = true, AHS_AT_STOP = true,
+    AHS_AFTER_QP = true, KEEP_AHS = true, AHS_AT_STOP = true, REPAIR = true,
     RELEASES = Set("ah", "post", "first", "flush", "second")).*
 }
 
@@ -703,7 +745,7 @@ module no_failures {
     SECOND_AFTER_FIRST = true, CHECK_STATUS = true, STAMP_T4 = true, T4_PER_SLOT = true,
     KEEP_SLOT = true, PUBLISH_FIRST = true, FREE_LAST = true, ASYNC = true,
     BOUNDED_WAIT = true, STOP_ENDS_WAIT = true, DROP_WHEN_FULL = true, JOIN_THREADS = true,
-    AHS_AFTER_QP = true, KEEP_AHS = true, AHS_AT_STOP = true,
+    AHS_AFTER_QP = true, KEEP_AHS = true, AHS_AT_STOP = true, REPAIR = true,
     RELEASES = Set("ah", "post", "first", "flush", "second")).*
 }
 
@@ -714,7 +756,7 @@ module lossy_network {
     SECOND_AFTER_FIRST = true, CHECK_STATUS = true, STAMP_T4 = true, T4_PER_SLOT = true,
     KEEP_SLOT = true, PUBLISH_FIRST = true, FREE_LAST = true, ASYNC = true,
     BOUNDED_WAIT = true, STOP_ENDS_WAIT = true, DROP_WHEN_FULL = true, JOIN_THREADS = true,
-    AHS_AFTER_QP = true, KEEP_AHS = true, AHS_AT_STOP = true,
+    AHS_AFTER_QP = true, KEEP_AHS = true, AHS_AT_STOP = true, REPAIR = true,
     RELEASES = Set("ah", "post", "first", "flush", "second")).*
 }
 
@@ -726,7 +768,7 @@ module repeated_completions {
     SECOND_AFTER_FIRST = true, CHECK_STATUS = true, STAMP_T4 = true, T4_PER_SLOT = true,
     KEEP_SLOT = true, PUBLISH_FIRST = true, FREE_LAST = true, ASYNC = true,
     BOUNDED_WAIT = true, STOP_ENDS_WAIT = true, DROP_WHEN_FULL = true, JOIN_THREADS = true,
-    AHS_AFTER_QP = true, KEEP_AHS = true, AHS_AT_STOP = true,
+    AHS_AFTER_QP = true, KEEP_AHS = true, AHS_AT_STOP = true, REPAIR = true,
     RELEASES = Set("ah", "post", "first", "flush", "second")).*
 }
 
@@ -739,7 +781,7 @@ module eager_second {
     SECOND_AFTER_FIRST = false, CHECK_STATUS = true, STAMP_T4 = true, T4_PER_SLOT = true,
     KEEP_SLOT = true, PUBLISH_FIRST = true, FREE_LAST = true, ASYNC = true,
     BOUNDED_WAIT = true, STOP_ENDS_WAIT = true, DROP_WHEN_FULL = true, JOIN_THREADS = true,
-    AHS_AFTER_QP = true, KEEP_AHS = true, AHS_AT_STOP = true,
+    AHS_AFTER_QP = true, KEEP_AHS = true, AHS_AT_STOP = true, REPAIR = true,
     RELEASES = Set("ah", "post", "first", "flush", "second")).*
 }
 
@@ -750,7 +792,7 @@ module unchecked_status {
     SECOND_AFTER_FIRST = true, CHECK_STATUS = false, STAMP_T4 = true, T4_PER_SLOT = true,
     KEEP_SLOT = true, PUBLISH_FIRST = true, FREE_LAST = true, ASYNC = true,
     BOUNDED_WAIT = true, STOP_ENDS_WAIT = true, DROP_WHEN_FULL = true, JOIN_THREADS = true,
-    AHS_AFTER_QP = true, KEEP_AHS = true, AHS_AT_STOP = true,
+    AHS_AFTER_QP = true, KEEP_AHS = true, AHS_AT_STOP = true, REPAIR = true,
     RELEASES = Set("ah", "post", "first", "flush", "second")).*
 }
 
@@ -761,7 +803,7 @@ module unstamped_t4 {
     SECOND_AFTER_FIRST = true, CHECK_STATUS = true, STAMP_T4 = false, T4_PER_SLOT = true,
     KEEP_SLOT = true, PUBLISH_FIRST = true, FREE_LAST = true, ASYNC = true,
     BOUNDED_WAIT = true, STOP_ENDS_WAIT = true, DROP_WHEN_FULL = true, JOIN_THREADS = true,
-    AHS_AFTER_QP = true, KEEP_AHS = true, AHS_AT_STOP = true,
+    AHS_AFTER_QP = true, KEEP_AHS = true, AHS_AT_STOP = true, REPAIR = true,
     RELEASES = Set("ah", "post", "first", "flush", "second")).*
 }
 
@@ -772,7 +814,7 @@ module shared_t4 {
     SECOND_AFTER_FIRST = true, CHECK_STATUS = true, STAMP_T4 = true, T4_PER_SLOT = false,
     KEEP_SLOT = true, PUBLISH_FIRST = true, FREE_LAST = true, ASYNC = true,
     BOUNDED_WAIT = true, STOP_ENDS_WAIT = true, DROP_WHEN_FULL = true, JOIN_THREADS = true,
-    AHS_AFTER_QP = true, KEEP_AHS = true, AHS_AT_STOP = true,
+    AHS_AFTER_QP = true, KEEP_AHS = true, AHS_AT_STOP = true, REPAIR = true,
     RELEASES = Set("ah", "post", "first", "flush", "second")).*
 }
 
@@ -783,7 +825,7 @@ module early_release {
     SECOND_AFTER_FIRST = true, CHECK_STATUS = true, STAMP_T4 = true, T4_PER_SLOT = true,
     KEEP_SLOT = false, PUBLISH_FIRST = true, FREE_LAST = true, ASYNC = true,
     BOUNDED_WAIT = true, STOP_ENDS_WAIT = true, DROP_WHEN_FULL = true, JOIN_THREADS = true,
-    AHS_AFTER_QP = true, KEEP_AHS = true, AHS_AT_STOP = true,
+    AHS_AFTER_QP = true, KEEP_AHS = true, AHS_AT_STOP = true, REPAIR = true,
     RELEASES = Set("ah", "post", "first", "flush", "second")).*
 }
 
@@ -794,7 +836,7 @@ module late_mode {
     SECOND_AFTER_FIRST = true, CHECK_STATUS = true, STAMP_T4 = true, T4_PER_SLOT = true,
     KEEP_SLOT = true, PUBLISH_FIRST = false, FREE_LAST = true, ASYNC = true,
     BOUNDED_WAIT = true, STOP_ENDS_WAIT = true, DROP_WHEN_FULL = true, JOIN_THREADS = true,
-    AHS_AFTER_QP = true, KEEP_AHS = true, AHS_AT_STOP = true,
+    AHS_AFTER_QP = true, KEEP_AHS = true, AHS_AT_STOP = true, REPAIR = true,
     RELEASES = Set("ah", "post", "first", "flush", "second")).*
 }
 
@@ -805,7 +847,7 @@ module free_before_clean {
     SECOND_AFTER_FIRST = true, CHECK_STATUS = true, STAMP_T4 = true, T4_PER_SLOT = true,
     KEEP_SLOT = true, PUBLISH_FIRST = true, FREE_LAST = false, ASYNC = true,
     BOUNDED_WAIT = true, STOP_ENDS_WAIT = true, DROP_WHEN_FULL = true, JOIN_THREADS = true,
-    AHS_AFTER_QP = true, KEEP_AHS = true, AHS_AT_STOP = true,
+    AHS_AFTER_QP = true, KEEP_AHS = true, AHS_AT_STOP = true, REPAIR = true,
     RELEASES = Set("ah", "post", "first", "flush", "second")).*
 }
 
@@ -816,7 +858,7 @@ module sync_wait {
     SECOND_AFTER_FIRST = true, CHECK_STATUS = true, STAMP_T4 = true, T4_PER_SLOT = true,
     KEEP_SLOT = true, PUBLISH_FIRST = true, FREE_LAST = true, ASYNC = false,
     BOUNDED_WAIT = true, STOP_ENDS_WAIT = true, DROP_WHEN_FULL = true, JOIN_THREADS = true,
-    AHS_AFTER_QP = true, KEEP_AHS = true, AHS_AT_STOP = true,
+    AHS_AFTER_QP = true, KEEP_AHS = true, AHS_AT_STOP = true, REPAIR = true,
     RELEASES = Set("ah", "post", "first", "flush", "second")).*
 }
 
@@ -827,7 +869,7 @@ module endless_wait {
     SECOND_AFTER_FIRST = true, CHECK_STATUS = true, STAMP_T4 = true, T4_PER_SLOT = true,
     KEEP_SLOT = true, PUBLISH_FIRST = true, FREE_LAST = true, ASYNC = true,
     BOUNDED_WAIT = false, STOP_ENDS_WAIT = true, DROP_WHEN_FULL = true, JOIN_THREADS = true,
-    AHS_AFTER_QP = true, KEEP_AHS = true, AHS_AT_STOP = true,
+    AHS_AFTER_QP = true, KEEP_AHS = true, AHS_AT_STOP = true, REPAIR = true,
     RELEASES = Set("ah", "post", "first", "flush", "second")).*
 }
 
@@ -838,7 +880,7 @@ module deaf_wait {
     SECOND_AFTER_FIRST = true, CHECK_STATUS = true, STAMP_T4 = true, T4_PER_SLOT = true,
     KEEP_SLOT = true, PUBLISH_FIRST = true, FREE_LAST = true, ASYNC = true,
     BOUNDED_WAIT = true, STOP_ENDS_WAIT = false, DROP_WHEN_FULL = true, JOIN_THREADS = true,
-    AHS_AFTER_QP = true, KEEP_AHS = true, AHS_AT_STOP = true,
+    AHS_AFTER_QP = true, KEEP_AHS = true, AHS_AT_STOP = true, REPAIR = true,
     RELEASES = Set("ah", "post", "first", "flush", "second")).*
 }
 
@@ -849,7 +891,7 @@ module blocking_ring {
     SECOND_AFTER_FIRST = true, CHECK_STATUS = true, STAMP_T4 = true, T4_PER_SLOT = true,
     KEEP_SLOT = true, PUBLISH_FIRST = true, FREE_LAST = true, ASYNC = true,
     BOUNDED_WAIT = true, STOP_ENDS_WAIT = true, DROP_WHEN_FULL = false, JOIN_THREADS = true,
-    AHS_AFTER_QP = true, KEEP_AHS = true, AHS_AT_STOP = true,
+    AHS_AFTER_QP = true, KEEP_AHS = true, AHS_AT_STOP = true, REPAIR = true,
     RELEASES = Set("ah", "post", "first", "flush", "second")).*
 }
 
@@ -860,7 +902,7 @@ module no_join {
     SECOND_AFTER_FIRST = true, CHECK_STATUS = true, STAMP_T4 = true, T4_PER_SLOT = true,
     KEEP_SLOT = true, PUBLISH_FIRST = true, FREE_LAST = true, ASYNC = true,
     BOUNDED_WAIT = true, STOP_ENDS_WAIT = true, DROP_WHEN_FULL = true, JOIN_THREADS = false,
-    AHS_AFTER_QP = true, KEEP_AHS = true, AHS_AT_STOP = true,
+    AHS_AFTER_QP = true, KEEP_AHS = true, AHS_AT_STOP = true, REPAIR = true,
     RELEASES = Set("ah", "post", "first", "flush", "second")).*
 }
 
@@ -871,7 +913,7 @@ module ahs_before_qp {
     SECOND_AFTER_FIRST = true, CHECK_STATUS = true, STAMP_T4 = true, T4_PER_SLOT = true,
     KEEP_SLOT = true, PUBLISH_FIRST = true, FREE_LAST = true, ASYNC = true,
     BOUNDED_WAIT = true, STOP_ENDS_WAIT = true, DROP_WHEN_FULL = true, JOIN_THREADS = true,
-    AHS_AFTER_QP = false, KEEP_AHS = true, AHS_AT_STOP = true,
+    AHS_AFTER_QP = false, KEEP_AHS = true, AHS_AT_STOP = true, REPAIR = true,
     RELEASES = Set("ah", "post", "first", "flush", "second")).*
 }
 
@@ -882,7 +924,7 @@ module ahs_despite_qp {
     SECOND_AFTER_FIRST = true, CHECK_STATUS = true, STAMP_T4 = true, T4_PER_SLOT = true,
     KEEP_SLOT = true, PUBLISH_FIRST = true, FREE_LAST = true, ASYNC = true,
     BOUNDED_WAIT = true, STOP_ENDS_WAIT = true, DROP_WHEN_FULL = true, JOIN_THREADS = true,
-    AHS_AFTER_QP = true, KEEP_AHS = false, AHS_AT_STOP = true,
+    AHS_AFTER_QP = true, KEEP_AHS = false, AHS_AT_STOP = true, REPAIR = true,
     RELEASES = Set("ah", "post", "first", "flush", "second")).*
 }
 
@@ -893,7 +935,18 @@ module ahs_left {
     SECOND_AFTER_FIRST = true, CHECK_STATUS = true, STAMP_T4 = true, T4_PER_SLOT = true,
     KEEP_SLOT = true, PUBLISH_FIRST = true, FREE_LAST = true, ASYNC = true,
     BOUNDED_WAIT = true, STOP_ENDS_WAIT = true, DROP_WHEN_FULL = true, JOIN_THREADS = true,
-    AHS_AFTER_QP = true, KEEP_AHS = true, AHS_AT_STOP = false,
+    AHS_AFTER_QP = true, KEEP_AHS = true, AHS_AT_STOP = false, REPAIR = true,
+    RELEASES = Set("ah", "post", "first", "flush", "second")).*
+}
+
+// Leave the send queue stopped.
+module no_repair {
+  import responder_ack(PROBES = Set(1, 2), SLOTS = Set(1, 2), RING_CAPACITY = 2, POLL_BATCH = 2,
+    RECYCLE = false, FAILURES = true, LOSSES = false, POLL_CONSUMES = true,
+    SECOND_AFTER_FIRST = true, CHECK_STATUS = true, STAMP_T4 = true, T4_PER_SLOT = true,
+    KEEP_SLOT = true, PUBLISH_FIRST = true, FREE_LAST = true, ASYNC = true,
+    BOUNDED_WAIT = true, STOP_ENDS_WAIT = true, DROP_WHEN_FULL = true, JOIN_THREADS = true,
+    AHS_AFTER_QP = true, KEEP_AHS = true, AHS_AT_STOP = true, REPAIR = false,
     RELEASES = Set("ah", "post", "first", "flush", "second")).*
 }
 
@@ -904,7 +957,7 @@ module leak_without_ah {
     SECOND_AFTER_FIRST = true, CHECK_STATUS = true, STAMP_T4 = true, T4_PER_SLOT = true,
     KEEP_SLOT = true, PUBLISH_FIRST = true, FREE_LAST = true, ASYNC = true,
     BOUNDED_WAIT = true, STOP_ENDS_WAIT = true, DROP_WHEN_FULL = true, JOIN_THREADS = true,
-    AHS_AFTER_QP = true, KEEP_AHS = true, AHS_AT_STOP = true,
+    AHS_AFTER_QP = true, KEEP_AHS = true, AHS_AT_STOP = true, REPAIR = true,
     RELEASES = Set("post", "first", "flush", "second")).*
 }
 
@@ -915,7 +968,7 @@ module leak_rejected_first {
     SECOND_AFTER_FIRST = true, CHECK_STATUS = true, STAMP_T4 = true, T4_PER_SLOT = true,
     KEEP_SLOT = true, PUBLISH_FIRST = true, FREE_LAST = true, ASYNC = true,
     BOUNDED_WAIT = true, STOP_ENDS_WAIT = true, DROP_WHEN_FULL = true, JOIN_THREADS = true,
-    AHS_AFTER_QP = true, KEEP_AHS = true, AHS_AT_STOP = true,
+    AHS_AFTER_QP = true, KEEP_AHS = true, AHS_AT_STOP = true, REPAIR = true,
     RELEASES = Set("ah", "first", "flush", "second")).*
 }
 
@@ -926,7 +979,7 @@ module leak_failed_first {
     SECOND_AFTER_FIRST = true, CHECK_STATUS = true, STAMP_T4 = true, T4_PER_SLOT = true,
     KEEP_SLOT = true, PUBLISH_FIRST = true, FREE_LAST = true, ASYNC = true,
     BOUNDED_WAIT = true, STOP_ENDS_WAIT = true, DROP_WHEN_FULL = true, JOIN_THREADS = true,
-    AHS_AFTER_QP = true, KEEP_AHS = true, AHS_AT_STOP = true,
+    AHS_AFTER_QP = true, KEEP_AHS = true, AHS_AT_STOP = true, REPAIR = true,
     RELEASES = Set("ah", "post", "flush", "second")).*
 }
 
@@ -937,7 +990,7 @@ module leak_rejected_second {
     SECOND_AFTER_FIRST = true, CHECK_STATUS = true, STAMP_T4 = true, T4_PER_SLOT = true,
     KEEP_SLOT = true, PUBLISH_FIRST = true, FREE_LAST = true, ASYNC = true,
     BOUNDED_WAIT = true, STOP_ENDS_WAIT = true, DROP_WHEN_FULL = true, JOIN_THREADS = true,
-    AHS_AFTER_QP = true, KEEP_AHS = true, AHS_AT_STOP = true,
+    AHS_AFTER_QP = true, KEEP_AHS = true, AHS_AT_STOP = true, REPAIR = true,
     RELEASES = Set("ah", "post", "first", "second")).*
 }
 
@@ -948,6 +1001,6 @@ module leak_finished_pair {
     SECOND_AFTER_FIRST = true, CHECK_STATUS = true, STAMP_T4 = true, T4_PER_SLOT = true,
     KEEP_SLOT = true, PUBLISH_FIRST = true, FREE_LAST = true, ASYNC = true,
     BOUNDED_WAIT = true, STOP_ENDS_WAIT = true, DROP_WHEN_FULL = true, JOIN_THREADS = true,
-    AHS_AFTER_QP = true, KEEP_AHS = true, AHS_AT_STOP = true,
+    AHS_AFTER_QP = true, KEEP_AHS = true, AHS_AT_STOP = true, REPAIR = true,
     RELEASES = Set("ah", "post", "first", "flush")).*
 }

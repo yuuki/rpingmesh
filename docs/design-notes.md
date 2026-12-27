@@ -6,10 +6,11 @@
 
 All libibverbs calls, CQ polling, buffer management, and probe serialization
 are in Zig. The data path therefore runs on its own threads, outside the Go
-scheduler and garbage collector, and Zig checks struct layout and alignment at
-compile time. C bindings are generated from `zig/src/c.h` by the build's
-TranslateC step. The library is built as `zig/zig-out/lib/librdmabridge.a` and
-linked into the agent through Cgo.
+scheduler and garbage collector. C bindings are generated from `zig/src/c.h`
+by the build's TranslateC step. The structs shared with Go are defined only in
+`zig/include/rdma_bridge.h`: Zig uses the translated types and Go reads the
+header through Cgo, so their layouts cannot differ. The library is built as
+`zig/zig-out/lib/librdmabridge.a` and linked into the agent through Cgo.
 
 ## Event delivery through an SPSC ring
 

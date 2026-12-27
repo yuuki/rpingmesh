@@ -2,7 +2,8 @@
  * rdma_bridge.h - C-ABI interface between Go (Cgo) and Zig RDMA library
  *
  * This header is the single source of truth for the Zig-Go RDMA interface.
- * The Zig library implements these functions as `export fn`.
+ * The Zig library implements these functions as `export fn` and uses the
+ * structs below as translated by TranslateC (zig/src/c.h).
  * The Go bridge (rdmabridge/bridge.go) calls them via Cgo.
  *
  * ABI safety rules:
@@ -124,7 +125,8 @@ typedef struct {
     uint8_t    is_ack;           /* 0 = probe, 1 = ACK */
     uint8_t    ack_type;         /* 1 = first ACK, 2 = second ACK */
     uint8_t    flags;            /* Reserved for future use */
-    uint8_t    _pad;             /* Explicit padding for alignment */
+    uint8_t    _pad;             /* Explicit padding; the compiler adds 4 more
+                                    bytes to align timestamp_ns to 8 */
     uint64_t   timestamp_ns;     /* HW or SW timestamp of this completion (ns) */
     rdma_gid_t source_gid;      /* Source GID parsed from GRH (16 bytes binary) */
     uint32_t   source_qpn;      /* Source QPN from work completion */
@@ -140,22 +142,15 @@ typedef struct {
  * Returned by rdma_send_probe(). Contains the T1 (post time) and T2
  * (send completion time) timestamps, plus an error indicator.
  *
- * Size: 24 bytes (8 + 8 + 4 + 4 explicit padding).
- * The Zig extern struct (t1_ns u64 + t2_ns u64 + err i32) is 20 bytes of
- * fields but Zig pads the extern struct to 24 bytes to satisfy the 8-byte
- * alignment of the u64 members. The C struct must match: without an explicit
- * _pad field the C compiler also pads to 24 bytes implicitly, but the
- * explicit field makes the intent clear and prevents accidental shrinkage.
- * On x86-64 Linux SysV ABI a struct > 16 bytes is returned via a hidden
- * pointer, so both sides must agree on sizeof. Verified by the Zig test:
- *   try std.testing.expectEqual(@as(usize, 24), @sizeOf(SendResult));
+ * Size: 24 bytes (8 + 8 + 4 + 4 explicit padding). Without _pad the compiler
+ * would add the same 4 bytes, because of the 8-byte alignment of the uint64_t
+ * members; the explicit field makes them visible.
  */
 typedef struct {
     uint64_t t1_ns;              /* T1: time just before posting the send (ns) */
     uint64_t t2_ns;              /* T2: send completion timestamp from CQ (ns) */
-    int32_t  error;              /* 0 = success, nonzero = error code */
-    uint32_t _pad;               /* Explicit trailing padding to reach 24 bytes,
-                                  * matching Zig extern struct alignment. */
+    int32_t  error;              /* 0 = success, negative = error code */
+    uint32_t _pad;               /* Explicit trailing padding to reach 24 bytes */
 } rdma_send_result_t;
 
 /* =========================================================================

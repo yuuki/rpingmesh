@@ -19,28 +19,15 @@ const ProbePacket = wire.ProbePacket;
 // Result types
 // ---------------------------------------------------------------------------
 
-/// Result of a synchronous probe send operation.
-///
-/// Matches the rdma_send_result_t struct in the C header.
-pub const SendResult = extern struct {
-    /// T1: time just before posting the send (nanoseconds).
-    t1_ns: u64,
-
-    /// T2: send completion timestamp from CQ (nanoseconds).
-    t2_ns: u64,
-
-    /// 0 on success, negative error code on failure.
-    err: i32,
-};
+/// Result of a synchronous probe send operation (rdma_send_result_t in
+/// rdma_bridge.h). Its fields have default values, so the compiler accepts a
+/// literal that forgets one: set every field.
+pub const SendResult = c.rdma_send_result_t;
 
 /// Return code of sendAckPair / rdma_send_ack_pair when every send slot is
 /// held by an in-flight send. The caller may retry once a completion has
 /// returned a slot.
 pub const ACK_PAIR_NO_FREE_SLOT: i32 = c.RDMA_ACK_PAIR_NO_FREE_SLOT;
-
-comptime {
-    if (@sizeOf(SendResult) != @sizeOf(c.rdma_send_result_t)) @compileError("SendResult must match rdma_send_result_t");
-}
 
 /// Errors that can occur during packet operations.
 pub const PacketError = error{
@@ -217,9 +204,9 @@ pub fn sendProbe(
     // T1: just before posting the send.
     const t1_ns = types.monotonicNs();
     const t2_ns = sendPacketSync(queue, target_gid, flow_label, target_qpn, &pkt, timeout_ms) catch {
-        return SendResult{ .t1_ns = t1_ns, .t2_ns = 0, .err = -1 };
+        return SendResult{ .t1_ns = t1_ns, .t2_ns = 0, .@"error" = -1, ._pad = 0 };
     };
-    return SendResult{ .t1_ns = t1_ns, .t2_ns = t2_ns, .err = 0 };
+    return SendResult{ .t1_ns = t1_ns, .t2_ns = t2_ns, .@"error" = 0, ._pad = 0 };
 }
 
 // ---------------------------------------------------------------------------
@@ -307,11 +294,11 @@ export fn rdma_send_probe(
 ) SendResult {
     const queue = queue_ptr orelse {
         types.setLastError("null queue pointer");
-        return SendResult{ .t1_ns = 0, .t2_ns = 0, .err = -1 };
+        return SendResult{ .t1_ns = 0, .t2_ns = 0, .@"error" = -1, ._pad = 0 };
     };
     const gid = target_gid orelse {
         types.setLastError("null target_gid pointer");
-        return SendResult{ .t1_ns = 0, .t2_ns = 0, .err = -1 };
+        return SendResult{ .t1_ns = 0, .t2_ns = 0, .@"error" = -1, ._pad = 0 };
     };
 
     return sendProbe(queue, gid.*, target_qpn, sequence_num, flow_label, timeout_ms);
@@ -359,11 +346,6 @@ export fn rdma_queue_async_ack_failures(queue_ptr: ?*types.UdQueue) u64 {
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
-
-test "SendResult size matches C ABI" {
-    // rdma_send_result_t: uint64_t t1_ns + uint64_t t2_ns + int32_t error + 4 bytes padding = 24 bytes
-    try std.testing.expectEqual(@as(usize, 24), @sizeOf(SendResult));
-}
 
 test "stageAckPair stages both ACKs and the CQ poller's T4 stamp completes the second" {
     const cq = @import("cq.zig");

@@ -23,86 +23,13 @@ const c = @import("c");
 const last_error = @import("last_error.zig");
 
 // ---------------------------------------------------------------------------
-// CompletionEvent - matches rdma_completion_event_t in rdma_bridge.h
+// CompletionEvent
 // ---------------------------------------------------------------------------
 
-/// A completion event delivered from the CQ poller to Go via the ring buffer.
-///
-/// This struct must be layout-compatible with rdma_completion_event_t in the
-/// C header. Fields use fixed-width integer types and explicit padding to
-/// ensure identical memory layout across Zig, C, and Go.
-pub const CompletionEvent = extern struct {
-    /// Probe sequence number used to correlate probes with ACKs.
-    sequence_num: u64,
-
-    /// T1 timestamp from probe payload (big-endian decoded).
-    t1: u64,
-
-    /// T3 timestamp from probe payload.
-    t3: u64,
-
-    /// T4 timestamp from probe payload.
-    t4: u64,
-
-    /// 0 = probe, 1 = ACK.
-    is_ack: u8,
-
-    /// ACK type: 1 = first ACK, 2 = second ACK.
-    ack_type: u8,
-
-    /// Reserved flags for future use.
-    flags: u8,
-
-    /// Explicit padding for 8-byte alignment of timestamp_ns.
-    _pad: u8 = 0,
-
-    /// Hardware or software timestamp of this completion in nanoseconds.
-    timestamp_ns: u64,
-
-    /// Source GID parsed from the GRH (16 bytes, binary).
-    source_gid: [16]u8,
-
-    /// Source Queue Pair Number from the work completion.
-    source_qpn: u32,
-
-    /// Flow label from the GRH IPv6 header.
-    flow_label: u32,
-
-    /// Completion status: 0 = success, nonzero = RDMA error code.
-    status: i32,
-
-    /// 0 = receive completion, 1 = send completion.
-    is_send: u8,
-
-    /// Explicit padding to maintain struct alignment.
-    _pad2: [3]u8 = [_]u8{ 0, 0, 0 },
-};
-
-// Compile-time verification that CompletionEvent matches the C struct size.
-//
-// Layout with C ABI alignment rules:
-//   offset  0: sequence_num (u64, 8 bytes)
-//   offset  8: t1 (u64, 8 bytes)
-//   offset 16: t3 (u64, 8 bytes)
-//   offset 24: t4 (u64, 8 bytes)
-//   offset 32: is_ack, ack_type, flags, _pad (4 x u8, 4 bytes)
-//   offset 36: [4 bytes implicit padding for u64 alignment]
-//   offset 40: timestamp_ns (u64, 8 bytes)
-//   offset 48: source_gid ([16]u8, 16 bytes)
-//   offset 64: source_qpn (u32, 4 bytes)
-//   offset 68: flow_label (u32, 4 bytes)
-//   offset 72: status (i32, 4 bytes)
-//   offset 76: is_send (u8, 1 byte)
-//   offset 77: _pad2 ([3]u8, 3 bytes)
-//   Total: 80 bytes (already 8-byte aligned, no trailing padding)
-comptime {
-    if (@sizeOf(CompletionEvent) != 80) {
-        @compileError("CompletionEvent size mismatch: expected 80 bytes for C ABI compatibility");
-    }
-    if (@sizeOf(CompletionEvent) != @sizeOf(c.rdma_completion_event_t)) {
-        @compileError("CompletionEvent must match rdma_completion_event_t");
-    }
-}
+/// A completion event delivered from the CQ poller to Go via the ring buffer
+/// (rdma_completion_event_t in rdma_bridge.h). Its fields have default values,
+/// so the compiler accepts a literal that forgets one: set every field.
+pub const CompletionEvent = c.rdma_completion_event_t;
 
 // ---------------------------------------------------------------------------
 // Cache line alignment
@@ -415,12 +342,6 @@ export fn rdma_event_ring_notify_fd(ring_ptr: ?*EventRing) i32 {
 // Tests
 // ---------------------------------------------------------------------------
 
-test "CompletionEvent size matches C ABI" {
-    // 80 bytes: includes 4 bytes implicit padding between _pad and timestamp_ns
-    // due to u64 alignment requirement in C ABI (extern struct).
-    try std.testing.expectEqual(@as(usize, 80), @sizeOf(CompletionEvent));
-}
-
 test "CacheLinePaddedAtomic is exactly one cache line" {
     try std.testing.expectEqual(@as(usize, 64), @sizeOf(CacheLinePaddedAtomic));
 }
@@ -590,7 +511,7 @@ test "EventRing source_gid preserved through push/poll" {
     defer r.destroy();
 
     var event = std.mem.zeroes(CompletionEvent);
-    event.source_gid = [16]u8{
+    event.source_gid.raw = [16]u8{
         0xfe, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
         0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
     };
@@ -602,7 +523,7 @@ test "EventRing source_gid preserved through push/poll" {
     var out: [1]CompletionEvent = undefined;
     const count = r.poll(&out, 1);
     try std.testing.expectEqual(@as(i32, 1), count);
-    try std.testing.expectEqualSlices(u8, &event.source_gid, &out[0].source_gid);
+    try std.testing.expectEqualSlices(u8, &event.source_gid.raw, &out[0].source_gid.raw);
     try std.testing.expectEqual(@as(u32, 12345), out[0].source_qpn);
     try std.testing.expectEqual(@as(u32, 0xABCDE), out[0].flow_label);
 }

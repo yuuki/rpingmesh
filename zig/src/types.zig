@@ -1,8 +1,8 @@
 // types.zig - Core types shared across all Zig modules for the RDMA bridge library.
 //
 // This module defines the fundamental data structures, constants, and helper
-// functions used throughout the Zig RDMA implementation. All types are designed
-// to be ABI-compatible with the C header (rdma_bridge.h) and the Go Cgo bridge.
+// functions used throughout the Zig RDMA implementation. The structs shared with
+// Go are aliases of the types translated from the C header (rdma_bridge.h).
 
 const std = @import("std");
 
@@ -216,46 +216,22 @@ pub const RdmaDevice = struct {
     /// a target DSCP value D maps to traffic_class = D << 2.
     traffic_class: u8,
 
-    /// Human-readable device information matching rdma_device_info_t in the
-    /// C header. This is filled during device open and returned to Go.
+    /// Human-readable device information. This is filled during device open
+    /// and returned to Go.
     device_info: DeviceInfo,
 };
 
-/// Device information struct, matching rdma_device_info_t in rdma_bridge.h.
-/// Uses fixed-size byte arrays for ABI stability across the Go boundary.
-pub const DeviceInfo = extern struct {
-    /// RDMA device name (e.g. "mlx5_0", "rxe0").
-    device_name: [64]u8,
+/// Device information returned to Go (rdma_device_info_t in rdma_bridge.h).
+///
+/// This and the other aliases of translated C structs (QueueInfo,
+/// ring.CompletionEvent, packet.SendResult) give every field a default value,
+/// so the compiler accepts a literal that forgets one. A literal of these
+/// types must set all fields, the `_pad` ones included.
+pub const DeviceInfo = c.rdma_device_info_t;
 
-    /// GID string representation for display purposes.
-    gid: [64]u8,
-
-    /// Associated IP address string.
-    ip_addr: [64]u8,
-
-    /// Active port number (1-based).
-    active_port: u8,
-
-    /// GID table index in use.
-    active_gid_index: u8,
-};
-
-/// Queue information returned by rdma_create_queue, matching
-/// rdma_queue_info_t in rdma_bridge.h (uint8_t instead of bool for ABI
-/// safety).
-pub const QueueInfo = extern struct {
-    /// Queue Pair Number assigned by the hardware.
-    qpn: u32,
-    /// 0 = hardware timestamps, 1 = software timestamps.
-    uses_sw_timestamps: u8,
-    /// 1 = the CQ poller sleeps on a completion channel, 0 = busy polling.
-    uses_cq_events: u8,
-};
-
-comptime {
-    if (@sizeOf(DeviceInfo) != @sizeOf(c.rdma_device_info_t)) @compileError("DeviceInfo must match rdma_device_info_t");
-    if (@sizeOf(QueueInfo) != @sizeOf(c.rdma_queue_info_t)) @compileError("QueueInfo must match rdma_queue_info_t");
-}
+/// Queue information returned by rdma_create_queue (rdma_queue_info_t in
+/// rdma_bridge.h). Set every field in a literal; see DeviceInfo.
+pub const QueueInfo = c.rdma_queue_info_t;
 
 /// Page size used for buffer alignment.
 pub const PAGE_SIZE = 4096;

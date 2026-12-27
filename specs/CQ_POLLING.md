@@ -203,9 +203,11 @@ missing assumption, and 9 for situations that must be reachable.
   environment holds a completion back if it would raise a third event. More of
   each is not expected to add behaviour, but that is an argument and not a proof.
 - **Steps are atomic and sequentially consistent.** The model does not cover
-  memory ordering: the release and acquire operations of the ring and of
-  `running` are trusted to make each step look like one. It also trusts that the
-  ring has one producer and one consumer.
+  memory ordering: the release and acquire operations of `running` are trusted to
+  make each step look like one. Those of the ring have a model of their own,
+  [EVENT_RING.md](EVENT_RING.md), which also says where a ring under weak memory
+  differs from the list used here. Both trust that the ring has one producer and
+  one consumer.
 - **The code is not checked against the model.** There is no replay of
   executions as for the prober.
 - **Time has no length.** The model shows that a completion is processed in the

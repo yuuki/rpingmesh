@@ -3,6 +3,7 @@ the expected one must never count as the expected outcome."""
 
 import json
 import pathlib
+import re
 import sys
 import unittest
 
@@ -68,6 +69,13 @@ class ManifestTest(unittest.TestCase):
                 self.assertIn(f"module {c.main} {{", text)
                 for name in (*c.invariants, *filter(None, [c.temporal])):
                     self.assertRegex(text, rf"\b(val|temporal) {name}: bool =")
+
+    def test_ci_checks_every_model(self):
+        workflow = (REPO / ".github" / "workflows" / "test.yml").read_text()
+        models = re.search(r"^ +model: \[([^]]*)\]$", workflow, re.MULTILINE)
+        self.assertIsNotNone(models)
+        self.assertEqual(sorted(f"{m.strip()}.qnt" for m in models.group(1).split(",")),
+                         sorted(p.name for p in (REPO / "specs").glob("*.qnt")))
 
     def test_rejects_a_state_property_as_temporal(self):
         source = "  temporal Live: bool = eventually(x)\n  val Safe: bool = x\n  // temporal Old: bool = x\n"

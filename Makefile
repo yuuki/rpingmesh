@@ -329,8 +329,9 @@ test-integration: test-e2e-controller
 
 # ---------------------------------------------------------------------------
 # Formal models of the probe life cycle (specs/README.md), of CQ polling
-# (specs/CQ_POLLING.md; test-quint only) and of the responder's ACK pairs
-# (specs/RESPONDER_ACK.md; test-quint only). Needs Node.js 20 and,
+# (specs/CQ_POLLING.md; test-quint only), of the responder's ACK pairs
+# (specs/RESPONDER_ACK.md; test-quint only) and of the event ring
+# (specs/EVENT_RING.md; test-quint only). Needs Node.js 20 and,
 # for test-quint, Java 21. Not part of `make check`, which replays the committed
 # executions of the model as ordinary Go tests. CI runs both every week and on
 # demand (.github/workflows/test.yml), not on pull requests.

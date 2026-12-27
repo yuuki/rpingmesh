@@ -23,6 +23,8 @@ and sleeping on the CQ, the fallback to busy polling and the shutdown.
 [CQ_POLLING.md](CQ_POLLING.md) describes it. A third one covers how the responder
 sends the two ACKs of a probe: [RESPONDER_ACK.md](RESPONDER_ACK.md) describes it,
 and [how the three fit together](RESPONDER_ACK.md#how-the-three-models-fit-together).
+A fourth one looks inside the event ring, down to the memory orders of its
+counters: [EVENT_RING.md](EVENT_RING.md) describes it.
 The rest of this file is about the probe life cycle.
 
 | File | Contents |
@@ -30,7 +32,8 @@ The rest of this file is about the probe life cycle.
 | `probe_lifecycle.qnt` | The model, its properties and its instances |
 | `cq_polling.qnt`, `CQ_POLLING.md` | The model of CQ polling, and its description and results |
 | `responder_ack.qnt`, `RESPONDER_ACK.md` | The model of the responder's ACK pairs, and its description and results |
-| `checks.json` | Every model-checking run of the three models with its expected outcome |
+| `event_ring.qnt`, `EVENT_RING.md` | The model of the event ring, and its description and results |
+| `checks.json` | Every model-checking run of the four models with its expected outcome |
 | `package.json`, `package-lock.json` | The pinned Quint version |
 | `../scripts/quint/check.py` | Runs `checks.json` |
 | `../internal/agent/prober_mbt_test.go` | The model-based test |

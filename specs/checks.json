@@ -96,8 +96,6 @@
       {"main": "poller", "expect": "violation", "note": "a poller thread that never runs", "temporal": "ProcessedWithoutPoller"},
       {"main": "poller", "expect": "violation", "note": "a consumer that never runs", "temporal": "ProcessedWithoutConsumer"},
       {"main": "poller", "expect": "violation", "note": "an event that never arrives, and no timeout", "temporal": "ProcessedWithoutWakeups"},
-      {"main": "poller_endless", "expect": "violation", "note": "a drain that never ends never notifies the consumer", "temporal": "ProcessedWithoutDrainsEnd"},
-      {"main": "poller_endless", "expect": "violation", "note": "a drain that never ends does not see the stop", "temporal": "ShutdownWithoutDrainsEnd"},
 
       {"main": "lost_events", "expect": "violation", "note": "only a timeout will wake the poller", "invariants": ["NoLostWakeup"]},
       {"main": "lost_events", "expect": "violation", "note": "events alone are not enough", "temporal": "EventualProcessing"},
@@ -109,6 +107,9 @@
       {"main": "drain_first", "expect": "violation", "temporal": "EventualProcessing"},
       {"main": "drain_first", "expect": "pass", "note": "the timeout hides the fault, at 100 ms a time", "temporal": "ProcessingByTimeout"},
       {"main": "single_poll", "expect": "violation", "note": "the rest of a burst stays in the CQ", "invariants": ["NoLostWakeup"]},
+      {"main": "notify_when_empty", "expect": "violation", "note": "the consumer sleeps while the poller keeps reading", "invariants": ["NoLostConsumerWakeup"]},
+      {"main": "notify_when_empty", "expect": "violation", "note": "a drain that never ends never wakes the consumer", "temporal": "EventualProcessing"},
+      {"main": "stop_when_empty", "expect": "violation", "note": "a drain that never ends does not see the stop", "temporal": "EventualShutdown"},
       {"main": "silent_busy_mode", "expect": "violation", "note": "the consumer sleeps beside a filled ring", "invariants": ["NoLostConsumerWakeup"]},
       {"main": "silent_busy_mode", "expect": "violation", "note": "the timeout of the poller does not help the consumer", "temporal": "FallbackProgress"},
       {"main": "single_batch", "expect": "violation", "note": "the rest of a burst stays in the ring", "invariants": ["NoLostConsumerWakeup"]},
@@ -122,6 +123,7 @@
       {"main": "poller", "expect": "reachable", "invariants": ["NeverFallbackUnderSleeper"]},
       {"main": "no_timeout", "expect": "reachable", "note": "poller may start in busy mode, where this is trivial", "invariants": ["NeverFallbackBeforeStart"]},
       {"main": "poller", "expect": "reachable", "invariants": ["NeverSleepsWhenStopped"]},
+      {"main": "poller_endless", "expect": "reachable", "note": "the CQ holds more after a full poll", "invariants": ["NeverStopCutsDrain"]},
       {"main": "poller", "expect": "reachable", "invariants": ["NeverDestroyed"]},
       {"main": "small_ring", "expect": "reachable", "invariants": ["NeverDrops"]}
     ]}

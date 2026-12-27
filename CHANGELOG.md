@@ -148,6 +148,12 @@ All notable changes to this project are documented in this file.
   `password=` is written outside the query parameters
   (`postgres://db.example/rp;password=...`). Other URIs are shown as before,
   with their passwords masked.
+- The CQ poller now wakes the Go consumer, and checks whether the agent is
+  stopping, after each poll of up to 32 completions. It did both only once
+  the completion queue was empty. While completions arrived as fast as they
+  were read, the consumer could sleep until the event ring dropped events, and
+  the agent could not stop. The flag that tells Go whether the queue uses
+  completion events is now read without a data race.
 - `PATENTS.md` no longer says that eBPF-based service tracing is not
   implemented; it shipped in 0.9.0. It now also says that the optional fault
   localization is a method of this project, not the paper's.

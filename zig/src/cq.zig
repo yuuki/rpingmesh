@@ -13,7 +13,7 @@
 //
 // For receive completions, the poller parses the GRH and probe payload, builds
 // a CompletionEvent, and pushes it into the SPSC ring buffer for consumption
-// by the Go side. After each drained batch that produced events it signals
+// by the Go side. After each poll of the CQ that produced events it signals
 // the ring's eventfd so the Go consumer can sleep instead of polling.
 //
 // For send completions, the poller extracts the timestamp and either signals
@@ -161,8 +161,8 @@ const BUSY_POLL_SLEEP_NS: c_long = 50_000;
 /// channel, otherwise the busy-poll fallback. Either loop continues until
 /// queue.running is set to false.
 fn cqPollerLoop(queue: *types.UdQueue) void {
-    log.debug("thread started for queue @{x} (cq_events={})", .{ @intFromPtr(queue), queue.uses_cq_events });
-    if (queue.uses_cq_events) {
+    log.debug("thread started for queue @{x} (cq_events={})", .{ @intFromPtr(queue), queue.uses_cq_events.load(.monotonic) });
+    if (queue.uses_cq_events.load(.monotonic)) {
         eventPollerLoop(queue);
     }
     // Event mode returns early only when re-arming failed; finish the
@@ -186,22 +186,24 @@ fn cqPollerLoop(queue: *types.UdQueue) void {
 /// queue.uses_cq_events) when the provider refuses to re-arm the CQ.
 fn eventPollerLoop(queue: *types.UdQueue) void {
     const base_cq = c.ibv_cq_ex_to_cq(queue.cq) orelse {
-        queue.uses_cq_events = false;
+        queue.uses_cq_events.store(false, .monotonic);
         return;
     };
     const channel = queue.comp_channel orelse {
-        queue.uses_cq_events = false;
+        queue.uses_cq_events.store(false, .monotonic);
         return;
     };
 
     while (queue.running.load(.acquire)) {
         if (c.ibv_req_notify_cq(base_cq, 0) != 0) {
             log.warn("@{x} ibv_req_notify_cq failed; falling back to busy polling", .{@intFromPtr(queue)});
-            queue.uses_cq_events = false;
+            queue.uses_cq_events.store(false, .monotonic);
             return;
         }
 
-        drainCq(queue);
+        // Do not sleep after a drain that a stop cut short: the CQ may not
+        // be empty then.
+        if (!drainCq(queue)) return;
 
         waitForCqEvent(queue, channel);
     }
@@ -235,18 +237,29 @@ fn waitForCqEvent(queue: *types.UdQueue, channel: *c.ibv_comp_channel) void {
     }
 }
 
-/// Drain every available completion from the queue's CQ, then wake the
-/// Go consumer once if any event was pushed into the ring.
+/// Drain every available completion from the queue's CQ. Returns true once
+/// the CQ was found empty, or false if queue.running became false first.
+///
+/// Each poll consumes at most MAX_POLL_BATCH completions. After it, the Go
+/// consumer is woken if the poll pushed any event into the ring, and running
+/// is checked. Neither may wait until the CQ is empty: while completions
+/// arrive as fast as they are read, that never happens, and the consumer
+/// would sleep beside a filling ring and a stop would not end.
 ///
 /// The notification is sent in busy mode too: a queue that started in event
 /// mode and fell back at runtime still has a Go consumer blocked on the
-/// eventfd, and the write costs one syscall per batch, not per poll.
-fn drainCq(queue: *types.UdQueue) void {
-    const produced_before: u64 = if (queue.event_ring) |r| r.producedCount() else 0;
-    while (pollCqCompletions(queue, queue.cq) != 0) {}
-    if (queue.event_ring) |r| {
-        if (r.producedCount() != produced_before) r.notify();
+/// eventfd, and the write costs one syscall per poll that
+/// produced events, not one per event.
+fn drainCq(queue: *types.UdQueue) bool {
+    while (queue.running.load(.acquire)) {
+        const produced_before: u64 = if (queue.event_ring) |r| r.producedCount() else 0;
+        const consumed = pollCqCompletions(queue, queue.cq);
+        if (queue.event_ring) |r| {
+            if (r.producedCount() != produced_before) r.notify();
+        }
+        if (consumed == 0) return true;
     }
+    return false;
 }
 
 /// Busy-poll fallback loop, used when CQ events are unavailable.
@@ -255,7 +268,7 @@ fn drainCq(queue: *types.UdQueue) void {
 /// per queue even when idle, which is why event mode is preferred.
 fn busyPollerLoop(queue: *types.UdQueue) void {
     while (queue.running.load(.acquire)) {
-        drainCq(queue);
+        if (!drainCq(queue)) return;
 
         // libc nanosleep: std.Thread.sleep was removed in Zig 0.16 (sleeping
         // now goes through std.Io, which this C-ABI library does not carry).
@@ -352,8 +365,9 @@ fn failAsyncAck(queue: *types.UdQueue, slot: u32) void {
 
 /// Maximum completions consumed by one poll session (classic ibv_poll_cq call
 /// or extended start/next/end sequence). Bounding it lets pollCqCompletions
-/// post the second ACKs queued during the session promptly under sustained
-/// load, instead of only once the CQ runs empty.
+/// post the second ACKs queued during the session, and drainCq wake the Go
+/// consumer and see a stop, promptly under sustained load, instead of only
+/// once the CQ runs empty.
 const MAX_POLL_BATCH = 32;
 
 /// Classic CQ polling using ibv_poll_cq().
@@ -822,4 +836,129 @@ test "recvEvent maps the packet, GRH and completion onto the Go-facing event" {
     try std.testing.expectEqual(@as(u8, 9), ev.source_gid[15]);
     try std.testing.expectEqual(@as(i32, 0), ev.status);
     try std.testing.expectEqual(@as(u8, 0), ev.is_send);
+}
+
+/// A provider whose CQ never runs empty: every poll finds a receive
+/// completion for the next slot. It clears `running` once `stop_after`
+/// completions were read, as a concurrent stopCqPollerThread() would.
+const EndlessCq = struct {
+    cq: c.ibv_cq_ex,
+    qp: c.ibv_qp,
+    ctx: c.ibv_context,
+    mr: c.ibv_mr,
+    queue: *types.UdQueue,
+    produced: u64 = 0,
+    stop_after: u64,
+    /// Completions read before the ring's eventfd was first seen readable.
+    notified_after: ?u64 = null,
+
+    fn of(cq: [*c]c.ibv_cq_ex) *EndlessCq {
+        return @alignCast(@fieldParentPtr("cq", @as(*c.ibv_cq_ex, @ptrCast(cq))));
+    }
+
+    fn init(self: *EndlessCq, queue: *types.UdQueue, stop_after: u64) void {
+        self.* = .{
+            .cq = std.mem.zeroes(c.ibv_cq_ex),
+            .qp = std.mem.zeroes(c.ibv_qp),
+            .ctx = std.mem.zeroes(c.ibv_context),
+            .mr = std.mem.zeroes(c.ibv_mr),
+            .queue = queue,
+            .stop_after = stop_after,
+        };
+        self.cq.start_poll = startPoll;
+        self.cq.next_poll = nextPoll;
+        self.cq.end_poll = endPoll;
+        self.cq.read_completion_wallclock_ns = readWallclock;
+        self.cq.read_src_qp = readSrcQp;
+        self.cq.read_wc_flags = readWcFlags;
+        self.cq.read_byte_len = readByteLen;
+        self.ctx.ops.post_recv = postRecv;
+        self.qp.context = &self.ctx;
+        queue.cq = &self.cq;
+        queue.qp = &self.qp;
+        queue.recv_bufs.mr = &self.mr;
+    }
+
+    fn next(self: *EndlessCq) void {
+        self.cq.wr_id = self.produced % types.NUM_RECV_SLOTS;
+        self.cq.status = c.IBV_WC_SUCCESS;
+        self.produced += 1;
+        if (self.produced == self.stop_after) self.queue.running.store(false, .release);
+    }
+
+    fn startPoll(cq: [*c]c.ibv_cq_ex, _: [*c]c.ibv_poll_cq_attr) callconv(.c) c_int {
+        const self = of(cq);
+        var counter: u64 = 0;
+        const fd = self.queue.event_ring.?.notify_fd;
+        if (self.notified_after == null and c.read(fd, &counter, @sizeOf(u64)) > 0) {
+            self.notified_after = self.produced;
+        }
+        self.next();
+        return 0;
+    }
+
+    fn nextPoll(cq: [*c]c.ibv_cq_ex) callconv(.c) c_int {
+        of(cq).next();
+        return 0;
+    }
+
+    fn endPoll(_: [*c]c.ibv_cq_ex) callconv(.c) void {}
+
+    fn readWallclock(_: [*c]c.ibv_cq_ex) callconv(.c) u64 {
+        return 1;
+    }
+
+    fn readSrcQp(_: [*c]c.ibv_cq_ex) callconv(.c) u32 {
+        return 7;
+    }
+
+    fn readWcFlags(_: [*c]c.ibv_cq_ex) callconv(.c) c_uint {
+        return c.IBV_WC_GRH;
+    }
+
+    fn readByteLen(_: [*c]c.ibv_cq_ex) callconv(.c) u32 {
+        return types.GRH_SIZE + types.PROBE_PACKET_SIZE;
+    }
+
+    fn postRecv(_: [*c]c.ibv_qp, _: [*c]c.ibv_recv_wr, _: [*c][*c]c.ibv_recv_wr) callconv(.c) c_int {
+        return 0;
+    }
+};
+
+test "a drain that never empties the CQ still notifies the consumer and sees a stop" {
+    const r = ring.EventRing.create(1024) orelse return error.TestUnexpectedResult;
+    defer r.destroy();
+    const bufs = try std.heap.page_allocator.alignedAlloc(u8, .fromByteUnits(4096), types.NUM_RECV_SLOTS * types.SLOT_SIZE);
+    defer std.heap.page_allocator.free(bufs);
+    @memset(bufs, 0);
+    const pkt = wire.ProbePacket{
+        .version = wire.PACKET_VERSION,
+        .msg_type = wire.MSG_TYPE_PROBE,
+        .ack_type = 0,
+        .flags = 0,
+        .sequence_num = 1,
+        .t1 = 0,
+        .t3 = 0,
+        .t4 = 0,
+    };
+    for (0..types.NUM_RECV_SLOTS) |slot| {
+        wire.serializeProbePacket(&pkt, @ptrCast(bufs.ptr + slot * types.SLOT_SIZE + types.GRH_SIZE));
+    }
+
+    var queue = testQueue();
+    queue.running = std.atomic.Value(bool).init(true);
+    queue.uses_sw_timestamps = false;
+    queue.event_ring = r;
+    queue.recv_bufs.buf = bufs.ptr;
+    var endless: EndlessCq = undefined;
+    // Stop in the middle of the fourth poll.
+    endless.init(&queue, 3 * MAX_POLL_BATCH + 1);
+
+    // Without the check of running this call would not return.
+    try std.testing.expect(!drainCq(&queue));
+    // The poll that was under way is finished, and no other is started.
+    try std.testing.expectEqual(@as(u64, 4 * MAX_POLL_BATCH), endless.produced);
+    try std.testing.expectEqual(endless.produced, r.producedCount());
+    // The first poll already woke the consumer.
+    try std.testing.expectEqual(@as(?u64, MAX_POLL_BATCH), endless.notified_after);
 }

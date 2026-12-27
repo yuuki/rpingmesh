@@ -17,8 +17,9 @@ module cq_polling {
 
   type CompletionId = int
 
-  // Where the poller thread is. Check reads the running flag.
-  type PollerAt = Check | Arm | Drain | Notify | WaitEvent | BusySleep | Exited
+  // Where the poller thread is. Check reads the running flag. Drain is between
+  // two polls of the CQ, and InPoll inside one.
+  type PollerAt = Check | Arm | Drain | InPoll | Notify | WaitEvent | BusySleep | Exited
 
   // Where the Go consumer is. Starting has not read the queue's mode yet.
   type ConsumerAt = Starting | Polling | Handling | Idle | Stopped
@@ -35,7 +36,8 @@ module cq_polling {
     // The poller thread.
     poller: PollerAt,
     usesEvents: bool,             // event mode; false in busy mode
-    pushed: bool,                 // this drain put something into the ring
+    polled: int,                  // completions read in this poll of the CQ
+    pushed: bool,                 // put into the ring, but not notified yet
     unacked: bool,                // an event was read, but not acknowledged
     // Between the poller and the consumer.
     ring: List[CompletionId],
@@ -66,6 +68,8 @@ module cq_polling {
   const SILENT: Set[CompletionId]
   const RING_CAPACITY: int
   const CONSUMER_BATCH: int
+  // One poll of the CQ reads at most this many completions.
+  const POLL_BATCH: int
   // The environment holds back a step that would raise one more event than this.
   const MAX_EVENTS: int
   // The modes in which the queue may start: true is event mode.
@@ -85,6 +89,8 @@ module cq_polling {
   // of them a property is violated.
   const ARM_FIRST: bool          // arm the CQ, then drain it
   const DRAIN_UNTIL_EMPTY: bool  // read the CQ until it is empty
+  const NOTIFY_EACH_POLL: bool   // write the ring's eventfd after each poll of the CQ
+  const STOP_ENDS_DRAIN: bool    // read the running flag before each poll of the CQ
   const NOTIFY_IN_BUSY: bool     // write the ring's eventfd in busy mode too
   const POLL_UNTIL_EMPTY: bool   // the consumer sleeps only after an empty poll
   const ACK_EVENTS: bool         // acknowledge every event that was read
@@ -105,7 +111,7 @@ module cq_polling {
     nondet events = oneOf(START_MODES)
     s' = {
       cq: List(), armed: events, inFlight: 0, channel: 0,
-      poller: Check, usesEvents: events, pushed: false, unacked: false,
+      poller: Check, usesEvents: events, polled: 0, pushed: false, unacked: false,
       ring: List(), eventfd: false,
       consumer: Starting, onEventfd: false, batch: List(), waiterClosed: false,
       stop: NotStopping, running: true, wakeFd: false,
@@ -177,39 +183,62 @@ module cq_polling {
     s' = { ...s, usesEvents: false, poller: Check },
   }
 
-  // Where the poller goes at the end of a drain and of its notification.
+  // Where the poller goes at the end of a drain.
   def afterDrain: PollerAt = if (not(s.usesEvents)) BusySleep else if (ARM_FIRST) WaitEvent else Arm
   def notifies: bool = s.usesEvents or NOTIFY_IN_BUSY
 
-  // Read one completion. One of the consumer's goes into the ring, or is
-  // dropped if the ring is full.
+  // Where it goes after a poll that read something, and its notification.
+  def afterPoll: PollerAt = if (NOTIFY_EACH_POLL and DRAIN_UNTIL_EMPTY) Drain else afterDrain
+  def seesStop: bool = STOP_ENDS_DRAIN and not(s.running)
+
+  // Read one completion: the first of a poll, or the next one. One of the
+  // consumer's goes into the ring, or is dropped if the ring is full.
   action pollerTake: bool = all {
-    s.poller == Drain,
+    or {
+      s.poller == Drain and not(seesStop),
+      s.poller == InPoll and s.polled < POLL_BATCH,
+    },
     s.cq.length() > 0,
     val c = s.cq.head()
     val isPush = RECVS.contains(c) and s.ring.length() < RING_CAPACITY
-    val pushed = s.pushed or isPush
     s' = { ...s,
       cq: if (POLL_CONSUMES) s.cq.tail() else s.cq,
       taken: s.taken.setBy(c, inc),
       ring: if (isPush) s.ring.append(c) else s.ring,
       dropped: if (RECVS.contains(c) and not(isPush)) s.dropped.union(Set(c)) else s.dropped,
-      pushed: pushed,
-      poller: if (DRAIN_UNTIL_EMPTY) Drain else if (pushed and notifies) Notify else afterDrain },
+      pushed: s.pushed or isPush,
+      polled: s.polled + 1, poller: InPoll },
+  }
+
+  // A poll ends when it has read a full batch or finds nothing more. The next
+  // one follows, after the notification if this one filled the ring.
+  action pollerEndsPoll: bool = all {
+    s.poller == InPoll,
+    s.polled == POLL_BATCH or s.cq.length() == 0,
+    val now = NOTIFY_EACH_POLL or not(DRAIN_UNTIL_EMPTY)
+    s' = { ...s, polled: 0, pushed: s.pushed and notifies,
+      poller: if (not(now)) Drain else if (s.pushed and notifies) Notify else afterPoll },
   }
 
   // The poll that finds the CQ empty ends the drain.
   action pollerFindsEmpty: bool = all {
     s.poller == Drain,
+    not(seesStop),
     s.cq.length() == 0,
-    s' = { ...s, poller: if (s.pushed and notifies) Notify else afterDrain,
-      pushed: s.pushed and notifies, emptyAfterArm: s.armedThisTurn },
+    s' = { ...s, poller: if (s.pushed) Notify else afterDrain, emptyAfterArm: s.armedThisTurn },
   }
 
-  // One write to the ring's eventfd for the whole drain.
+  // So does a stop. The poller does not sleep then: the CQ may not be empty.
+  action pollerSeesStop: bool = all {
+    s.poller == Drain,
+    seesStop,
+    s' = { ...s, poller: Exited },
+  }
+
+  // One write to the ring's eventfd for everything pushed since the last one.
   action pollerNotify: bool = all {
     s.poller == Notify,
-    s' = { ...s, eventfd: HAS_RING_FD, pushed: false, poller: afterDrain },
+    s' = { ...s, eventfd: HAS_RING_FD, pushed: false, poller: afterPoll },
   }
 
   // poll() returns because a descriptor is readable. An event is read and
@@ -242,7 +271,9 @@ module cq_polling {
     pollerArm(atOnce),
     pollerArmFails,
     pollerTake,
+    pollerEndsPoll,
     pollerFindsEmpty,
+    pollerSeesStop,
     pollerNotify,
     pollerWakes,
     pollerSleepEnds,
@@ -378,11 +409,11 @@ module cq_polling {
     (s.poller == WaitEvent and s.cq.length() > 0) implies (raised(s) > 0 or s.wakeFd)
 
   // The same for the consumer: it never sleeps on the eventfd while the ring
-  // holds a completion, unless the eventfd is readable, the poller is about to
-  // write it, or the waiter is closed or about to be.
+  // holds a completion, unless the eventfd is readable, the poller will write it
+  // after the current poll of the CQ, or the waiter is closed or about to be.
   val NoLostConsumerWakeup: bool =
     (s.consumer == Idle and s.onEventfd and s.ring.length() > 0) implies
-      or { s.eventfd, s.pushed and Set(Drain, Notify).contains(s.poller), stopSeen }
+      or { s.eventfd, s.pushed and Set(InPoll, Notify).contains(s.poller), stopSeen }
 
   // The poller sleeps only after it armed the CQ and then, not before, found it
   // empty.
@@ -422,8 +453,8 @@ module cq_polling {
   temporal EventsArrive: bool = deliverEvent.weakFair(s)
   // The sleep in poll() ends after its timeout:
   temporal TimeoutsFire: bool = pollerTimesOut.weakFair(s)
-  // Completions do not arrive for ever as fast as the poller reads them:
-  temporal DrainsEnd: bool = always(eventually(s.poller != Drain))
+  // There is no assumption that the CQ is ever empty: completions may arrive
+  // for ever as fast as the poller reads them.
 
   temporal Processed: bool = ALL.forall(c =>
     always(s.arrived.contains(c) implies eventually(done(c) or stopSeen)))
@@ -434,32 +465,30 @@ module cq_polling {
   // Every completion is processed, unless the agent stops. Events do that
   // alone: there is no assumption that a timeout ever fires.
   temporal EventualProcessing: bool =
-    (PollerRuns and ConsumerRuns and EventsArrive and DrainsEnd) implies Processed
+    (PollerRuns and ConsumerRuns and EventsArrive) implies Processed
 
   // Timeouts do it alone, too: there is no assumption that an event that was
   // raised ever arrives. This is the safety net, which takes up to 100 ms.
   temporal ProcessingByTimeout: bool =
-    (PollerRuns and ConsumerRuns and TimeoutsFire and DrainsEnd) implies Processed
+    (PollerRuns and ConsumerRuns and TimeoutsFire) implies Processed
 
   // Once the poller is in busy mode, every completion is processed, with
   // neither events nor timeouts, also if the consumer sleeps on the eventfd.
   temporal FallbackProgress: bool =
-    (PollerRuns and ConsumerRuns and DrainsEnd) implies ProcessedInBusyMode
+    (PollerRuns and ConsumerRuns) implies ProcessedInBusyMode
 
   // A stop ends with the CQ destroyed, with neither events nor timeouts.
   temporal EventualShutdown: bool =
-    (PollerRuns and ConsumerRuns and StopRuns and DrainsEnd) implies ShutDown
+    (PollerRuns and ConsumerRuns and StopRuns) implies ShutDown
 
   // The same when timeouts fire, which a poller without a wake_fd needs.
   temporal ShutdownByTimeout: bool =
-    (PollerRuns and ConsumerRuns and StopRuns and TimeoutsFire and DrainsEnd) implies ShutDown
+    (PollerRuns and ConsumerRuns and StopRuns and TimeoutsFire) implies ShutDown
 
   // The claims with one assumption left out: each is false.
-  temporal ProcessedWithoutPoller: bool = (ConsumerRuns and EventsArrive and TimeoutsFire and DrainsEnd) implies Processed
-  temporal ProcessedWithoutConsumer: bool = (PollerRuns and EventsArrive and TimeoutsFire and DrainsEnd) implies Processed
-  temporal ProcessedWithoutWakeups: bool = (PollerRuns and ConsumerRuns and DrainsEnd) implies Processed
-  temporal ProcessedWithoutDrainsEnd: bool = (PollerRuns and ConsumerRuns and EventsArrive and TimeoutsFire) implies Processed
-  temporal ShutdownWithoutDrainsEnd: bool = (PollerRuns and ConsumerRuns and StopRuns and EventsArrive and TimeoutsFire) implies ShutDown
+  temporal ProcessedWithoutPoller: bool = (ConsumerRuns and EventsArrive and TimeoutsFire) implies Processed
+  temporal ProcessedWithoutConsumer: bool = (PollerRuns and EventsArrive and TimeoutsFire) implies Processed
+  temporal ProcessedWithoutWakeups: bool = (PollerRuns and ConsumerRuns) implies Processed
 
   // -------------------------------------------------------------- witnesses
   //
@@ -479,6 +508,8 @@ module cq_polling {
   val NeverDrops: bool = s.dropped == Set()
   // The poller goes to sleep although it was told to stop.
   val NeverSleepsWhenStopped: bool = not(s.poller == WaitEvent and s.stop == WakeWritten)
+  // A stop ends a drain although the CQ still holds completions.
+  val NeverStopCutsDrain: bool = not(s.poller == Exited and s.cq.length() > 0)
   val NeverDestroyed: bool = s.stop != Destroyed
 }
 
@@ -487,75 +518,83 @@ module cq_polling {
 // The implementation, in event mode or in busy mode from the start; arming may
 // fail at any time later.
 module poller {
-  import cq_polling(RECVS = Set(1, 2), SILENT = Set(3), RING_CAPACITY = 2, CONSUMER_BATCH = 1, MAX_EVENTS = 2,
+  import cq_polling(RECVS = Set(1, 2), SILENT = Set(3), RING_CAPACITY = 2, CONSUMER_BATCH = 1, POLL_BATCH = 2, MAX_EVENTS = 2,
     START_MODES = Set(true, false), RECYCLE = false, ARM_CAN_FAIL = true, EVENTS_CAN_BE_LOST = false, POLL_CONSUMES = true,
     HAS_WAKE_FD = true, HAS_RING_FD = true, HAS_TIMEOUT = true,
-    ARM_FIRST = true, DRAIN_UNTIL_EMPTY = true, NOTIFY_IN_BUSY = true, POLL_UNTIL_EMPTY = true,
+    ARM_FIRST = true, DRAIN_UNTIL_EMPTY = true, NOTIFY_EACH_POLL = true, STOP_ENDS_DRAIN = true,
+    NOTIFY_IN_BUSY = true, POLL_UNTIL_EMPTY = true,
     ACK_EVENTS = true, CLOSE_WAITER = true, JOIN_POLLER = true).*
 }
 
 // The same with endless completions, for liveness.
 module poller_endless {
-  import cq_polling(RECVS = Set(1, 2), SILENT = Set(3), RING_CAPACITY = 2, CONSUMER_BATCH = 1, MAX_EVENTS = 2,
+  import cq_polling(RECVS = Set(1, 2), SILENT = Set(3), RING_CAPACITY = 2, CONSUMER_BATCH = 1, POLL_BATCH = 2, MAX_EVENTS = 2,
     START_MODES = Set(true, false), RECYCLE = true, ARM_CAN_FAIL = true, EVENTS_CAN_BE_LOST = false, POLL_CONSUMES = true,
     HAS_WAKE_FD = true, HAS_RING_FD = true, HAS_TIMEOUT = true,
-    ARM_FIRST = true, DRAIN_UNTIL_EMPTY = true, NOTIFY_IN_BUSY = true, POLL_UNTIL_EMPTY = true,
+    ARM_FIRST = true, DRAIN_UNTIL_EMPTY = true, NOTIFY_EACH_POLL = true, STOP_ENDS_DRAIN = true,
+    NOTIFY_IN_BUSY = true, POLL_UNTIL_EMPTY = true,
     ACK_EVENTS = true, CLOSE_WAITER = true, JOIN_POLLER = true).*
 }
 
 // A ring that is too small for a burst, and a consumer that takes two at a time.
 module small_ring {
-  import cq_polling(RECVS = Set(1, 2, 3), SILENT = Set(), RING_CAPACITY = 2, CONSUMER_BATCH = 2, MAX_EVENTS = 2,
+  import cq_polling(RECVS = Set(1, 2, 3), SILENT = Set(), RING_CAPACITY = 2, CONSUMER_BATCH = 2, POLL_BATCH = 2, MAX_EVENTS = 2,
     START_MODES = Set(true), RECYCLE = false, ARM_CAN_FAIL = true, EVENTS_CAN_BE_LOST = false, POLL_CONSUMES = true,
     HAS_WAKE_FD = true, HAS_RING_FD = true, HAS_TIMEOUT = true,
-    ARM_FIRST = true, DRAIN_UNTIL_EMPTY = true, NOTIFY_IN_BUSY = true, POLL_UNTIL_EMPTY = true,
+    ARM_FIRST = true, DRAIN_UNTIL_EMPTY = true, NOTIFY_EACH_POLL = true, STOP_ENDS_DRAIN = true,
+    NOTIFY_IN_BUSY = true, POLL_UNTIL_EMPTY = true,
     ACK_EVENTS = true, CLOSE_WAITER = true, JOIN_POLLER = true).*
 }
 
 // The implementation if the sleep in poll() had no timeout: only events wake the
 // poller.
 module no_timeout {
-  import cq_polling(RECVS = Set(1, 2), SILENT = Set(3), RING_CAPACITY = 2, CONSUMER_BATCH = 1, MAX_EVENTS = 2,
+  import cq_polling(RECVS = Set(1, 2), SILENT = Set(3), RING_CAPACITY = 2, CONSUMER_BATCH = 1, POLL_BATCH = 2, MAX_EVENTS = 2,
     START_MODES = Set(true), RECYCLE = false, ARM_CAN_FAIL = true, EVENTS_CAN_BE_LOST = false, POLL_CONSUMES = true,
     HAS_WAKE_FD = true, HAS_RING_FD = true, HAS_TIMEOUT = false,
-    ARM_FIRST = true, DRAIN_UNTIL_EMPTY = true, NOTIFY_IN_BUSY = true, POLL_UNTIL_EMPTY = true,
+    ARM_FIRST = true, DRAIN_UNTIL_EMPTY = true, NOTIFY_EACH_POLL = true, STOP_ENDS_DRAIN = true,
+    NOTIFY_IN_BUSY = true, POLL_UNTIL_EMPTY = true,
     ACK_EVENTS = true, CLOSE_WAITER = true, JOIN_POLLER = true).*
 }
 
 // The ring has no eventfd, so the consumer polls the ring on a timer.
 module no_ring_fd {
-  import cq_polling(RECVS = Set(1, 2), SILENT = Set(3), RING_CAPACITY = 2, CONSUMER_BATCH = 1, MAX_EVENTS = 2,
+  import cq_polling(RECVS = Set(1, 2), SILENT = Set(3), RING_CAPACITY = 2, CONSUMER_BATCH = 1, POLL_BATCH = 2, MAX_EVENTS = 2,
     START_MODES = Set(true), RECYCLE = false, ARM_CAN_FAIL = true, EVENTS_CAN_BE_LOST = false, POLL_CONSUMES = true,
     HAS_WAKE_FD = true, HAS_RING_FD = false, HAS_TIMEOUT = true,
-    ARM_FIRST = true, DRAIN_UNTIL_EMPTY = true, NOTIFY_IN_BUSY = true, POLL_UNTIL_EMPTY = true,
+    ARM_FIRST = true, DRAIN_UNTIL_EMPTY = true, NOTIFY_EACH_POLL = true, STOP_ENDS_DRAIN = true,
+    NOTIFY_IN_BUSY = true, POLL_UNTIL_EMPTY = true,
     ACK_EVENTS = true, CLOSE_WAITER = true, JOIN_POLLER = true).*
 }
 
 // The poller has no shutdown eventfd: only the timeout can end its last sleep.
 module no_wake_fd {
-  import cq_polling(RECVS = Set(1, 2), SILENT = Set(3), RING_CAPACITY = 2, CONSUMER_BATCH = 1, MAX_EVENTS = 2,
+  import cq_polling(RECVS = Set(1, 2), SILENT = Set(3), RING_CAPACITY = 2, CONSUMER_BATCH = 1, POLL_BATCH = 2, MAX_EVENTS = 2,
     START_MODES = Set(true), RECYCLE = false, ARM_CAN_FAIL = true, EVENTS_CAN_BE_LOST = false, POLL_CONSUMES = true,
     HAS_WAKE_FD = false, HAS_RING_FD = true, HAS_TIMEOUT = true,
-    ARM_FIRST = true, DRAIN_UNTIL_EMPTY = true, NOTIFY_IN_BUSY = true, POLL_UNTIL_EMPTY = true,
+    ARM_FIRST = true, DRAIN_UNTIL_EMPTY = true, NOTIFY_EACH_POLL = true, STOP_ENDS_DRAIN = true,
+    NOTIFY_IN_BUSY = true, POLL_UNTIL_EMPTY = true,
     ACK_EVENTS = true, CLOSE_WAITER = true, JOIN_POLLER = true).*
 }
 
 // A provider that does not raise every event it owes.
 module lost_events {
-  import cq_polling(RECVS = Set(1, 2), SILENT = Set(3), RING_CAPACITY = 2, CONSUMER_BATCH = 1, MAX_EVENTS = 2,
+  import cq_polling(RECVS = Set(1, 2), SILENT = Set(3), RING_CAPACITY = 2, CONSUMER_BATCH = 1, POLL_BATCH = 2, MAX_EVENTS = 2,
     START_MODES = Set(true), RECYCLE = false, ARM_CAN_FAIL = false, EVENTS_CAN_BE_LOST = true, POLL_CONSUMES = true,
     HAS_WAKE_FD = true, HAS_RING_FD = true, HAS_TIMEOUT = true,
-    ARM_FIRST = true, DRAIN_UNTIL_EMPTY = true, NOTIFY_IN_BUSY = true, POLL_UNTIL_EMPTY = true,
+    ARM_FIRST = true, DRAIN_UNTIL_EMPTY = true, NOTIFY_EACH_POLL = true, STOP_ENDS_DRAIN = true,
+    NOTIFY_IN_BUSY = true, POLL_UNTIL_EMPTY = true,
     ACK_EVENTS = true, CLOSE_WAITER = true, JOIN_POLLER = true).*
 }
 
 // A provider that returns a completion again and again, as some versions of
 // rdma_rxe do in the extended API.
 module repeated_completions {
-  import cq_polling(RECVS = Set(1, 2), SILENT = Set(3), RING_CAPACITY = 2, CONSUMER_BATCH = 1, MAX_EVENTS = 2,
+  import cq_polling(RECVS = Set(1, 2), SILENT = Set(3), RING_CAPACITY = 2, CONSUMER_BATCH = 1, POLL_BATCH = 2, MAX_EVENTS = 2,
     START_MODES = Set(true), RECYCLE = false, ARM_CAN_FAIL = false, EVENTS_CAN_BE_LOST = false, POLL_CONSUMES = false,
     HAS_WAKE_FD = true, HAS_RING_FD = true, HAS_TIMEOUT = true,
-    ARM_FIRST = true, DRAIN_UNTIL_EMPTY = true, NOTIFY_IN_BUSY = true, POLL_UNTIL_EMPTY = true,
+    ARM_FIRST = true, DRAIN_UNTIL_EMPTY = true, NOTIFY_EACH_POLL = true, STOP_ENDS_DRAIN = true,
+    NOTIFY_IN_BUSY = true, POLL_UNTIL_EMPTY = true,
     ACK_EVENTS = true, CLOSE_WAITER = true, JOIN_POLLER = true).*
 }
 
@@ -563,63 +602,90 @@ module repeated_completions {
 
 // Drain the CQ, then arm it.
 module drain_first {
-  import cq_polling(RECVS = Set(1, 2), SILENT = Set(3), RING_CAPACITY = 2, CONSUMER_BATCH = 1, MAX_EVENTS = 2,
+  import cq_polling(RECVS = Set(1, 2), SILENT = Set(3), RING_CAPACITY = 2, CONSUMER_BATCH = 1, POLL_BATCH = 2, MAX_EVENTS = 2,
     START_MODES = Set(true), RECYCLE = false, ARM_CAN_FAIL = false, EVENTS_CAN_BE_LOST = false, POLL_CONSUMES = true,
     HAS_WAKE_FD = true, HAS_RING_FD = true, HAS_TIMEOUT = true,
-    ARM_FIRST = false, DRAIN_UNTIL_EMPTY = true, NOTIFY_IN_BUSY = true, POLL_UNTIL_EMPTY = true,
+    ARM_FIRST = false, DRAIN_UNTIL_EMPTY = true, NOTIFY_EACH_POLL = true, STOP_ENDS_DRAIN = true,
+    NOTIFY_IN_BUSY = true, POLL_UNTIL_EMPTY = true,
     ACK_EVENTS = true, CLOSE_WAITER = true, JOIN_POLLER = true).*
 }
 
-// Sleep after one completion, without another look at the CQ.
+// Sleep after one poll of the CQ, without another look at it.
 module single_poll {
-  import cq_polling(RECVS = Set(1, 2), SILENT = Set(3), RING_CAPACITY = 2, CONSUMER_BATCH = 1, MAX_EVENTS = 2,
+  import cq_polling(RECVS = Set(1, 2), SILENT = Set(3), RING_CAPACITY = 2, CONSUMER_BATCH = 1, POLL_BATCH = 2, MAX_EVENTS = 2,
     START_MODES = Set(true), RECYCLE = false, ARM_CAN_FAIL = false, EVENTS_CAN_BE_LOST = false, POLL_CONSUMES = true,
     HAS_WAKE_FD = true, HAS_RING_FD = true, HAS_TIMEOUT = true,
-    ARM_FIRST = true, DRAIN_UNTIL_EMPTY = false, NOTIFY_IN_BUSY = true, POLL_UNTIL_EMPTY = true,
+    ARM_FIRST = true, DRAIN_UNTIL_EMPTY = false, NOTIFY_EACH_POLL = true, STOP_ENDS_DRAIN = true,
+    NOTIFY_IN_BUSY = true, POLL_UNTIL_EMPTY = true,
+    ACK_EVENTS = true, CLOSE_WAITER = true, JOIN_POLLER = true).*
+}
+
+// Write the ring's eventfd only once the CQ is empty.
+module notify_when_empty {
+  import cq_polling(RECVS = Set(1, 2), SILENT = Set(3), RING_CAPACITY = 2, CONSUMER_BATCH = 1, POLL_BATCH = 2, MAX_EVENTS = 2,
+    START_MODES = Set(true, false), RECYCLE = true, ARM_CAN_FAIL = true, EVENTS_CAN_BE_LOST = false, POLL_CONSUMES = true,
+    HAS_WAKE_FD = true, HAS_RING_FD = true, HAS_TIMEOUT = true,
+    ARM_FIRST = true, DRAIN_UNTIL_EMPTY = true, NOTIFY_EACH_POLL = false, STOP_ENDS_DRAIN = true,
+    NOTIFY_IN_BUSY = true, POLL_UNTIL_EMPTY = true,
+    ACK_EVENTS = true, CLOSE_WAITER = true, JOIN_POLLER = true).*
+}
+
+// Read the running flag only once the CQ is empty.
+module stop_when_empty {
+  import cq_polling(RECVS = Set(1, 2), SILENT = Set(3), RING_CAPACITY = 2, CONSUMER_BATCH = 1, POLL_BATCH = 2, MAX_EVENTS = 2,
+    START_MODES = Set(true, false), RECYCLE = true, ARM_CAN_FAIL = true, EVENTS_CAN_BE_LOST = false, POLL_CONSUMES = true,
+    HAS_WAKE_FD = true, HAS_RING_FD = true, HAS_TIMEOUT = true,
+    ARM_FIRST = true, DRAIN_UNTIL_EMPTY = true, NOTIFY_EACH_POLL = true, STOP_ENDS_DRAIN = false,
+    NOTIFY_IN_BUSY = true, POLL_UNTIL_EMPTY = true,
     ACK_EVENTS = true, CLOSE_WAITER = true, JOIN_POLLER = true).*
 }
 
 // Leave out the eventfd in busy mode.
 module silent_busy_mode {
-  import cq_polling(RECVS = Set(1, 2), SILENT = Set(3), RING_CAPACITY = 2, CONSUMER_BATCH = 1, MAX_EVENTS = 2,
+  import cq_polling(RECVS = Set(1, 2), SILENT = Set(3), RING_CAPACITY = 2, CONSUMER_BATCH = 1, POLL_BATCH = 2, MAX_EVENTS = 2,
     START_MODES = Set(true), RECYCLE = false, ARM_CAN_FAIL = true, EVENTS_CAN_BE_LOST = false, POLL_CONSUMES = true,
     HAS_WAKE_FD = true, HAS_RING_FD = true, HAS_TIMEOUT = true,
-    ARM_FIRST = true, DRAIN_UNTIL_EMPTY = true, NOTIFY_IN_BUSY = false, POLL_UNTIL_EMPTY = true,
+    ARM_FIRST = true, DRAIN_UNTIL_EMPTY = true, NOTIFY_EACH_POLL = true, STOP_ENDS_DRAIN = true,
+    NOTIFY_IN_BUSY = false, POLL_UNTIL_EMPTY = true,
     ACK_EVENTS = true, CLOSE_WAITER = true, JOIN_POLLER = true).*
 }
 
 // The consumer sleeps after one batch, without another look at the ring.
 module single_batch {
-  import cq_polling(RECVS = Set(1, 2), SILENT = Set(3), RING_CAPACITY = 2, CONSUMER_BATCH = 1, MAX_EVENTS = 2,
+  import cq_polling(RECVS = Set(1, 2), SILENT = Set(3), RING_CAPACITY = 2, CONSUMER_BATCH = 1, POLL_BATCH = 2, MAX_EVENTS = 2,
     START_MODES = Set(true), RECYCLE = false, ARM_CAN_FAIL = false, EVENTS_CAN_BE_LOST = false, POLL_CONSUMES = true,
     HAS_WAKE_FD = true, HAS_RING_FD = true, HAS_TIMEOUT = true,
-    ARM_FIRST = true, DRAIN_UNTIL_EMPTY = true, NOTIFY_IN_BUSY = true, POLL_UNTIL_EMPTY = false,
+    ARM_FIRST = true, DRAIN_UNTIL_EMPTY = true, NOTIFY_EACH_POLL = true, STOP_ENDS_DRAIN = true,
+    NOTIFY_IN_BUSY = true, POLL_UNTIL_EMPTY = false,
     ACK_EVENTS = true, CLOSE_WAITER = true, JOIN_POLLER = true).*
 }
 
 // Events are read, but not acknowledged.
 module unacked_events {
-  import cq_polling(RECVS = Set(1, 2), SILENT = Set(3), RING_CAPACITY = 2, CONSUMER_BATCH = 1, MAX_EVENTS = 2,
+  import cq_polling(RECVS = Set(1, 2), SILENT = Set(3), RING_CAPACITY = 2, CONSUMER_BATCH = 1, POLL_BATCH = 2, MAX_EVENTS = 2,
     START_MODES = Set(true), RECYCLE = false, ARM_CAN_FAIL = false, EVENTS_CAN_BE_LOST = false, POLL_CONSUMES = true,
     HAS_WAKE_FD = true, HAS_RING_FD = true, HAS_TIMEOUT = true,
-    ARM_FIRST = true, DRAIN_UNTIL_EMPTY = true, NOTIFY_IN_BUSY = true, POLL_UNTIL_EMPTY = true,
+    ARM_FIRST = true, DRAIN_UNTIL_EMPTY = true, NOTIFY_EACH_POLL = true, STOP_ENDS_DRAIN = true,
+    NOTIFY_IN_BUSY = true, POLL_UNTIL_EMPTY = true,
     ACK_EVENTS = false, CLOSE_WAITER = true, JOIN_POLLER = true).*
 }
 
 // Stopping does not wake the consumer.
 module waiter_left_open {
-  import cq_polling(RECVS = Set(1, 2), SILENT = Set(3), RING_CAPACITY = 2, CONSUMER_BATCH = 1, MAX_EVENTS = 2,
+  import cq_polling(RECVS = Set(1, 2), SILENT = Set(3), RING_CAPACITY = 2, CONSUMER_BATCH = 1, POLL_BATCH = 2, MAX_EVENTS = 2,
     START_MODES = Set(true), RECYCLE = false, ARM_CAN_FAIL = false, EVENTS_CAN_BE_LOST = false, POLL_CONSUMES = true,
     HAS_WAKE_FD = true, HAS_RING_FD = true, HAS_TIMEOUT = true,
-    ARM_FIRST = true, DRAIN_UNTIL_EMPTY = true, NOTIFY_IN_BUSY = true, POLL_UNTIL_EMPTY = true,
+    ARM_FIRST = true, DRAIN_UNTIL_EMPTY = true, NOTIFY_EACH_POLL = true, STOP_ENDS_DRAIN = true,
+    NOTIFY_IN_BUSY = true, POLL_UNTIL_EMPTY = true,
     ACK_EVENTS = true, CLOSE_WAITER = false, JOIN_POLLER = true).*
 }
 
 // Destroy the CQ without waiting for the poller.
 module no_join {
-  import cq_polling(RECVS = Set(1, 2), SILENT = Set(3), RING_CAPACITY = 2, CONSUMER_BATCH = 1, MAX_EVENTS = 2,
+  import cq_polling(RECVS = Set(1, 2), SILENT = Set(3), RING_CAPACITY = 2, CONSUMER_BATCH = 1, POLL_BATCH = 2, MAX_EVENTS = 2,
     START_MODES = Set(true), RECYCLE = false, ARM_CAN_FAIL = false, EVENTS_CAN_BE_LOST = false, POLL_CONSUMES = true,
     HAS_WAKE_FD = true, HAS_RING_FD = true, HAS_TIMEOUT = true,
-    ARM_FIRST = true, DRAIN_UNTIL_EMPTY = true, NOTIFY_IN_BUSY = true, POLL_UNTIL_EMPTY = true,
+    ARM_FIRST = true, DRAIN_UNTIL_EMPTY = true, NOTIFY_EACH_POLL = true, STOP_ENDS_DRAIN = true,
+    NOTIFY_IN_BUSY = true, POLL_UNTIL_EMPTY = true,
     ACK_EVENTS = true, CLOSE_WAITER = true, JOIN_POLLER = false).*
 }

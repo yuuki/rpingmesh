@@ -23,6 +23,8 @@ and sleeping on the CQ, the fallback to busy polling and the shutdown.
 [CQ_POLLING.md](CQ_POLLING.md) describes it. A third one covers how the responder
 sends the two ACKs of a probe: [RESPONDER_ACK.md](RESPONDER_ACK.md) describes it,
 and [how the three fit together](RESPONDER_ACK.md#how-the-three-models-fit-together).
+Two more are about the controller: the registration of agents in the database, and
+the pinglists made from it. [CONTROLLER.md](CONTROLLER.md) describes both.
 The rest of this file is about the probe life cycle.
 
 | File | Contents |
@@ -30,10 +32,12 @@ The rest of this file is about the probe life cycle.
 | `probe_lifecycle.qnt` | The model, its properties and its instances |
 | `cq_polling.qnt`, `CQ_POLLING.md` | The model of CQ polling, and its description and results |
 | `responder_ack.qnt`, `RESPONDER_ACK.md` | The model of the responder's ACK pairs, and its description and results |
-| `checks.json` | Every model-checking run of the three models with its expected outcome |
+| `registration.qnt`, `pinglist.qnt`, `CONTROLLER.md` | The models of registration and of the pinglists, and their description and results |
+| `checks.json` | Every model-checking run of all models with its expected outcome |
 | `package.json`, `package-lock.json` | The pinned Quint version |
 | `../scripts/quint/check.py` | Runs `checks.json` |
 | `../internal/agent/prober_mbt_test.go` | The model-based test |
+| `../internal/mbttest/` | What it shares with the model-based tests of the controller |
 | `../internal/agent/testdata/probe_lifecycle/` | Executions that ordinary `go test` replays, and the digest of their model |
 | `../internal/agent/prober_concurrent_test.go` | The same functions in parallel, for the race detector |
 
@@ -46,7 +50,7 @@ into `specs/node_modules/` and `.cache/`.
 make test-quint          # all model checks (Node.js 20, Java 21)
 make test-quint QUINT_ONLY=EventualFinalization   # checks whose label has this text
 make test-quint QUINT_ONLY=probe_lifecycle        # checks of one model
-make test-mbt            # 1000 new random executions against the prober (Node.js 20)
+make test-mbt            # 1000 new random executions of each replayed instance (Node.js 20)
 make test-mbt MBT_TRACES=5000 MBT_STEPS=60
 QUINT_SEED=<seed> make test-mbt                   # repeat a run; the test logs its seed
 make update-mbt-traces   # choose the committed executions anew
@@ -242,5 +246,5 @@ gets exactly one correct result.
 - **A new mechanism.** Add a constant that turns it off, an instance without
   it, and a check in `checks.json` that expects the violation.
 - **The Quint version.** Change `package.json`, the lock file and
-  `mbtQuintVersion` in the test together. `APALACHE_VERSION` and its digest are
+  `quintVersion` in `internal/mbttest` together. `APALACHE_VERSION` and its digest are
   in the `Makefile`.

@@ -154,6 +154,12 @@ All notable changes to this project are documented in this file.
   were read, the consumer could sleep until the event ring dropped events, and
   the agent could not stop. The flag that tells Go whether the queue uses
   completion events is now read without a data race.
+- A failed send no longer silences a queue for good. It can stop the send
+  queue of a UD queue pair (state SQE), which then fails every later send, so
+  the responder answered no probe, or the prober sent none, until the agent
+  restarted. The CQ poller now moves the queue pair back to RTS and logs a
+  warning. A queue pair in the error state (ERR) is still not repaired; this
+  is logged once.
 - `PATENTS.md` no longer says that eBPF-based service tracing is not
   implemented; it shipped in 0.9.0. It now also says that the optional fault
   localization is a method of this project, not the paper's.

@@ -201,15 +201,16 @@ jobs:
           retention-days: 30
 
   # Model-check the probe life cycle, CQ polling and the responder's ACK pairs
-  # (make test-quint). Weekly and on demand only: it takes minutes and would hold up pull requests, which replay the
-  # committed executions of the model in unit. check.py allows 15 minutes for
+  # (make test-quint). Weekly and on demand only: it takes minutes and would
+  # hold up pull requests, which replay the committed executions of the probe
+  # life cycle in unit. check.py allows 15 minutes for
   # one check; the job allows more, so that check.py can report a check that
   # timed out.
   quint:
     name: quint
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 75
     steps:
       - name: Checkout code
         uses: actions/checkout@v7.0.1

@@ -350,6 +350,10 @@ test-quint:
 # committed ones, against the prober. No RDMA hardware.
 test-mbt: build-zig generate
 	$(QUINT_CHECK) --install-only
+	@# The first run downloads Quint's simulator. The tests run Quint twice at the
+	@# same time, and two downloads at once fail (EEXIST).
+	$(WITH_QUINT) quint run --main contract --step sampleStep --max-samples 1 --max-steps 1 --verbosity 0 \
+		specs/probe_lifecycle.qnt
 	$(WITH_QUINT) RPINGMESH_MBT_TRACES=$(MBT_TRACES) RPINGMESH_MBT_STEPS=$(MBT_STEPS) \
 		go test -race -count=1 -v -timeout 60m -run '^TestProbeLifecycle' ./internal/agent
 

@@ -20,14 +20,17 @@ The first says nothing about the code, and the second is a test, not a proof.
 
 A second, independent model covers how completions reach Go: arming, draining
 and sleeping on the CQ, the fallback to busy polling and the shutdown.
-[CQ_POLLING.md](CQ_POLLING.md) describes it. The rest of this file is about the
-probe life cycle.
+[CQ_POLLING.md](CQ_POLLING.md) describes it. A third one covers how the responder
+sends the two ACKs of a probe: [RESPONDER_ACK.md](RESPONDER_ACK.md) describes it,
+and [how the three fit together](RESPONDER_ACK.md#how-the-three-models-fit-together).
+The rest of this file is about the probe life cycle.
 
 | File | Contents |
 |------|----------|
 | `probe_lifecycle.qnt` | The model, its properties and its instances |
 | `cq_polling.qnt`, `CQ_POLLING.md` | The model of CQ polling, and its description and results |
-| `checks.json` | Every model-checking run of both models with its expected outcome |
+| `responder_ack.qnt`, `RESPONDER_ACK.md` | The model of the responder's ACK pairs, and its description and results |
+| `checks.json` | Every model-checking run of the three models with its expected outcome |
 | `package.json`, `package-lock.json` | The pinned Quint version |
 | `../scripts/quint/check.py` | Runs `checks.json` |
 | `../internal/agent/prober_mbt_test.go` | The model-based test |

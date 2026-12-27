@@ -13,7 +13,7 @@ is needed.
 
 ```sh
 make test-quint QUINT_ONLY=cq_polling   # the checks of this model
-make test-quint                         # the checks of both models
+make test-quint                         # the checks of all models
 ```
 
 ## Results
@@ -162,7 +162,7 @@ Measured on Linux x86-64 with 4 CPUs, Quint 0.35.0, the TLC of Apalache 0.62.4
 and four checks at a time. Times differ between machines; the state counts of
 the passing checks do not.
 
-`make test-quint QUINT_JOBS=4`: all 100 checks of both models ended as expected, in
+`make test-quint QUINT_JOBS=4`: all 100 checks of the two models of that time ended as expected, in
 22 min, with other work on the machine. 52 of them are for this model; these took
 between 14 s and 133 s each.
 
@@ -212,7 +212,7 @@ missing assumption, and 9 for situations that must be reachable.
   end, not within 100 ms.
 - **Not in the model:** the contents of completions and events, reposting of
   receive slots, the mailbox of synchronous sends, the second ACK that the
-  poller posts, a CQ overrun, failures of `ibv_get_cq_event` or of an eventfd
+  poller posts (see [RESPONDER_ACK.md](RESPONDER_ACK.md)), a CQ overrun, failures of `ibv_get_cq_event` or of an eventfd
   write, and restarts of a consumer on the same ring.
 - **After a stop, completions that are left in the CQ, the ring or the batch are
   discarded.** This is by design; `EventualProcessing` excludes it.

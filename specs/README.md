@@ -18,10 +18,16 @@ what must hold for every interleaving of these steps, in
 The first says nothing about the code, and the second is a test, not a proof.
 [VERIFICATION.md](VERIFICATION.md) holds the results and their limits.
 
+A second, independent model covers how completions reach Go: arming, draining
+and sleeping on the CQ, the fallback to busy polling and the shutdown.
+[CQ_POLLING.md](CQ_POLLING.md) describes it. The rest of this file is about the
+probe life cycle.
+
 | File | Contents |
 |------|----------|
 | `probe_lifecycle.qnt` | The model, its properties and its instances |
-| `checks.json` | Every model-checking run with its expected outcome |
+| `cq_polling.qnt`, `CQ_POLLING.md` | The model of CQ polling, and its description and results |
+| `checks.json` | Every model-checking run of both models with its expected outcome |
 | `package.json`, `package-lock.json` | The pinned Quint version |
 | `../scripts/quint/check.py` | Runs `checks.json` |
 | `../internal/agent/prober_mbt_test.go` | The model-based test |
@@ -36,6 +42,7 @@ into `specs/node_modules/` and `.cache/`.
 ```sh
 make test-quint          # all model checks (Node.js 20, Java 21)
 make test-quint QUINT_ONLY=EventualFinalization   # checks whose label has this text
+make test-quint QUINT_ONLY=probe_lifecycle        # checks of one model
 make test-mbt            # 1000 new random executions against the prober (Node.js 20)
 make test-mbt MBT_TRACES=5000 MBT_STEPS=60
 QUINT_SEED=<seed> make test-mbt                   # repeat a run; the test logs its seed

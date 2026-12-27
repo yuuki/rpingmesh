@@ -23,7 +23,7 @@ conventions.
 | `packaging/` | systemd units and nfpm package definitions |
 | `dashboards/`, `deploy/observability/` | Grafana dashboards, alert rules, local metrics stack |
 | `scripts/topology/` | Read-only tools for multi-rail ToR maps and QoS (`traffic_class`) facts |
-| `specs/`, `scripts/quint/` | Formal model of the probe life cycle in Quint, and the runner of its checks |
+| `specs/`, `scripts/quint/` | Formal models of the probe life cycle and of CQ polling in Quint, and the runner of their checks |
 | `e2e/` | End-to-end tests (Docker, soft-RoCE) |
 | `docs/design/` | Design documents |
 
@@ -39,8 +39,8 @@ make test           # Go tests of every pure-Go package (no Cgo, no RDMA hardwar
 make test-race      # Go tests with the race detector (Linux: every package except e2e/)
 make test-zig       # Zig unit tests (needs libibverbs headers, not hardware)
 make test-scripts   # Python tests of scripts/topology/ and scripts/quint/ (standard library only)
-make test-quint     # model-check the probe life cycle (Node.js 20, Java 21)
-make test-mbt       # replay random executions of that model against the prober (Node.js 20)
+make test-quint     # model-check the probe life cycle and CQ polling (Node.js 20, Java 21)
+make test-mbt       # replay random executions of the probe life cycle against the prober (Node.js 20)
 make test-fuzz      # every Go fuzz target for FUZZTIME (default 30s)
 make bench          # benchmarks into bench.txt (compare runs with benchstat)
 make lint           # golangci-lint and go mod tidy -diff
@@ -76,6 +76,15 @@ replay a few committed executions of the model against the prober
 after a change to the model, run `make test-quint update-mbt-traces test-mbt`.
 CI does not run `make test-quint` and `make test-mbt` on pull requests, only
 every week on `main` and when the Tests workflow is started by hand.
+
+## Changing CQ polling
+
+[specs/CQ_POLLING.md](../specs/CQ_POLLING.md) describes a formal model of how
+completions reach Go: arming, draining and sleeping on the CQ, the fallback to
+busy polling, the event ring's eventfd and the shutdown. No test compares the
+code with it. After a change to one of these in `cq.zig`, `ring.zig`,
+`queue.zig`, `ring_waiter.go`, `ring_wait.go` or `lifecycle.go`, change the model
+accordingly and run `make test-quint QUINT_ONLY=cq_polling`.
 
 ## Code complexity
 

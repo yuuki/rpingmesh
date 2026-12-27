@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Check the Quint model in specs/ against the expectations in its manifest.
+"""Check the Quint models in specs/ against the expectations in their manifest.
 
-A check names an instance of the model (a Quint module), what it must satisfy
+The manifest lists the models (.qnt files), each with its checks. A check names
+an instance of its model (a Quint module), what it must satisfy
 (invariants, or one temporal property) and how the model checker must end:
 
     pass       the properties hold;
@@ -49,6 +50,7 @@ KEYS = {"main", "expect", "backend", "steps", "invariants", "temporal", "note"}
 
 @dataclasses.dataclass(frozen=True)
 class Check:
+    spec: str
     main: str
     expect: str
     invariants: tuple[str, ...] = ()
@@ -64,31 +66,40 @@ class Check:
         return f"{self.main}: {what}"
 
 
-def parse_manifest(data: dict) -> tuple[str, list[Check]]:
-    """Validate a manifest and return its .qnt file and its checks."""
+def parse_manifest(data: dict) -> list[Check]:
+    """Validate a manifest and return the checks of all its models."""
     checks = []
-    for i, item in enumerate(data["checks"]):
-        if unknown := set(item) - KEYS:
-            raise ValueError(f"check {i}: unknown keys {sorted(unknown)}")
-        check = Check(**{**item, "invariants": tuple(item.get("invariants", ()))})
-        if check.expect not in ("pass", "violation", "reachable"):
-            raise ValueError(f"check {i}: expect must be pass, violation or reachable")
-        if bool(check.invariants) == bool(check.temporal):
-            raise ValueError(f"check {i}: give either invariants or temporal")
-        # Several properties are checked as one conjunction, so a violation
-        # would not say which of them it is about.
-        if check.expect != "pass" and len(check.invariants) > 1:
-            raise ValueError(f"check {i}: a {check.expect} check names one property")
-        if check.backend not in ("tlc", "apalache"):
-            raise ValueError(f"check {i}: backend must be tlc or apalache")
-        if (check.backend == "apalache") != (check.steps > 0):
-            raise ValueError(f"check {i}: steps are for apalache, which needs them")
-        if check.temporal and check.backend != "tlc":
-            raise ValueError(f"check {i}: temporal properties are checked with tlc")
-        checks.append(check)
+    for model in data["models"]:
+        if unknown := set(model) - {"spec", "checks"}:
+            raise ValueError(f"unknown keys of a model {sorted(unknown)}")
+        spec = model["spec"]
+        if not model["checks"]:
+            raise ValueError(f"{spec} has no checks")
+        checks += [parse_check(spec, f"{spec}: check {i}", item) for i, item in enumerate(model["checks"])]
     if not checks:
         raise ValueError("the manifest has no checks")
-    return data["spec"], checks
+    return checks
+
+
+def parse_check(spec: str, where: str, item: dict) -> Check:
+    if unknown := set(item) - KEYS:
+        raise ValueError(f"{where}: unknown keys {sorted(unknown)}")
+    check = Check(**{**item, "spec": spec, "invariants": tuple(item.get("invariants", ()))})
+    if check.expect not in ("pass", "violation", "reachable"):
+        raise ValueError(f"{where}: expect must be pass, violation or reachable")
+    if bool(check.invariants) == bool(check.temporal):
+        raise ValueError(f"{where}: give either invariants or temporal")
+    # Several properties are checked as one conjunction, so a violation
+    # would not say which of them it is about.
+    if check.expect != "pass" and len(check.invariants) > 1:
+        raise ValueError(f"{where}: a {check.expect} check names one property")
+    if check.backend not in ("tlc", "apalache"):
+        raise ValueError(f"{where}: backend must be tlc or apalache")
+    if (check.backend == "apalache") != (check.steps > 0):
+        raise ValueError(f"{where}: steps are for apalache, which needs them")
+    if check.temporal and check.backend != "tlc":
+        raise ValueError(f"{where}: temporal properties are checked with tlc")
+    return check
 
 
 def check_temporal(checks: list[Check], source: str) -> None:
@@ -124,10 +135,10 @@ def verdict(check: Check, status: int, output: str) -> tuple[bool, str]:
     return found and TLC_VIOLATION_RE.search(output) is not None, f"counterexample after {distinct} states"
 
 
-def command(quint: pathlib.Path, spec: str, check: Check, port: int, apalache_version: str) -> list[str]:
+def command(quint: pathlib.Path, check: Check, port: int, apalache_version: str) -> list[str]:
     # A server of its own keeps a run from reusing that of another version.
     cmd = [str(quint), "verify", "--backend", check.backend, "--apalache-version", apalache_version,
-           "--server-endpoint", f"127.0.0.1:{port}", "--main", check.main, spec]
+           "--server-endpoint", f"127.0.0.1:{port}", "--main", check.main, check.spec]
     if check.backend == "apalache":
         cmd += ["--max-steps", str(check.steps)]
     if check.temporal:
@@ -200,15 +211,16 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--apalache-sha256", required=True)
     parser.add_argument("--quint-home", type=pathlib.Path, required=True)
     parser.add_argument("--install-only", action="store_true", help="install Quint and stop")
-    parser.add_argument("--only", default="", help="run only the checks whose label contains this text")
+    parser.add_argument("--only", default="", help="run only the checks whose model file or label contains this text")
     parser.add_argument("--jobs", type=int, default=2, help="checks to run at the same time")
     parser.add_argument("--timeout", type=float, default=900, help="seconds allowed for one check")
     args = parser.parse_args(argv)
 
     specs = args.manifest.resolve().parent
-    spec, checks = parse_manifest(json.loads(args.manifest.read_text()))
-    check_temporal(checks, (specs / spec).read_text())
-    checks = [c for c in checks if args.only in c.label]
+    checks = parse_manifest(json.loads(args.manifest.read_text()))
+    for spec in {c.spec for c in checks}:
+        check_temporal([c for c in checks if c.spec == spec], (specs / spec).read_text())
+    checks = [c for c in checks if args.only in f"{c.spec} {c.label}"]
     if not checks:
         print(f"no check matches {args.only!r}", file=sys.stderr)
         return 1
@@ -218,13 +230,14 @@ def main(argv: list[str]) -> int:
     home = args.quint_home.resolve()
     ensure_apalache(home, args.apalache_version, args.apalache_sha256)
     env = dict(os.environ, QUINT_HOME=str(home))
-    subprocess.run([str(quint), "typecheck", spec], cwd=specs, env=env, check=True)
+    for spec in sorted({c.spec for c in checks}):
+        subprocess.run([str(quint), "typecheck", spec], cwd=specs, env=env, check=True)
     # Two servers that start at the same time fail to create this directory.
     (specs / "_apalache-out" / "server").mkdir(parents=True, exist_ok=True)
 
     def one(check: Check) -> tuple[bool, str, str]:
         start = time.monotonic()
-        status, output = run(command(quint, spec, check, free_port(), args.apalache_version), specs, env, args.timeout)
+        status, output = run(command(quint, check, free_port(), args.apalache_version), specs, env, args.timeout)
         ok, result = (False, "timed out") if status is None else verdict(check, status, output)
         line = f"{check.label}: want {check.expect}, {result if ok else 'got something else'} " \
                f"({check.backend}, {time.monotonic() - start:.0f}s)"

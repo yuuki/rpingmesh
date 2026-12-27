@@ -21,7 +21,7 @@ VIOLATED = ("Error: Invariant q_inv is violated.\n"
 
 def a_check(expect="pass", **kwargs):
     kwargs.setdefault("invariants", ("P",))
-    return check.Check(main="m", expect=expect, **kwargs)
+    return check.Check(spec="s.qnt", main="m", expect=expect, **kwargs)
 
 
 class VerdictTest(unittest.TestCase):
@@ -57,13 +57,17 @@ class VerdictTest(unittest.TestCase):
 
 class ManifestTest(unittest.TestCase):
     def test_the_manifest_of_the_repository(self):
-        spec, checks = check.parse_manifest(json.loads((REPO / "specs" / "checks.json").read_text()))
-        text = (REPO / "specs" / spec).read_text()
-        check.check_temporal(checks, text)
-        for c in checks:
-            self.assertIn(f"module {c.main} {{", text)
-            for name in (*c.invariants, *filter(None, [c.temporal])):
-                self.assertRegex(text, rf"\b(val|temporal) {name}: bool =")
+        checks = check.parse_manifest(json.loads((REPO / "specs" / "checks.json").read_text()))
+        specs = {c.spec for c in checks}
+        self.assertEqual(specs, {p.name for p in (REPO / "specs").glob("*.qnt")})
+        for spec in specs:
+            text = (REPO / "specs" / spec).read_text()
+            mine = [c for c in checks if c.spec == spec]
+            check.check_temporal(mine, text)
+            for c in mine:
+                self.assertIn(f"module {c.main} {{", text)
+                for name in (*c.invariants, *filter(None, [c.temporal])):
+                    self.assertRegex(text, rf"\b(val|temporal) {name}: bool =")
 
     def test_rejects_a_state_property_as_temporal(self):
         source = "  temporal Live: bool = eventually(x)\n  val Safe: bool = x\n  // temporal Old: bool = x\n"
@@ -83,7 +87,15 @@ class ManifestTest(unittest.TestCase):
             {"main": "m", "expect": "pass", "invariant": ["A"]},
         ):
             with self.assertRaises(ValueError, msg=str(bad)):
-                check.parse_manifest({"spec": "s.qnt", "checks": [bad]})
+                check.parse_manifest({"models": [{"spec": "s.qnt", "checks": [bad]}]})
+
+    def test_every_model_has_checks(self):
+        good = {"main": "m", "expect": "pass", "invariants": ["A"]}
+        models = [{"spec": "a.qnt", "checks": [good]}, {"spec": "b.qnt", "checks": [good, good]}]
+        self.assertEqual([c.spec for c in check.parse_manifest({"models": models})], ["a.qnt", "b.qnt", "b.qnt"])
+        for bad in ([], [{"spec": "a.qnt", "checks": []}], [{"spec": "a.qnt", "checks": [good], "note": "x"}]):
+            with self.assertRaises(ValueError, msg=str(bad)):
+                check.parse_manifest({"models": bad})
 
 
 if __name__ == "__main__":

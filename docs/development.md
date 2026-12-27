@@ -23,7 +23,7 @@ conventions.
 | `packaging/` | systemd units and nfpm package definitions |
 | `dashboards/`, `deploy/observability/` | Grafana dashboards, alert rules, local metrics stack |
 | `scripts/topology/` | Read-only tools for multi-rail ToR maps and QoS (`traffic_class`) facts |
-| `specs/`, `scripts/quint/` | Formal models of the probe life cycle, of CQ polling, of the responder's ACK pairs and of the controller's registrations and pinglists in Quint, and the runner of their checks |
+| `specs/`, `scripts/quint/` | Formal models of the probe life cycle, of CQ polling, of the responder's ACK pairs, of the event ring and of the controller's registrations and pinglists in Quint, and the runner of their checks |
 | `e2e/` | End-to-end tests (Docker, soft-RoCE) |
 | `docs/design/` | Design documents |
 
@@ -85,6 +85,15 @@ busy polling, the event ring's eventfd and the shutdown. No test compares the
 code with it. After a change to one of these in `cq.zig`, `ring.zig`,
 `queue.zig`, `ring_waiter.go`, `ring_wait.go` or `lifecycle.go`, change the model
 accordingly and run `make test-quint QUINT_ONLY=cq_polling`.
+
+## Changing the event ring
+
+[specs/EVENT_RING.md](../specs/EVENT_RING.md) describes a formal model of the
+event ring itself: the slots, the head and tail counters, their memory orders,
+drops and the eventfd. No test compares the code with it. After a change to
+`push`, `poll` or `notify` in `ring.zig`, to `RingWaiter`, or to where `cq.zig`
+calls `notify`, change the model accordingly and run
+`make test-quint QUINT_ONLY=event_ring`.
 
 ## Changing the responder's ACK path
 

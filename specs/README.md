@@ -23,6 +23,8 @@ and sleeping on the CQ, the fallback to busy polling and the shutdown.
 [CQ_POLLING.md](CQ_POLLING.md) describes it. A third one covers how the responder
 sends the two ACKs of a probe: [RESPONDER_ACK.md](RESPONDER_ACK.md) describes it,
 and [how the three fit together](RESPONDER_ACK.md#how-the-three-models-fit-together).
+A fourth one looks inside the event ring, down to the memory orders of its
+counters: [EVENT_RING.md](EVENT_RING.md) describes it.
 Two more are about the controller: the registration of agents in the database, and
 the pinglists made from it. [CONTROLLER.md](CONTROLLER.md) describes both.
 The rest of this file is about the probe life cycle.
@@ -32,6 +34,7 @@ The rest of this file is about the probe life cycle.
 | `probe_lifecycle.qnt` | The model, its properties and its instances |
 | `cq_polling.qnt`, `CQ_POLLING.md` | The model of CQ polling, and its description and results |
 | `responder_ack.qnt`, `RESPONDER_ACK.md` | The model of the responder's ACK pairs, and its description and results |
+| `event_ring.qnt`, `EVENT_RING.md` | The model of the event ring, and its description and results |
 | `registration.qnt`, `pinglist.qnt`, `CONTROLLER.md` | The models of registration and of the pinglists, and their description and results |
 | `checks.json` | Every model-checking run of all models with its expected outcome |
 | `package.json`, `package-lock.json` | The pinned Quint version |

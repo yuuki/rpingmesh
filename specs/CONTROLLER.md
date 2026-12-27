@@ -362,9 +362,9 @@ The checks of the two models take about 20 and 15 minutes with two at a time. Th
 time ran out of memory in a container with 15 GB, and a check that is killed is reported
 as failed.
 
-Replayed without a difference: 1000 new executions of `registration.qnt` with 40 steps on
-PostgreSQL, 500 of `pinglist.qnt` with 60 steps, and the committed ones on PostgreSQL 16 and
-rqlite 10.7.5.
+Replayed in CI without a difference, with 40 steps each: 1000 new executions of
+`registration.qnt` on PostgreSQL 15.19 and 1000 on rqlite 10.7.5, and 1000 of
+`pinglist.qnt`. The committed ones also pass on PostgreSQL 16.
 
 ## Limits
 

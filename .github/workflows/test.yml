@@ -214,7 +214,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        model: [probe_lifecycle, cq_polling, responder_ack, registration, pinglist]
+        model: [probe_lifecycle, cq_polling, responder_ack, event_ring, registration, pinglist]
     steps:
       - name: Checkout code
         uses: actions/checkout@v7.0.1

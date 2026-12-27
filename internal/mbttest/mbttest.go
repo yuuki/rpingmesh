@@ -23,6 +23,9 @@ import (
 const (
 	quintVersion = "0.35.0" // as in specs/package.json
 	defaultSteps = 40
+	// maxSampled bounds the executions of one run of Quint, which holds them all in
+	// memory: 400 of the pinglist model exhaust the 4 GB that Node.js allows itself.
+	maxSampled = 200
 )
 
 // Suite is a model whose executions are replayed against the implementation.
@@ -49,9 +52,6 @@ type Instance struct {
 	// Rare are those that random executions may miss: the committed ones must
 	// reach them.
 	Rare []string
-	// MaxTraces bounds the executions of one run if it is not 0: Quint keeps them
-	// all in memory, which large states exhaust.
-	MaxTraces int
 }
 
 // ForEach runs test as a subtest for every instance.
@@ -91,7 +91,8 @@ func (s Suite) TestTraces(t *testing.T) {
 
 // TestModel samples fresh executions of the model and replays them. It needs
 // Quint: `make test-mbt` installs it and sets RPINGMESH_MBT_TRACES, the number of
-// executions of each instance, and RPINGMESH_MBT_STEPS. QUINT_SEED repeats a run.
+// executions of each instance, and RPINGMESH_MBT_STEPS. QUINT_SEED repeats one run
+// of Quint, of at most maxSampled executions.
 func (s Suite) TestModel(t *testing.T) {
 	traces, err := strconv.Atoi(os.Getenv("RPINGMESH_MBT_TRACES"))
 	if err != nil || traces <= 0 {
@@ -103,14 +104,19 @@ func (s Suite) TestModel(t *testing.T) {
 	}
 	s.ForEach(t, func(t *testing.T, instance Instance) {
 		t.Parallel()
-		traces := traces
-		if instance.MaxTraces > 0 {
-			traces = min(traces, instance.MaxTraces)
+		seen := map[string]int{}
+		for left := traces; left > 0; left -= maxSampled {
+			n := min(left, maxSampled)
+			for situation, count := range s.Replay(t, instance, mbt.Options{
+				Model: s.Model, Main: instance.Name, Step: "sampleStep", QuintVersion: quintVersion,
+				MaxSamples: n, Traces: n, MaxSteps: steps, Replay: s.config(instance),
+			}) {
+				seen[situation] += count
+			}
+			if os.Getenv("QUINT_SEED") != "" {
+				break // the next run would repeat this one
+			}
 		}
-		seen := s.Replay(t, instance, mbt.Options{
-			Model: s.Model, Main: instance.Name, Step: "sampleStep", QuintVersion: quintVersion,
-			MaxSamples: traces, Traces: traces, MaxSteps: steps, Replay: s.config(instance),
-		})
 		requireSituations(t, slices.DeleteFunc(slices.Clone(instance.Situations), func(situation string) bool {
 			return slices.Contains(instance.Rare, situation)
 		}), seen)

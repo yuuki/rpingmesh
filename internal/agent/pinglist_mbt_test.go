@@ -29,7 +29,7 @@ var pinglistSuite = mbttest.Suite{
 	Model:   "../../specs/pinglist.qnt",
 	Dir:     "testdata/pinglist",
 	Observe: []string{"probed"},
-	Instances: []mbttest.Instance{{Name: "replayed", MaxTraces: 400, Situations: []string{
+	Instances: []mbttest.Instance{{Name: "replayed", Situations: []string{
 		"mesh of a ToR", "mesh without a ToR", "inter-ToR list as long as the sample", "inter-ToR list shorter than the sample",
 		"the registry changed between the two queries", "query answered from an old state",
 		"requester found", "requester not registered", "lookup of the requester failed", "plane taken from the request",

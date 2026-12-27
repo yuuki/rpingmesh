@@ -171,15 +171,15 @@ fn createCompChannelAndWakeFd(dev: *types.RdmaDevice, cq_mode: types.CqPollMode)
 /// accepts ibv_req_notify_cq(). Arming here proves the provider supports it
 /// before uses_cq_events is reported to Go; the poller arms again before
 /// its first drain, which is harmless. Must run before the poller thread
-/// starts: uses_cq_events is a plain bool the poller thread also writes.
+/// starts, which may clear uses_cq_events again.
 fn decideCqEventMode(queue: *types.UdQueue, cq_mode: types.CqPollMode) void {
     const wants_events = cq_mode.wantsEvents(queue.uses_sw_timestamps);
     if (wants_events and queue.comp_channel != null) {
         if (c.ibv_cq_ex_to_cq(queue.cq)) |base_cq| {
-            queue.uses_cq_events = c.ibv_req_notify_cq(base_cq, 0) == 0;
+            queue.uses_cq_events.store(c.ibv_req_notify_cq(base_cq, 0) == 0, .monotonic);
         }
     }
-    if (wants_events and !queue.uses_cq_events) {
+    if (wants_events and !queue.uses_cq_events.load(.monotonic)) {
         log.warn("CQ events unavailable; CQ poller falls back to busy polling", .{});
     }
 }
@@ -458,7 +458,7 @@ export fn rdma_create_queue(
     out_info.* = .{
         .qpn = queue.qpn,
         .uses_sw_timestamps = @intFromBool(queue.uses_sw_timestamps),
-        .uses_cq_events = @intFromBool(queue.uses_cq_events),
+        .uses_cq_events = @intFromBool(queue.uses_cq_events.load(.monotonic)),
     };
     return 0;
 }

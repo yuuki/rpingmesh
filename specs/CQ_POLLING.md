@@ -22,8 +22,9 @@ make test-quint                         # the checks of both models
   as the model describes it, including a fallback to busy polling at any time.
 - Events alone make every completion progress. The 100 ms timeout is not needed
   for that; it only covers a provider that loses an event.
-- Two liveness properties need the assumption that completions do not arrive for
-  ever as fast as the poller reads them. See [Findings](#findings).
+- None of this assumes that the CQ is ever empty: completions may arrive for
+  ever as fast as the poller reads them. This needed a change of `drainCq`; see
+  [Findings](#findings).
 
 This is a statement about the model. No test compares the code with it; the
 [mapping](#mapping-to-the-code) was made by reading the code.
@@ -35,7 +36,7 @@ Safety needs no fairness assumption.
 | Property | Meaning |
 |----------|---------|
 | `NoLostWakeup` | If the poller sleeps in `poll()` while the CQ holds a completion, an event was raised that it has not read, or the shutdown eventfd is readable. A timeout does not count as a wake-up. |
-| `NoLostConsumerWakeup` | If the consumer sleeps on the eventfd while the ring holds a completion, the eventfd is readable, the poller is about to write it, or the agent is stopping. |
+| `NoLostConsumerWakeup` | If the consumer sleeps on the eventfd while the ring holds a completion, the eventfd is readable, the poller will write it after the current poll of the CQ, or the agent is stopping. |
 | `ArmBeforeDrain` | The poller sleeps only after it armed the CQ and then, not before, found it empty. |
 | `SleepsArmed` | While the poller sleeps, the CQ is armed or an event of it is on its way. |
 | `NoDuplicateProcessing` | The poller reads a completion once. The consumer handles it at most once, and never if it was dropped or is not for the consumer. |
@@ -53,11 +54,11 @@ to run (`PollerRuns`, `ConsumerRuns`, `StopRuns`).
 
 | Property | Meaning | Assumes |
 |----------|---------|---------|
-| `EventualProcessing` | Every completion is done in the end, unless the agent stops: progress by **notification** | Threads run, `EventsArrive`, `DrainsEnd` |
-| `ProcessingByTimeout` | The same: progress by **timeout** | Threads run, `TimeoutsFire`, `DrainsEnd` |
-| `FallbackProgress` | The same once the poller is in busy mode, also when the consumer still sleeps on the eventfd | Threads run, `DrainsEnd` |
-| `EventualShutdown` | A stop ends with the CQ destroyed | Threads run, `DrainsEnd` |
-| `ShutdownByTimeout` | The same for a poller without a shutdown eventfd | Threads run, `TimeoutsFire`, `DrainsEnd` |
+| `EventualProcessing` | Every completion is done in the end, unless the agent stops: progress by **notification** | Threads run, `EventsArrive` |
+| `ProcessingByTimeout` | The same: progress by **timeout** | Threads run, `TimeoutsFire` |
+| `FallbackProgress` | The same once the poller is in busy mode, also when the consumer still sleeps on the eventfd | Threads run |
+| `EventualShutdown` | A stop ends with the CQ destroyed | Threads run |
+| `ShutdownByTimeout` | The same for a poller without a shutdown eventfd | Threads run, `TimeoutsFire` |
 
 `EventualProcessing` does not assume that a timeout fires, and
 `ProcessingByTimeout` does not assume that an event arrives. The instance
@@ -78,7 +79,6 @@ to run (`PollerRuns`, `ConsumerRuns`, `StopRuns`).
 | An eventfd stays readable until it is read, and a read resets it to 0 | `eventfd`, `wakeFd` | Linux, [`eventfd(2)`](https://man7.org/linux/man-pages/man2/eventfd.2.html) |
 | `poll()` ends after its timeout (`TimeoutsFire`, weak fairness) | `pollerTimesOut` | Linux |
 | Threads and goroutines get to run, and a sleep of fixed length ends (weak fairness) | `PollerRuns`, `ConsumerRuns`, `StopRuns` | Linux and the Go runtime |
-| The poller finds the CQ empty again and again (`DrainsEnd`) | `always(eventually(s.poller != Drain))` | **Nobody**: it depends on the load |
 
 The implementation has to provide the rest. Each duty is a constant of the
 model, and `checks.json` has an instance without it that must fail:
@@ -87,6 +87,8 @@ model, and `checks.json` has an instance without it that must fail:
 |----------|---------|----------|
 | `drain_first` | Arming before draining | `ArmBeforeDrain`, `NoLostWakeup`, `EventualProcessing` |
 | `single_poll` | Reading the CQ until it is empty | `NoLostWakeup` |
+| `notify_when_empty` | Writing the ring's eventfd after each poll of the CQ | `NoLostConsumerWakeup`, `EventualProcessing` |
+| `stop_when_empty` | Reading the running flag before each poll of the CQ | `EventualShutdown` |
 | `silent_busy_mode` | Writing the ring's eventfd in busy mode too | `NoLostConsumerWakeup`, `FallbackProgress` |
 | `single_batch` | Polling the ring until it is empty before sleeping | `NoLostConsumerWakeup` |
 | `unacked_events` | Acknowledging every event | `EventualShutdown` |
@@ -107,8 +109,7 @@ These instances have a weaker environment, or lack an optional descriptor:
 | `no_ring_fd` | The ring's eventfd could not be created | Everything that was checked holds; the consumer uses a timer |
 | `no_timeout` | `poll()` has no timeout | Everything that was checked holds |
 
-Five more checks drop one fairness assumption each (`ProcessedWithout…`,
-`ShutdownWithoutDrainsEnd`) and must fail. The `Never…` checks show that the
+Three more checks leave out assumptions (`ProcessedWithout…`) and must fail. The `Never…` checks show that the
 model reaches the interesting situations, such as a completion between the last
 empty poll and the sleep.
 
@@ -120,8 +121,9 @@ empty poll and the sleep.
 | `complete`, `completeSilently`, `deliverEvent` | RNIC, driver and kernel |
 | `pollerCheck` | `cq.zig`: the loop conditions of `eventPollerLoop` and `busyPollerLoop`, and the check between them in `cqPollerLoop` |
 | `pollerArm`, `pollerArmFails` | `eventPollerLoop`: `ibv_req_notify_cq` |
-| `pollerTake`, `pollerFindsEmpty` | `drainCq`, `pollCqCompletions`; `ring.zig` `push` |
-| `pollerNotify` | `drainCq`: `notify` if `producedCount` changed |
+| `pollerTake`, `pollerEndsPoll` | `pollCqCompletions`, which reads up to `MAX_POLL_BATCH` completions; `ring.zig` `push` |
+| `pollerFindsEmpty`, `pollerSeesStop` | `drainCq`: a poll that reads nothing, and the loop condition |
+| `pollerNotify` | `drainCq`: `notify` if `producedCount` changed in this poll |
 | `pollerWakes`, `pollerTimesOut` | `waitForCqEvent` |
 | `pollerSleepEnds` | `busyPollerLoop`: `nanosleep` |
 | `consumerStarts` | `ring_wait.go` `newRingIdleWait`, with the mode from `rdma_create_queue` |
@@ -138,22 +140,21 @@ The ghost variables `armedThisTurn` and `emptyAfterArm` exist for
 
 ## Findings
 
-No fault was found that loses a wake-up. Three observations remain. The code is
-unchanged.
+No fault was found that loses a wake-up between the CQ and the poller. The first
+version of this model needed the assumption that the poller finds the CQ empty
+again and again, which nobody guarantees. That led to three changes:
 
-1. **A drain without end starves the consumer.** `drainCq` writes the ring's
-   eventfd only once the CQ is empty. If completions kept arriving as fast as
-   the poller reads them, a sleeping consumer would not wake, and the ring would
-   fill up and drop events (`ProcessedWithoutDrainsEnd`).
-2. **The same drain delays a stop.** `drainCq` does not look at `running`, so
-   `stopCqPollerThread` would wait as long (`ShutdownWithoutDrainsEnd`).
-   Both need a load that keeps the CQ filled without a gap. Notifying and
-   checking `running` after each poll of up to 32 completions would remove the
-   assumption.
-3. **`uses_cq_events` is read without synchronization.** `rdma_create_queue`
-   reads this plain `bool` for Go after the poller thread has started, and the
-   poller clears it when arming fails. This is formally a data race. Either
-   value is safe for the protocol: the model lets the consumer start with both.
+1. **Fixed: a drain without end starved the consumer.** `drainCq` wrote the
+   ring's eventfd only once the CQ was empty. While completions arrived as fast
+   as the poller read them, a sleeping consumer did not wake, and the ring filled
+   up and dropped events. Now `drainCq` notifies after each poll of the CQ, which
+   reads at most 32 completions. The instance `notify_when_empty` shows the fault.
+2. **Fixed: the same drain held up a stop.** `drainCq` did not look at `running`.
+   Now it does before each poll. The instance `stop_when_empty` shows the fault.
+3. **Fixed: `uses_cq_events` was a plain `bool`** that `rdma_create_queue` read
+   for Go while the poller could clear it, which is a data race. It is atomic
+   now. Either value is safe for the protocol: the model lets the consumer start
+   with both.
 
 ## Verification results
 
@@ -161,45 +162,46 @@ Measured on Linux x86-64 with 4 CPUs, Quint 0.35.0, the TLC of Apalache 0.62.4
 and four checks at a time. Times differ between machines; the state counts of
 the passing checks do not.
 
-`make test-quint QUINT_JOBS=4`: all 98 checks of both models ended as expected, in
-18 min 50 s. 50 of them are for this model; these took between 15 s and 118 s each.
+`make test-quint QUINT_JOBS=4`: all 100 checks of both models ended as expected, in
+22 min, with other work on the machine. 52 of them are for this model; these took
+between 14 s and 133 s each.
 
 | Instance | Checked | Distinct states | Depth | Time |
 |----------|---------|-----------------|-------|------|
-| `poller` | all 8 safety properties | 186,161 | 35 | 28 s |
-| `poller_endless` | all 8 safety properties | 263,394 | 35 | 32 s |
-| `small_ring` | all 8 safety properties | 428,349 | 36 | 34 s |
-| `no_timeout` | all 8 safety properties | 106,849 | 30 | 27 s |
-| `no_ring_fd` | all 8 safety properties | 90,541 | 33 | 25 s |
-| `poller` | `EventualProcessing` | 186,161 | 35 | 61 s |
-| `poller` | `FallbackProgress` | 186,161 | 35 | 62 s |
-| `poller` | `EventualShutdown` | 186,161 | 35 | 47 s |
-| `poller_endless` | `EventualProcessing` | 263,394 | 35 | 90 s |
-| `poller_endless` | `FallbackProgress` | 263,394 | 35 | 87 s |
-| `poller_endless` | `EventualShutdown` | 263,394 | 35 | 58 s |
-| `small_ring` | `EventualProcessing` | 428,349 | 36 | 118 s |
-| `small_ring` | `FallbackProgress` | 428,349 | 36 | 109 s |
-| `small_ring` | `EventualShutdown` | 428,349 | 36 | 74 s |
-| `poller` | `ProcessingByTimeout` | 186,161 | 35 | 63 s |
-| `poller_endless` | `ProcessingByTimeout` | 263,394 | 35 | 85 s |
-| `no_timeout` | `EventualProcessing` | 106,849 | 30 | 48 s |
-| `no_timeout` | `EventualShutdown` | 106,849 | 30 | 36 s |
-| `no_ring_fd` | `EventualProcessing` | 90,541 | 33 | 45 s |
-| `no_ring_fd` | `EventualShutdown` | 90,541 | 33 | 32 s |
-| `no_wake_fd` | `ShutdownByTimeout` | 185,883 | 35 | 44 s |
-| `lost_events` | `ProcessingByTimeout` | 92,786 | 33 | 41 s |
-| `drain_first` | `ProcessingByTimeout` | 98,693 | 33 | 39 s |
+| `poller` | all 8 safety properties | 219,576 | 37 | 27 s |
+| `poller_endless` | all 8 safety properties | 392,070 | 37 | 37 s |
+| `small_ring` | all 8 safety properties | 488,980 | 39 | 39 s |
+| `no_timeout` | all 8 safety properties | 132,080 | 32 | 26 s |
+| `no_ring_fd` | all 8 safety properties | 109,982 | 35 | 27 s |
+| `poller` | `EventualProcessing` | 219,576 | 37 | 69 s |
+| `poller` | `FallbackProgress` | 219,576 | 37 | 62 s |
+| `poller` | `EventualShutdown` | 219,576 | 37 | 47 s |
+| `poller_endless` | `EventualProcessing` | 392,070 | 37 | 133 s |
+| `poller_endless` | `FallbackProgress` | 392,070 | 37 | 119 s |
+| `poller_endless` | `EventualShutdown` | 392,070 | 37 | 78 s |
+| `small_ring` | `EventualProcessing` | 488,980 | 39 | 127 s |
+| `small_ring` | `FallbackProgress` | 488,980 | 39 | 112 s |
+| `small_ring` | `EventualShutdown` | 488,980 | 39 | 81 s |
+| `poller` | `ProcessingByTimeout` | 219,576 | 37 | 64 s |
+| `poller_endless` | `ProcessingByTimeout` | 392,070 | 37 | 119 s |
+| `no_timeout` | `EventualProcessing` | 132,080 | 32 | 48 s |
+| `no_timeout` | `EventualShutdown` | 132,080 | 32 | 42 s |
+| `no_ring_fd` | `EventualProcessing` | 109,982 | 35 | 45 s |
+| `no_ring_fd` | `EventualShutdown` | 109,982 | 35 | 38 s |
+| `no_wake_fd` | `ShutdownByTimeout` | 219,298 | 37 | 51 s |
+| `lost_events` | `ProcessingByTimeout` | 121,327 | 35 | 46 s |
+| `drain_first` | `ProcessingByTimeout` | 115,346 | 35 | 42 s |
 
-TLC explored each of these instances completely. The other 27 checks must find a
-counterexample, and did: 19 for a missing mechanism, a weaker environment or a
-missing assumption, and 8 for situations that must be reachable.
+TLC explored each of these instances completely. The other 29 checks must find a
+counterexample, and did: 20 for a missing mechanism, a weaker environment or a
+missing assumption, and 9 for situations that must be reachable.
 
 ## Limits
 
 - **The model is finite.** It has three completions at a time, a ring of two
-  entries and at most two unread events. The environment holds a completion back
-  if it would raise a third event. More of each is not expected to add
-  behaviour, but that is an argument and not a proof.
+  entries, polls of up to two completions and at most two unread events. The
+  environment holds a completion back if it would raise a third event. More of
+  each is not expected to add behaviour, but that is an argument and not a proof.
 - **Steps are atomic and sequentially consistent.** The model does not cover
   memory ordering: the release and acquire operations of the ring and of
   `running` are trusted to make each step look like one. It also trusts that the

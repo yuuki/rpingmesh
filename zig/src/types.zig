@@ -357,8 +357,9 @@ pub const UdQueue = struct {
     /// raises an event (ibv_req_notify_cq). False when no channel exists or
     /// the provider refused to arm the CQ; the poller then busy-polls with a
     /// short sleep. Written only before the poller starts or by the poller
-    /// itself.
-    uses_cq_events: bool,
+    /// itself. Atomic because rdma_create_queue() reads it for Go while the
+    /// poller runs and may clear it.
+    uses_cq_events: std.atomic.Value(bool),
 
     /// eventfd used to wake the CQ poller out of poll() on shutdown, or -1.
     /// stopCqPollerThread() writes it after clearing `running`.
@@ -439,7 +440,7 @@ pub const UdQueue = struct {
             .async_ack_failures = std.atomic.Value(u64).init(0),
             .running = std.atomic.Value(bool).init(false),
             .comp_channel = a.comp_channel,
-            .uses_cq_events = false,
+            .uses_cq_events = std.atomic.Value(bool).init(false),
             .wake_fd = a.wake_fd,
             .send_completion_wr_id = std.atomic.Value(u64).init(SEND_WR_ID_NONE),
             .send_completion_timestamp = std.atomic.Value(u64).init(0),

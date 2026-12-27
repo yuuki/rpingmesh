@@ -15,7 +15,8 @@
 //     starts dropping
 //   - A non-blocking eventfd (notify_fd) lets the consumer sleep until the
 //     producer signals new events, instead of polling on a timer. The
-//     producer calls notify() once per drained CQ batch, not per event.
+//     producer calls notify() once per CQ poll that pushed events, not per
+//     event.
 
 const std = @import("std");
 const c = @import("c");

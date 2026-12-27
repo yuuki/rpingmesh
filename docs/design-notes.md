@@ -31,8 +31,10 @@ neither side of the ring polls on a timer:
   completion racing with the final empty poll still raises an event. A 100 ms
   `poll()` timeout re-arms and drains as a safety net.
 - **Go consumer.** Each ring owns an `eventfd` that the poller signals after
-  draining a batch that produced events. The Go consumer waits on a duplicate
-  of that descriptor through the runtime netpoller, so a waiting consumer is a
+  each CQ poll (up to 32 completions) that produced events, not only once
+  the CQ is empty: under sustained load that may never happen. The poller also
+  checks for a stop after each poll. The Go consumer waits on a duplicate of
+  that descriptor through the runtime netpoller, so a waiting consumer is a
   parked goroutine rather than a blocked thread.
 
 In busy mode, the poller sleeps about 50 µs between CQ polls and the Go

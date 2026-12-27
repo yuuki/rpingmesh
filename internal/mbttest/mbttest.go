@@ -49,6 +49,9 @@ type Instance struct {
 	// Rare are those that random executions may miss: the committed ones must
 	// reach them.
 	Rare []string
+	// MaxTraces bounds the executions of one run if it is not 0: Quint keeps them
+	// all in memory, which large states exhaust.
+	MaxTraces int
 }
 
 // ForEach runs test as a subtest for every instance.
@@ -100,6 +103,10 @@ func (s Suite) TestModel(t *testing.T) {
 	}
 	s.ForEach(t, func(t *testing.T, instance Instance) {
 		t.Parallel()
+		traces := traces
+		if instance.MaxTraces > 0 {
+			traces = min(traces, instance.MaxTraces)
+		}
 		seen := s.Replay(t, instance, mbt.Options{
 			Model: s.Model, Main: instance.Name, Step: "sampleStep", QuintVersion: quintVersion,
 			MaxSamples: traces, Traces: traces, MaxSteps: steps, Replay: s.config(instance),

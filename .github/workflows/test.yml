@@ -290,7 +290,9 @@ jobs:
       - name: Replay sampled executions of the models
         env:
           RPINGMESH_TEST_POSTGRES_URI: postgres://postgres:rpingmesh-ci@127.0.0.1:5432/postgres?sslmode=disable
-          RPINGMESH_TEST_RQLITE_URI: http://127.0.0.1:4001
+          # The node gives its container's host name as its address, which the
+          # runner cannot resolve.
+          RPINGMESH_TEST_RQLITE_URI: http://127.0.0.1:4001?disableClusterDiscovery=true
         run: |
           node --version
           make test-mbt

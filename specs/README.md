@@ -50,7 +50,7 @@ into `specs/node_modules/` and `.cache/`.
 make test-quint          # all model checks (Node.js 20, Java 21)
 make test-quint QUINT_ONLY=EventualFinalization   # checks whose label has this text
 make test-quint QUINT_ONLY=probe_lifecycle        # checks of one model
-make test-mbt            # 1000 new random executions of each replayed instance (Node.js 20)
+make test-mbt            # 1000 new random executions of each replayed instance, 400 of the pinglists (Node.js 20)
 make test-mbt MBT_TRACES=5000 MBT_STEPS=60
 QUINT_SEED=<seed> make test-mbt                   # repeat a run; the test logs its seed
 make update-mbt-traces   # choose the committed executions anew

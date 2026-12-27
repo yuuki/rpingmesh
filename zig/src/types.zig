@@ -345,6 +345,14 @@ pub const UdQueue = struct {
     /// rdma_queue_async_ack_failures().
     async_ack_failures: std.atomic.Value(u64),
 
+    /// Times the CQ poller tried to move the QP out of the send queue error
+    /// state (cq.zig repairSendQueue). Owned by the CQ poller thread.
+    send_queue_repairs: u64,
+
+    /// The CQ poller found the QP in the error state, which it cannot repair.
+    /// Owned by the CQ poller thread.
+    qp_failed: bool,
+
     /// Whether the CQ poller thread should keep running. Set to false
     /// during queue destruction to signal the poller to exit.
     running: std.atomic.Value(bool),
@@ -438,6 +446,8 @@ pub const UdQueue = struct {
             .send_slot_modes = @splat(std.atomic.Value(u8).init(@backingInt(SendSlotMode.Sync))),
             .send_slot_remote_qpn = @splat(0),
             .async_ack_failures = std.atomic.Value(u64).init(0),
+            .send_queue_repairs = 0,
+            .qp_failed = false,
             .running = std.atomic.Value(bool).init(false),
             .comp_channel = a.comp_channel,
             .uses_cq_events = std.atomic.Value(bool).init(false),

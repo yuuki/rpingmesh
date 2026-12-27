@@ -71,6 +71,21 @@ first ACK, or with software timestamps the time the CQ poller read that
 completion. Probes still use the synchronous path: the prober waits for each
 probe's send completion to read T2.
 
+### Failed sends
+
+A send that completes with an error can stop the send queue of a UD QP: in the
+state SQE it still receives, but every later send fails, too. After a poll of
+the CQ in which a send failed, the CQ poller therefore asks for the state of
+the QP and moves it from SQE back to RTS, before it posts any second ACK. This
+keeps the QPN and the posted receives. The failed sends are not repeated: the
+prober sees a timeout or a send error. If the attempt fails, the next failed
+send leads to the next one. The poller logs the 1st, 2nd, 4th, 8th, ... attempt
+as a warning. Prober and responder queues behave alike.
+
+A QP in the state ERR is not repaired, since leaving it needs a reset that loses
+the posted receives. `rdma_rxe` (soft-RoCE) goes to ERR, not SQE, after a failed
+send. The poller logs this once; the agent has to be restarted.
+
 ## Address handles
 
 Address handles are created with `ibv_create_ah()` rather than

@@ -609,7 +609,7 @@ fn recvEvent(pkt: *const wire.ProbePacket, grh_info: *const GRHInfo, rc: *const 
         .flags = 0,
         ._pad = 0,
         .timestamp_ns = rc.timestamp_ns,
-        .source_gid = grh_info.source_gid,
+        .source_gid = .{ .raw = grh_info.source_gid },
         .source_qpn = rc.src_qp,
         .flow_label = grh_info.flow_label,
         .status = c.IBV_WC_SUCCESS,
@@ -1032,7 +1032,7 @@ test "recvEvent maps the packet, GRH and completion onto the Go-facing event" {
     try std.testing.expectEqual(@as(u64, 555), ev.timestamp_ns);
     try std.testing.expectEqual(@as(u32, 0x2A), ev.source_qpn);
     try std.testing.expectEqual(@as(u32, 0xABCDE), ev.flow_label);
-    try std.testing.expectEqual(@as(u8, 9), ev.source_gid[15]);
+    try std.testing.expectEqual(@as(u8, 9), ev.source_gid.raw[15]);
     try std.testing.expectEqual(@as(i32, 0), ev.status);
     try std.testing.expectEqual(@as(u8, 0), ev.is_send);
 }

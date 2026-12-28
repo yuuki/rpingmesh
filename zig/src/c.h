@@ -8,7 +8,9 @@
 #include <rdma/rdma_cma.h>
 /* The C-ABI header shared with Go: its RDMA_* constants are the single
  * source of truth for the matching Zig constants and enum tags, and its
- * typedef structs are size-checked against the Zig extern structs. */
+ * typedef structs are the only definition of the structs shared with Go: Zig
+ * uses the translated types under aliases (types.DeviceInfo, types.QueueInfo,
+ * ring.CompletionEvent, packet.SendResult). */
 #include "rdma_bridge.h"
 #include <fcntl.h>
 #include <poll.h>

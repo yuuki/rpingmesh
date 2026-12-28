@@ -123,7 +123,10 @@ and run `make complexity`, which ranks the most complex functions.
 
 ## Changing the Zig library
 
-1. If the C ABI changes, update `zig/include/rdma_bridge.h` first.
+1. If the C ABI changes, update `zig/include/rdma_bridge.h` first. After adding
+   a struct field, set it in every Zig literal of that struct: the translated
+   fields have default values, so the build does not report a missing one and
+   Go reads 0.
 2. Edit `zig/src/`, then run `make build-zig`.
 3. Update `internal/rdmabridge/bridge.go` to match the header.
 4. Run `make build-agent`.

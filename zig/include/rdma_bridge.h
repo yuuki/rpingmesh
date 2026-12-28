@@ -2,8 +2,10 @@
  * rdma_bridge.h - C-ABI interface between Go (Cgo) and Zig RDMA library
  *
  * This header is the single source of truth for the Zig-Go RDMA interface.
- * The Zig library implements these functions as `export fn` and uses the
- * structs below as translated by TranslateC (zig/src/c.h).
+ * The Zig library implements these functions as `export fn`. It uses the
+ * device info, queue info, completion event and send result structs as
+ * translated by TranslateC (zig/src/c.h), but takes `const rdma_gid_t*`
+ * arguments as pointers to 16 bytes.
  * The Go bridge (rdmabridge/bridge.go) calls them via Cgo.
  *
  * ABI safety rules:

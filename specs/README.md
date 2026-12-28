@@ -27,6 +27,9 @@ A fourth one looks inside the event ring, down to the memory orders of its
 counters: [EVENT_RING.md](EVENT_RING.md) describes it.
 Two more are about the controller: the registration of agents in the database, and
 the pinglists made from it. [CONTROLLER.md](CONTROLLER.md) describes both.
+A seventh one covers when the prober sends: its rate limiters, the passes over the
+targets, and changes of the lists, the caps and the watchdog's multiplier.
+[RATE_LIMITER.md](RATE_LIMITER.md) describes it.
 The rest of this file is about the probe life cycle.
 
 | File | Contents |
@@ -36,12 +39,14 @@ The rest of this file is about the probe life cycle.
 | `responder_ack.qnt`, `RESPONDER_ACK.md` | The model of the responder's ACK pairs, and its description and results |
 | `event_ring.qnt`, `EVENT_RING.md` | The model of the event ring, and its description and results |
 | `registration.qnt`, `pinglist.qnt`, `CONTROLLER.md` | The models of registration and of the pinglists, and their description and results |
+| `rate_limiter.qnt`, `RATE_LIMITER.md` | The model of the rate limiters and the send schedule, and its description and results |
 | `checks.json` | Every model-checking run of all models with its expected outcome |
 | `package.json`, `package-lock.json` | The pinned Quint version |
 | `../scripts/quint/check.py` | Runs `checks.json` |
 | `../internal/agent/prober_mbt_test.go` | The model-based test |
 | `../internal/mbttest/` | What it shares with the model-based tests of the controller |
 | `../internal/agent/testdata/probe_lifecycle/` | Executions that ordinary `go test` replays, and the digest of their model |
+| `../internal/agent/rate_limiter_mbt_test.go`, `../internal/agent/testdata/rate_limiter/` | The model-based test of the rate limiters, and its executions |
 | `../internal/agent/prober_concurrent_test.go` | The same functions in parallel, for the race detector |
 
 ## Running

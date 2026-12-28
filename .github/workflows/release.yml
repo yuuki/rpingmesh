@@ -85,9 +85,14 @@ jobs:
       - name: Build Linux amd64 release assets
         run: make package archive VERSION="${GITHUB_REF_NAME#v}" NFPM_ARCH=amd64 AGENT_BUILDER=el9
 
+      # GitHub replaces "~" in asset names, and nfpm writes it for a
+      # pre-release version. Rename first so checksums.txt names the assets.
       - name: Generate checksums
         run: |
           cd dist
+          for file in *~*; do
+            if [ -e "$file" ]; then mv -- "$file" "${file//\~/.}"; fi
+          done
           sha256sum -- * > checksums.txt
 
       - name: Extract release notes
@@ -104,8 +109,12 @@ jobs:
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+        # A SemVer pre-release tag (v1.2.3-rc.1) must not become "latest".
         run: |
+          flags=()
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then flags+=(--prerelease); fi
           gh release create "$GITHUB_REF_NAME" \
+            "${flags[@]}" \
             --title "$GITHUB_REF_NAME" \
             --notes-file release-notes.md \
             dist/*

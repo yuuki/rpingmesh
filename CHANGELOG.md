@@ -4,6 +4,8 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+## [0.12.0-rc.1] - 2026-12-28
+
 ### Added
 
 - Experimental packet-loss localization in the controller (#145), off by default (`analyzer_localization_enabled`; it needs
@@ -85,6 +87,42 @@ All notable changes to this project are documented in this file.
 
 ### Changed
 
+- `PATENTS.md` now says that the optional fault localization is a method of
+  this project, not the paper's.
+
+### Fixed
+
+- Slow sends no longer stop the inter-ToR and service-tracing probes. When
+  every send took as long as the slot interval of the ToR-mesh probes or
+  longer (5 ms for 100 targets by default), the prober sent only ToR-mesh
+  probes. Types that are due at the same time now take turns.
+- A copy of an ACK, which the network can deliver, no longer replaces T5 or T6
+  of the first copy while the prober waits for the rest of the probe. The
+  network RTT (T5) or the prober delay (T6) was then too large by the delay of
+  the copy, and was exported as valid.
+- When the network duplicates a probe, the responder answers twice, and the
+  prober no longer combines the first ACK of one answer with the second ACK of
+  the other. The responder delay and the network RTT were then wrong, and were
+  exported as valid. The prober now matches the two ACKs by the T3 that both
+  carry, which every released responder sends. A probe succeeds when both ACKs
+  of either answer arrive; with only one ACK of each it now times out.
+- The CQ poller now wakes the Go consumer, and checks whether the agent is
+  stopping, after each poll of up to 32 completions. It did both only once
+  the completion queue was empty. While completions arrived as fast as they
+  were read, the consumer could sleep until the event ring dropped events, and
+  the agent could not stop. The flag that tells Go whether the queue uses
+  completion events is now read without a data race.
+- A failed send no longer silences a queue for good. It can stop the send
+  queue of a UD queue pair (state SQE), which then fails every later send, so
+  the responder answered no probe, or the prober sent none, until the agent
+  restarted. The CQ poller now moves the queue pair back to RTS and logs a
+  warning. A queue pair in the error state (ERR) is still not repaired; this
+  is logged once.
+
+## [0.11.1] - 2026-12-12
+
+### Changed
+
 - `rpingmesh.agent.service_flows` has two more `state` values, and
   `unresolved` no longer includes them (#155). A traced flow whose remote GID
   belongs to an RDMA device of the same host is reported as `local`, and one
@@ -128,20 +166,6 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
-- Slow sends no longer stop the inter-ToR and service-tracing probes. When
-  every send took as long as the slot interval of the ToR-mesh probes or
-  longer (5 ms for 100 targets by default), the prober sent only ToR-mesh
-  probes. Types that are due at the same time now take turns.
-- A copy of an ACK, which the network can deliver, no longer replaces T5 or T6
-  of the first copy while the prober waits for the rest of the probe. The
-  network RTT (T5) or the prober delay (T6) was then too large by the delay of
-  the copy, and was exported as valid.
-- When the network duplicates a probe, the responder answers twice, and the
-  prober no longer combines the first ACK of one answer with the second ACK of
-  the other. The responder delay and the network RTT were then wrong, and were
-  exported as valid. The prober now matches the two ACKs by the T3 that both
-  carry, which every released responder sends. A probe succeeds when both ACKs
-  of either answer arrive; with only one ACK of each it now times out.
 - The controller no longer shows a database password in its startup log or
   its errors for a `database_uri` that libpq and pgx would read as a
   keyword/value connection string (`host=db.example options=-cx://y
@@ -152,21 +176,9 @@ All notable changes to this project are documented in this file.
   `password=` is written outside the query parameters
   (`postgres://db.example/rp;password=...`). Other URIs are shown as before,
   with their passwords masked.
-- The CQ poller now wakes the Go consumer, and checks whether the agent is
-  stopping, after each poll of up to 32 completions. It did both only once
-  the completion queue was empty. While completions arrived as fast as they
-  were read, the consumer could sleep until the event ring dropped events, and
-  the agent could not stop. The flag that tells Go whether the queue uses
-  completion events is now read without a data race.
-- A failed send no longer silences a queue for good. It can stop the send
-  queue of a UD queue pair (state SQE), which then fails every later send, so
-  the responder answered no probe, or the prober sent none, until the agent
-  restarted. The CQ poller now moves the queue pair back to RTS and logs a
-  warning. A queue pair in the error state (ERR) is still not repaired; this
-  is logged once.
 - `PATENTS.md` no longer says that eBPF-based service tracing is not
-  implemented; it shipped in 0.9.0. It now also says that the optional fault
-  localization is a method of this project, not the paper's.
+  implemented; it shipped in 0.9.0. Only topology-aware fault localization
+  remains unimplemented.
 
 ## [0.11.0] - 2026-11-11
 

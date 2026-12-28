@@ -331,7 +331,8 @@ test-integration: test-e2e-controller
 # Formal models of the probe life cycle (specs/README.md), of CQ polling
 # (specs/CQ_POLLING.md; test-quint only), of the responder's ACK pairs
 # (specs/RESPONDER_ACK.md; test-quint only), of the event ring
-# (specs/EVENT_RING.md; test-quint only) and of the controller's
+# (specs/EVENT_RING.md; test-quint only), of the prober's rate limiters and send
+# schedule (specs/RATE_LIMITER.md) and of the controller's
 # registrations and pinglists (specs/CONTROLLER.md). Needs Node.js 20 and,
 # for test-quint, Java 21. Not part of `make check`, which replays the committed
 # executions of the models as ordinary Go tests. CI runs both every week and on
@@ -349,7 +350,7 @@ test-quint:
 	$(QUINT_CHECK) --jobs $(QUINT_JOBS) --only "$(QUINT_ONLY)"
 
 # Model-based tests: sample executions of the models and replay them, and the
-# committed ones, against the prober, the pinglists and the registry. No RDMA
+# committed ones, against the prober, the watchdog, the pinglists and the registry. No RDMA
 # hardware. The registry needs a database, or its tests skip:
 # RPINGMESH_TEST_POSTGRES_URI, and RPINGMESH_TEST_RQLITE_URI, whose table rnics
 # they empty.
@@ -360,14 +361,14 @@ test-mbt: build-zig generate
 	$(WITH_QUINT) quint run --main contract --step sampleStep --max-samples 1 --max-steps 1 --verbosity 0 \
 		specs/probe_lifecycle.qnt
 	$(WITH_QUINT) RPINGMESH_MBT_TRACES=$(MBT_TRACES) RPINGMESH_MBT_STEPS=$(MBT_STEPS) \
-		go test -race -count=1 -v -timeout 60m -run '^Test(ProbeLifecycle|Pinglist(Traces|Model)$$|Registration(Traces|Model))' \
+		go test -race -count=1 -v -timeout 60m -run '^Test(ProbeLifecycle|(Pinglist|RateLimiter)(Traces|Model)$$|Registration(Traces|Model))' \
 		./internal/agent ./internal/controller/registry
 
 # Choose the committed executions anew after a change of a model. Those of
 # registration.qnt need RPINGMESH_TEST_POSTGRES_URI, or they stay as they are.
 # An item is model:instance:executions:steps.
 MBT_UPDATES := probe_lifecycle:contract:500:30 probe_lifecycle:two_ack_pairs:500:30 \
-	registration:replayed:300:40 pinglist:replayed:100:60
+	registration:replayed:300:40 pinglist:replayed:100:60 rate_limiter:replayed:400:80
 update-mbt-traces: build-zig generate
 	$(QUINT_CHECK) --install-only
 	for item in $(MBT_UPDATES); do \
@@ -377,7 +378,7 @@ update-mbt-traces: build-zig generate
 			--max-samples "$$3" --n-traces "$$3" --max-steps "$$4" --verbosity 0 \
 			--out-itf "$(MBT_SAMPLES)/$$1/$$2/trace_{seq}.itf.json" "specs/$$1.qnt" || exit 1; \
 	done
-	RPINGMESH_MBT_UPDATE="$(MBT_SAMPLES)" go test -count=1 -run '^TestUpdate(ProbeLifecycle|Pinglist|Registration)Traces$$' \
+	RPINGMESH_MBT_UPDATE="$(MBT_SAMPLES)" go test -count=1 -run '^TestUpdate(ProbeLifecycle|Pinglist|RateLimiter|Registration)Traces$$' \
 		./internal/agent ./internal/controller/registry
 
 # Benchmarks of every non-e2e package, written to bench.txt (gitignored);

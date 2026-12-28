@@ -214,7 +214,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        model: [probe_lifecycle, cq_polling, responder_ack, event_ring, registration, pinglist]
+        model: [probe_lifecycle, cq_polling, responder_ack, event_ring, registration, pinglist, rate_limiter]
     steps:
       - name: Checkout code
         uses: actions/checkout@v7.0.1
@@ -233,8 +233,8 @@ jobs:
           node --version
           make test-quint QUINT_ONLY="$MODEL.qnt"
 
-  # Replay random executions of the models against the prober, the pinglists and
-  # the registry (make test-mbt), when quint runs. The log has the seed;
+  # Replay random executions of the models against the prober, the watchdog, the
+  # pinglists and the registry (make test-mbt), when quint runs. The log has the seed;
   # QUINT_SEED=<seed> make test-mbt repeats the run.
   mbt:
     name: mbt

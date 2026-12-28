@@ -712,7 +712,12 @@ func (p *Prober) probeLoop(ctx context.Context) {
 // Called only from the probe-loop goroutine, which owns passes and seen.
 func (p *Prober) nextSend(passes []sendPass, seen *seenGens, now time.Time) (*sendPass, time.Duration) {
 	p.refreshPasses(passes, seen, now)
+	return p.chooseSend(passes, now)
+}
 
+// chooseSend is nextSend without the refresh. Rates and targets may change
+// between the two, and between chooseSend and reserveSend.
+func (p *Prober) chooseSend(passes []sendPass, now time.Time) (*sendPass, time.Duration) {
 	var best *sendPass
 	bestWait := time.Duration(-1)
 	// soonestStart is the next restart of a finished pass that has targets;

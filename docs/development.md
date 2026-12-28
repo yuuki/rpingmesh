@@ -23,7 +23,7 @@ conventions.
 | `packaging/` | systemd units and nfpm package definitions |
 | `dashboards/`, `deploy/observability/` | Grafana dashboards, alert rules, local metrics stack |
 | `scripts/topology/` | Read-only tools for multi-rail ToR maps and QoS (`traffic_class`) facts |
-| `specs/`, `scripts/quint/` | Formal models of the probe life cycle, of CQ polling, of the responder's ACK pairs, of the event ring and of the controller's registrations and pinglists in Quint, and the runner of their checks |
+| `specs/`, `scripts/quint/` | Formal models of the probe life cycle, of CQ polling, of the responder's ACK pairs, of the event ring, of the controller's registrations and pinglists, and of the prober's rate limiters in Quint, and the runner of their checks |
 | `e2e/` | End-to-end tests (Docker, soft-RoCE) |
 | `docs/design/` | Design documents |
 
@@ -132,6 +132,19 @@ code; the BPF programs are left out because the verifier constrains how they
 can be split. To check locally, install cccc (a [release
 binary](https://github.com/moznion/cccc/releases) or `cargo install cccc-cli`)
 and run `make complexity`, which ranks the most complex functions.
+
+## Changing the rate limiters or the send schedule
+
+[specs/RATE_LIMITER.md](../specs/RATE_LIMITER.md) describes a formal model of when the
+prober sends: the rate limiter of each kind of target, the passes over the targets, and
+updates of the pinglists, the flows, the rate caps and the watchdog's multiplier in
+between. Ordinary Go tests replay a few committed executions against the prober and the
+watchdog (`TestRateLimiterTraces`), and run the whole probe loop under random changes
+(`TestProbeLoopKeepsRates`). After a change to `internal/probe/ratelimit.go`, to the probe loop
+in `prober.go` or to the ladder in `watchdog.go`, change the model accordingly, then run
+`make test-quint QUINT_ONLY=rate_limiter`, `make update-mbt-traces` and `make test-mbt`.
+The tests whose names end in `Today` in `prober_rate_loop_test.go` state known weaknesses:
+if a change repairs one, change its test and the model.
 
 ## Changing the Zig library
 

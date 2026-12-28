@@ -140,13 +140,14 @@ Each target is probed at
 min(1000 / probe_interval_ms, per-target cap for its type) × throttle multiplier
 ```
 
-probes per second. `probe_interval_ms` is a ceiling: a target never gets more
-than one probe per interval, so a cap has an effect only below
-`1000 / probe_interval_ms` (2 probes/s at the default). When a per-type cap
-and `target_probe_rate_per_second` are both `0`, the interval is the only
-limit. The self-protection multiplier scales this
-effective rate, so a throttle slows probing even when the cap is above the
-ceiling.
+probes per second. `probe_interval_ms` is a ceiling: while the targets and
+the rates stay the same, a target never gets more than one probe per
+interval ([specs/RATE_LIMITER.md](../specs/RATE_LIMITER.md#findings) has the
+exact bound), so a cap has an effect only below `1000 / probe_interval_ms`
+(2 probes/s at the default). When a per-type cap and
+`target_probe_rate_per_second` are both `0`, the interval is the only limit.
+The self-protection multiplier scales this effective rate, so a throttle
+slows probing even when the cap is above the ceiling.
 
 The Prober paces the two types independently: one goroutine interleaves them
 and always sends the probe whose type is due first, with sends spread evenly

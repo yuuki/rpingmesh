@@ -993,7 +993,7 @@ module replayed {
   import choices.*
   import rate_limiter(KINDS = [Mesh, Inter, Service], TICK = Set(1, 4, 12, 40, 1000), INTERVAL = Map(Mesh -> 12, Inter -> 12, Service -> 2),
     PINGLISTS = tuples(Set([], [1], [1, 2], [3, 1, 2]), Set([], [4], [6, 5, 4])).map(((m, i)) => Map(Mesh -> m, Inter -> i)),
-    FLOWS = Set([], [7], [7, 8, 9]), PERIODS = tuples(Set(0, 6, 24), Set(0, 480)).map(((m, i)) => Map(Mesh -> m, Inter -> i, Service -> 5)), LADDER = [1, 2, 4, 10],
+    FLOWS = Set([], [7], [7, 8, 9]), PERIODS = tuples(Set(0, 6, 24), Set(0, 1200)).map(((m, i)) => Map(Mesh -> m, Inter -> i, Service -> 5)), LADDER = [1, 2, 4, 10],
     SLOW = 100, LATE = 5, MAX_SLEEP = 1000, GAP = 0, CHANGES = EVERYTHING, CALMS = false, CODE = AGENT,
     WATCH = Set(), FROM_ATTEMPT = false, TARGET = 0, HORIZON = 8, UNIT = 0).*
 }

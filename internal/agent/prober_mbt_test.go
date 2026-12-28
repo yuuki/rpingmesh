@@ -1,15 +1,10 @@
 package agent
 
 import (
-	"crypto/sha256"
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
 	"reflect"
-	"regexp"
 	"slices"
-	"strconv"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -17,6 +12,7 @@ import (
 
 	quintconnect "github.com/senna-lang/quint-connect-go"
 	"github.com/senna-lang/quint-connect-go/mbt"
+	"github.com/yuuki/rpingmesh/internal/mbttest"
 	"github.com/yuuki/rpingmesh/internal/probe"
 	"github.com/yuuki/rpingmesh/internal/rdmabridge"
 	"github.com/yuuki/rpingmesh/proto/controller_agent"
@@ -31,179 +27,57 @@ import (
 // the clock is the fake clock of testing/synctest. The steps run one after
 // another; TestProbeLifecycleConcurrent runs the same functions in parallel.
 
-const (
-	mbtModel        = "../../specs/probe_lifecycle.qnt"
-	mbtTraceDir     = "testdata/probe_lifecycle"
-	mbtQuintVersion = "0.35.0" // as in specs/package.json
-	mbtDigest       = mbtTraceDir + "/model.sha256"
-	// mbtTimeout is the documented time after which a pending probe is stale.
-	// Not the prober's constant, which could be wrong.
-	mbtTimeout = 30 * time.Second
-)
+// mbtTimeout is the documented time after which a pending probe is stale. Not
+// the prober's constant, which could be wrong.
+const mbtTimeout = 30 * time.Second
 
-// mbtInstance is an instance of the model whose executions are replayed.
-type mbtInstance struct {
-	name       string
-	probes     int64  // PROBES of the instance
-	traceDir   string // its committed executions
-	situations func() []string
-	// rare are those of the situations that random executions may miss: the
-	// committed ones must reach them.
-	rare []string
+// lifecycleSuite: both instances are the design contract, so also what the probe
+// loop of today rules out, such as a sweep during a send, is replayed.
+var lifecycleSuite = mbttest.Suite{
+	Model: "../../specs/probe_lifecycle.qnt",
+	Dir:   "testdata/probe_lifecycle",
+	// The other parts (inputs applied, ages, history) show in these when they go
+	// wrong.
+	Observe: []string{"sending", "pending", "stamps", "results"},
+	Instances: []mbttest.Instance{
+		{Name: "contract", Situations: mbtSituations()},
+		// The network duplicates probes, so the responder answers them twice.
+		{Name: "two_ack_pairs", Dir: "two_ack_pairs", Situations: mbtPairSituations(), Rare: []string{mbtTwoCompletePairs}},
+	},
+	Replay: func(t *testing.T, instance mbttest.Instance, opts mbt.Options) map[string]int {
+		return replayModel(t, instance, opts, resultChanSize)
+	},
 }
 
-// Both instances are the design contract: also what the probe loop of today
-// rules out, such as a sweep during a send, is replayed.
-var mbtInstances = []mbtInstance{
-	{name: "contract", probes: 3, traceDir: mbtTraceDir, situations: mbtSituations},
-	// The network duplicates probes, so the responder answers them twice.
-	{name: "two_ack_pairs", probes: 2, traceDir: mbtTraceDir + "/two_ack_pairs", situations: mbtPairSituations,
-		rare: []string{mbtTwoCompletePairs}},
-}
-
-// forEachInstance runs test as a subtest for every replayed instance.
-func forEachInstance(t *testing.T, test func(*testing.T, mbtInstance)) {
-	for _, instance := range mbtInstances {
-		t.Run(instance.name, func(t *testing.T) { test(t, instance) })
-	}
-}
-
-// mbtFields are the parts of the model's state that are compared. The others
-// (inputs applied, ages, history) show in these when they go wrong.
-var mbtFields = []string{"sending", "pending", "stamps", "results"}
+// mbtProbes is PROBES of the instances.
+var mbtProbes = map[string]int64{"contract": 3, "two_ack_pairs": 2}
 
 // TestProbeLifecycleTraces replays the committed executions of the model.
-// Together they must reach every situation of their instance.
-func TestProbeLifecycleTraces(t *testing.T) {
-	if want, err := os.ReadFile(mbtDigest); err != nil || string(want) != modelDigest(t) {
-		t.Errorf("the committed executions are not of the current model: run make update-mbt-traces (%v)", err)
-	}
-	forEachInstance(t, func(t *testing.T, instance mbtInstance) {
-		seen := replayModel(t, instance, mbt.Options{FixtureOnly: true, Fixtures: itfFiles(t, instance.traceDir)}, resultChanSize, mbtFields)
-		requireSituations(t, instance.situations(), seen)
-	})
-}
+func TestProbeLifecycleTraces(t *testing.T) { lifecycleSuite.TestTraces(t) }
 
 // TestProbeLifecycleTracesStalledConsumer replays them with a consumer that
 // never reads a result: the prober drops the results, and the life cycle of
 // the probes stays the same.
 func TestProbeLifecycleTracesStalledConsumer(t *testing.T) {
-	forEachInstance(t, func(t *testing.T, instance mbtInstance) {
-		replayModel(t, instance, mbt.Options{FixtureOnly: true, Fixtures: itfFiles(t, instance.traceDir)}, 0, []string{"sending", "pending", "stamps"})
+	lifecycleSuite.ForEach(t, func(t *testing.T, instance mbttest.Instance) {
+		opts := lifecycleSuite.Committed(t, instance)
+		opts.Replay.Observe = []string{"sending", "pending", "stamps"}
+		replayModel(t, instance, opts, 0)
 	})
 }
 
-// TestProbeLifecycleModel samples fresh executions of the model and replays
-// them. It needs Quint: `make test-mbt` installs it and sets
-// RPINGMESH_MBT_TRACES, the number of executions of each instance. QUINT_SEED
-// repeats a run.
-func TestProbeLifecycleModel(t *testing.T) {
-	traces, err := strconv.Atoi(os.Getenv("RPINGMESH_MBT_TRACES"))
-	if err != nil || traces <= 0 {
-		t.Skip("set RPINGMESH_MBT_TRACES, or run make test-mbt")
-	}
-	steps, err := strconv.Atoi(os.Getenv("RPINGMESH_MBT_STEPS"))
-	if err != nil || steps <= 0 {
-		steps = 40
-	}
-	forEachInstance(t, func(t *testing.T, instance mbtInstance) {
-		t.Parallel()
-		seen := replayModel(t, instance, mbt.Options{
-			Model: mbtModel, Main: instance.name, Step: "sampleStep", QuintVersion: mbtQuintVersion,
-			MaxSamples: traces, Traces: traces, MaxSteps: steps,
-		}, resultChanSize, mbtFields)
-		requireSituations(t, slices.DeleteFunc(instance.situations(), func(situation string) bool {
-			return slices.Contains(instance.rare, situation)
-		}), seen)
-	})
-}
+// TestProbeLifecycleModel samples fresh executions (make test-mbt).
+func TestProbeLifecycleModel(t *testing.T) { lifecycleSuite.TestModel(t) }
 
-// TestUpdateProbeLifecycleTraces writes, for each instance, a small choice of
-// the executions in RPINGMESH_MBT_UPDATE/<instance> that reaches every
-// situation over the committed ones.
-// Run `make update-mbt-traces` after a change of the model.
-func TestUpdateProbeLifecycleTraces(t *testing.T) {
-	dir := os.Getenv("RPINGMESH_MBT_UPDATE")
-	if dir == "" {
-		t.Skip("run make update-mbt-traces")
-	}
-	forEachInstance(t, func(t *testing.T, instance mbtInstance) { updateTraces(t, instance, dir) })
-	if t.Failed() {
-		return
-	}
-	if err := os.WriteFile(mbtDigest, []byte(modelDigest(t)), 0o644); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func updateTraces(t *testing.T, instance mbtInstance, dir string) {
-	t.Helper()
-	files := itfFiles(t, filepath.Join(dir, instance.name))
-	reached := map[string]map[string]int{}
-	for _, file := range files {
-		reached[file] = replayModel(t, instance, mbt.Options{FixtureOnly: true, Fixtures: []string{file}}, resultChanSize, mbtFields)
-	}
-	var written []string
-	for missing := instance.situations(); len(missing) > 0; {
-		// The execution that reaches the most of what is missing.
-		reaches := func(file string) int {
-			n := 0
-			for _, situation := range missing {
-				n += min(reached[file][situation], 1)
-			}
-			return n
-		}
-		best := slices.MaxFunc(files, func(a, b string) int { return reaches(a) - reaches(b) })
-		if reaches(best) == 0 {
-			t.Fatalf("no execution reached: %v", missing)
-		}
-		missing = slices.DeleteFunc(missing, func(situation string) bool { return reached[best][situation] > 0 })
-		raw, err := os.ReadFile(best)
-		if err != nil {
-			t.Fatal(err)
-		}
-		name := filepath.Join(instance.traceDir, fmt.Sprintf("trace_%d.itf.json", len(written)))
-		if err := os.WriteFile(name, raw, 0o644); err != nil {
-			t.Fatal(err)
-		}
-		written = append(written, name)
-	}
-	for _, file := range itfFiles(t, instance.traceDir) {
-		if !slices.Contains(written, file) {
-			t.Errorf("%s is left from an earlier choice: remove it", file)
-		}
-	}
-}
-
-// modelDigest identifies the model without its comments and layout.
-func modelDigest(t *testing.T) string {
-	t.Helper()
-	raw, err := os.ReadFile(mbtModel)
-	if err != nil {
-		t.Fatal(err)
-	}
-	code := regexp.MustCompile(`//[^\n]*`).ReplaceAllString(string(raw), "")
-	return fmt.Sprintf("%x\n", sha256.Sum256([]byte(strings.Join(strings.Fields(code), " "))))
-}
-
-func itfFiles(t *testing.T, dir string) []string {
-	t.Helper()
-	files, err := filepath.Glob(filepath.Join(dir, "*.itf.json"))
-	if err != nil || len(files) == 0 {
-		t.Fatalf("no trace of the probe life cycle in %s: %v", dir, err)
-	}
-	return files
-}
+// TestUpdateProbeLifecycleTraces chooses the committed executions anew (make
+// update-mbt-traces).
+func TestUpdateProbeLifecycleTraces(t *testing.T) { lifecycleSuite.Update(t) }
 
 // replayModel replays the executions opts names, each with a new Prober whose
 // result channel holds resultBuf results. It returns how often the executions
 // reached each situation.
-func replayModel(t *testing.T, instance mbtInstance, opts mbt.Options, resultBuf int, fields []string) map[string]int {
+func replayModel(t *testing.T, instance mbttest.Instance, opts mbt.Options, resultBuf int) map[string]int {
 	t.Helper()
-	opts.Replay = quintconnect.Config{
-		StatePath: []string{instance.name + "::probe_lifecycle::s"},
-		Observe:   fields,
-	}
 	seen := map[string]int{}
 	synctest.Test(t, func(t *testing.T) {
 		var last *lifecycleDriver
@@ -217,23 +91,11 @@ func replayModel(t *testing.T, instance mbtInstance, opts mbt.Options, resultBuf
 			if last != nil {
 				last.close()
 			}
-			last = newLifecycleDriver(instance.probes, resultBuf, seen)
+			last = newLifecycleDriver(mbtProbes[instance.Name], resultBuf, seen)
 			return last
 		}, opts)
 	})
 	return seen
-}
-
-// requireSituations fails the test when the executions missed a situation:
-// otherwise a pass could mean that nothing interesting happened.
-func requireSituations(t *testing.T, situations []string, seen map[string]int) {
-	t.Helper()
-	for _, situation := range situations {
-		if seen[situation] == 0 {
-			t.Errorf("no execution reached: %s", situation)
-		}
-		t.Logf("%6d  %s", seen[situation], situation)
-	}
 }
 
 func mbtSituations() []string {

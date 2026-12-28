@@ -447,3 +447,20 @@ func TestGetPinglist_ForwardsRequestPlane(t *testing.T) {
 		}
 	}
 }
+
+// TestRegisterAgent_KeepsGIDSpelling states what the service does today: any
+// spelling of a GID is accepted and passed on as it is, although the registry's
+// key is the text. Agents send one spelling, but a client with another one gets
+// a second row for the same RNIC; see Findings in specs/CONTROLLER.md.
+func TestRegisterAgent_KeepsGIDSpelling(t *testing.T) {
+	reg := &fakeRegistry{}
+	const spelling = "FE80:0:0:0:0:0:0:1"
+	if _, err := newTestService(reg).RegisterAgent(context.Background(), &controller_agent.AgentRegistrationRequest{
+		AgentId: "agent-1", Rnics: []*controller_agent.RnicInfo{{Gid: spelling, Qpn: 1}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := reg.lastRnics[0].GetGid(); got != spelling {
+		t.Errorf("registered GID = %q, want %q", got, spelling)
+	}
+}

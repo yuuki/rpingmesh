@@ -330,10 +330,11 @@ test-integration: test-e2e-controller
 # ---------------------------------------------------------------------------
 # Formal models of the probe life cycle (specs/README.md), of CQ polling
 # (specs/CQ_POLLING.md; test-quint only), of the responder's ACK pairs
-# (specs/RESPONDER_ACK.md; test-quint only) and of the event ring
-# (specs/EVENT_RING.md; test-quint only). Needs Node.js 20 and,
+# (specs/RESPONDER_ACK.md; test-quint only), of the event ring
+# (specs/EVENT_RING.md; test-quint only) and of the controller's
+# registrations and pinglists (specs/CONTROLLER.md). Needs Node.js 20 and,
 # for test-quint, Java 21. Not part of `make check`, which replays the committed
-# executions of the model as ordinary Go tests. CI runs both every week and on
+# executions of the models as ordinary Go tests. CI runs both every week and on
 # demand (.github/workflows/test.yml), not on pull requests.
 # ---------------------------------------------------------------------------
 
@@ -347,8 +348,11 @@ MBT_SAMPLES := $(CURDIR)/.cache/mbt-samples
 test-quint:
 	$(QUINT_CHECK) --jobs $(QUINT_JOBS) --only "$(QUINT_ONLY)"
 
-# Model-based test: sample executions of the model and replay them, and the
-# committed ones, against the prober. No RDMA hardware.
+# Model-based tests: sample executions of the models and replay them, and the
+# committed ones, against the prober, the pinglists and the registry. No RDMA
+# hardware. The registry needs a database, or its tests skip:
+# RPINGMESH_TEST_POSTGRES_URI, and RPINGMESH_TEST_RQLITE_URI, whose table rnics
+# they empty.
 test-mbt: build-zig generate
 	$(QUINT_CHECK) --install-only
 	@# The first run downloads Quint's simulator. The tests run Quint twice at the
@@ -356,18 +360,25 @@ test-mbt: build-zig generate
 	$(WITH_QUINT) quint run --main contract --step sampleStep --max-samples 1 --max-steps 1 --verbosity 0 \
 		specs/probe_lifecycle.qnt
 	$(WITH_QUINT) RPINGMESH_MBT_TRACES=$(MBT_TRACES) RPINGMESH_MBT_STEPS=$(MBT_STEPS) \
-		go test -race -count=1 -v -timeout 60m -run '^TestProbeLifecycle' ./internal/agent
+		go test -race -count=1 -v -timeout 60m -run '^Test(ProbeLifecycle|Pinglist(Traces|Model)$$|Registration(Traces|Model))' \
+		./internal/agent ./internal/controller/registry
 
-# Choose the committed executions anew after a change of the model.
+# Choose the committed executions anew after a change of a model. Those of
+# registration.qnt need RPINGMESH_TEST_POSTGRES_URI, or they stay as they are.
+# An item is model:instance:executions:steps.
+MBT_UPDATES := probe_lifecycle:contract:500:30 probe_lifecycle:two_ack_pairs:500:30 \
+	registration:replayed:300:40 pinglist:replayed:100:60
 update-mbt-traces: build-zig generate
 	$(QUINT_CHECK) --install-only
-	mkdir -p "$(MBT_SAMPLES)/contract" "$(MBT_SAMPLES)/two_ack_pairs"
-	for main in contract two_ack_pairs; do \
-		$(WITH_QUINT) quint run --mbt --main $$main --step sampleStep --seed 1 --max-samples 500 --n-traces 500 \
-			--max-steps 30 --verbosity 0 --out-itf "$(MBT_SAMPLES)/$$main/trace_{seq}.itf.json" \
-			specs/probe_lifecycle.qnt || exit 1; \
+	for item in $(MBT_UPDATES); do \
+		set -- $$(echo "$$item" | tr : ' '); \
+		mkdir -p "$(MBT_SAMPLES)/$$1/$$2"; \
+		$(WITH_QUINT) quint run --mbt --main "$$2" --step sampleStep --seed 1 \
+			--max-samples "$$3" --n-traces "$$3" --max-steps "$$4" --verbosity 0 \
+			--out-itf "$(MBT_SAMPLES)/$$1/$$2/trace_{seq}.itf.json" "specs/$$1.qnt" || exit 1; \
 	done
-	RPINGMESH_MBT_UPDATE="$(MBT_SAMPLES)" go test -count=1 -run '^TestUpdateProbeLifecycleTraces$$' ./internal/agent
+	RPINGMESH_MBT_UPDATE="$(MBT_SAMPLES)" go test -count=1 -run '^TestUpdate(ProbeLifecycle|Pinglist|Registration)Traces$$' \
+		./internal/agent ./internal/controller/registry
 
 # Benchmarks of every non-e2e package, written to bench.txt (gitignored);
 # compare two runs with benchstat. Linux only, like test-race.
@@ -582,8 +593,8 @@ help:
 	@echo "  bench                Run Go benchmarks into bench.txt (compare with benchstat)"
 	@echo "  vuln                 govulncheck ./..."
 	@echo "  test-quint           Model-check the models in specs/ with TLC and Apalache (Node.js, Java)"
-	@echo "  test-mbt             Replay sampled executions of the model against the prober (Node.js)"
-	@echo "  update-mbt-traces    Choose the committed executions anew after a change of the model"
+	@echo "  test-mbt             Replay sampled executions of the models against the implementation (Node.js)"
+	@echo "  update-mbt-traces    Choose the committed executions anew after a change of a model"
 	@echo "  test-zig             Run Zig unit tests (zig build test)"
 	@echo "  test-scripts         Run the Python tests of scripts/topology/ and scripts/quint/"
 	@echo "  vet                  Run go vet ./..."

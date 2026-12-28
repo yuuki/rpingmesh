@@ -23,7 +23,7 @@ conventions.
 | `packaging/` | systemd units and nfpm package definitions |
 | `dashboards/`, `deploy/observability/` | Grafana dashboards, alert rules, local metrics stack |
 | `scripts/topology/` | Read-only tools for multi-rail ToR maps and QoS (`traffic_class`) facts |
-| `specs/`, `scripts/quint/` | Formal models of the probe life cycle, of CQ polling, of the responder's ACK pairs and of the event ring in Quint, and the runner of their checks |
+| `specs/`, `scripts/quint/` | Formal models of the probe life cycle, of CQ polling, of the responder's ACK pairs, of the event ring and of the controller's registrations and pinglists in Quint, and the runner of their checks |
 | `e2e/` | End-to-end tests (Docker, soft-RoCE) |
 | `docs/design/` | Design documents |
 
@@ -40,7 +40,7 @@ make test-race      # Go tests with the race detector (Linux: every package exce
 make test-zig       # Zig unit tests (needs libibverbs headers, not hardware)
 make test-scripts   # Python tests of scripts/topology/ and scripts/quint/ (standard library only)
 make test-quint     # model-check the formal models in specs/ (Node.js 20, Java 21)
-make test-mbt       # replay random executions of the probe life cycle against the prober (Node.js 20)
+make test-mbt       # replay random executions of the models against the implementation (Node.js 20)
 make test-fuzz      # every Go fuzz target for FUZZTIME (default 30s)
 make bench          # benchmarks into bench.txt (compare runs with benchstat)
 make lint           # golangci-lint and go mod tidy -diff
@@ -103,6 +103,18 @@ send slots and address handles, failed sends and the shutdown. No test compares
 the code with it. After a change to one of these in `responder.go`, `packet.zig`,
 `cq.zig`, `types.zig` or `queue.zig`, change the model accordingly and run
 `make test-quint QUINT_ONLY=responder_ack`.
+
+## Changing registration or pinglists
+
+[specs/CONTROLLER.md](../specs/CONTROLLER.md) describes two formal models: how agents
+register their RNICs in rqlite or PostgreSQL, and how the controller and the agent's
+cluster monitor make and keep the pinglists. Ordinary Go tests replay a few committed
+executions against the code (`TestPinglistTraces`, and `TestRegistrationTraces…` if
+`RPINGMESH_TEST_POSTGRES_URI` or `RPINGMESH_TEST_RQLITE_URI` is set). After a change to
+`internal/controller/registry/`, `internal/controller/pinglist/` or
+`cluster_monitor.go`, also run `make test-mbt` with a database. After a change to a
+model, run `make test-quint update-mbt-traces test-mbt`. `overlap_test.go` states
+deviations that are known: when you repair one, change the test and the model.
 
 ## Code complexity
 

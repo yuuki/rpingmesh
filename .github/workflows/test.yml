@@ -203,18 +203,18 @@ jobs:
   # Model-check every model in specs/ (make test-quint), each in a job of its
   # own; make test-scripts fails if a model is missing here. Weekly and on demand
   # only: it takes minutes and would hold up pull requests, which replay the
-  # committed executions of the model in unit. check.py allows 15 minutes for
+  # committed executions of the models in unit. check.py allows 15 minutes for
   # one check; the job allows more, so that check.py can report a check that
   # timed out.
   quint:
     name: quint (${{ matrix.model }})
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
-        model: [probe_lifecycle, cq_polling, responder_ack, event_ring]
+        model: [probe_lifecycle, cq_polling, responder_ack, event_ring, registration, pinglist]
     steps:
       - name: Checkout code
         uses: actions/checkout@v7.0.1
@@ -233,14 +233,32 @@ jobs:
           node --version
           make test-quint QUINT_ONLY="$MODEL.qnt"
 
-  # Replay random executions of the model against the prober (make test-mbt),
-  # when quint runs. The log has the seed; QUINT_SEED=<seed> make test-mbt
-  # repeats the run.
+  # Replay random executions of the models against the prober, the pinglists and
+  # the registry (make test-mbt), when quint runs. The log has the seed;
+  # QUINT_SEED=<seed> make test-mbt repeats the run.
   mbt:
     name: mbt
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 45
+    # Throwaway databases for the registry: both that it supports.
+    services:
+      postgres:
+        image: postgres:15.19
+        env:
+          # Not a secret: the server lives only as long as this job.
+          POSTGRES_PASSWORD: rpingmesh-ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U postgres"
+          --health-interval 3s
+          --health-timeout 5s
+          --health-retries 20
+      rqlite:
+        image: rqlite/rqlite:10.7.5
+        ports:
+          - 4001:4001
     steps:
       - name: Checkout code
         uses: actions/checkout@v7.0.1
@@ -269,7 +287,12 @@ jobs:
           echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
 
       # Node.js, for Quint, comes with the runner image.
-      - name: Replay sampled executions of the model
+      - name: Replay sampled executions of the models
+        env:
+          RPINGMESH_TEST_POSTGRES_URI: postgres://postgres:rpingmesh-ci@127.0.0.1:5432/postgres?sslmode=disable
+          # The node gives its container's host name as its address, which the
+          # runner cannot resolve.
+          RPINGMESH_TEST_RQLITE_URI: http://127.0.0.1:4001?disableClusterDiscovery=true
         run: |
           node --version
           make test-mbt

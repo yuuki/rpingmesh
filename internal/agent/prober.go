@@ -160,6 +160,9 @@ type Prober struct {
 	// service targets (the paper's 10 ms service-tracing interval); 0 means
 	// probeInterval. Read only by the probe-loop goroutine; set before Start.
 	serviceInterval time.Duration
+	// sendTurn is the index of the pass that goes first when several are ready
+	// (see chooseSend). Owned by the probe-loop goroutine.
+	sendTurn int
 
 	// flowLabelRotationPeriodSec is the period over which the rotating subset
 	// of each target's flow-label set is refreshed. Read only by the
@@ -641,7 +644,8 @@ func (ps *sendPass) active() bool { return ps.next < len(ps.targets) }
 //
 // The types are scheduled independently from this single goroutine: each
 // iteration sends the probe whose type limiter is ready soonest, so a type
-// whose cap binds delays only its own sends. The sends must stay on one
+// whose cap binds delays only its own sends. Types that are ready take turns, so
+// slow sends slow all of them down but starve none. The sends must stay on one
 // goroutine: the Zig send path waits for its completion through a single
 // per-queue slot, so concurrent SendProbe calls would steal each other's
 // completions. A pass starts at most once per passInterval, which keeps the
@@ -717,6 +721,11 @@ func (p *Prober) nextSend(passes []sendPass, seen *seenGens, now time.Time) (*se
 
 // chooseSend is nextSend without the refresh. Rates and targets may change
 // between the two, and between chooseSend and reserveSend.
+//
+// Passes that are ready at the same time take turns: a zero wait gives the pass
+// after the returned one the next turn. Otherwise sends that take as long as the
+// first pass's slot interval would leave nothing for the others, because the
+// first pass would be ready again after each of them.
 func (p *Prober) chooseSend(passes []sendPass, now time.Time) (*sendPass, time.Duration) {
 	var best *sendPass
 	bestWait := time.Duration(-1)
@@ -725,7 +734,9 @@ func (p *Prober) chooseSend(passes []sendPass, now time.Time) (*sendPass, time.D
 	// type), which only need a wake-up when nothing else is scheduled.
 	soonestStart := time.Duration(-1)
 	soonestAny := time.Duration(-1)
-	for i := range passes {
+	bestIndex := 0
+	for n := range passes {
+		i := (p.sendTurn + n) % len(passes)
 		ps := &passes[i]
 		if !ps.active() {
 			w := ps.notBefore.Sub(now)
@@ -739,7 +750,7 @@ func (p *Prober) chooseSend(passes []sendPass, now time.Time) (*sendPass, time.D
 		}
 		w := p.sendDelay(ps.ptype, now)
 		if best == nil || w < bestWait {
-			best, bestWait = ps, w
+			best, bestWait, bestIndex = ps, w, i
 		}
 	}
 	if best == nil {
@@ -752,6 +763,9 @@ func (p *Prober) chooseSend(passes []sendPass, now time.Time) (*sendPass, time.D
 		// A finished pass restarts before the active pass's next slot; wake
 		// up for it so its first probe is not delayed.
 		return nil, soonestStart
+	}
+	if bestWait == 0 {
+		p.sendTurn = (bestIndex + 1) % len(passes)
 	}
 	return best, bestWait
 }

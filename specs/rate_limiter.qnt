@@ -15,7 +15,7 @@ module choices {
   type Kind = Mesh | Inter | Service
 
   // What the implementation does. The first group is true in it. The second one has
-  // three repairs, which it does not have.
+  // two repairs, which it does not have.
   type Mechanisms = {
     books: bool,                 // a send takes a slot of its limiter
     no_credit: bool,             // slots that pass unused are lost
@@ -26,9 +26,9 @@ module choices {
     keeps_other: bool,           // new flows do not restart the pinglist passes
     keeps_failed: bool,          // a failed send gives no slot back
     recovers: bool,              // the watchdog also goes back up
+    rotates: bool,               // kinds that are ready take turns
 
     limits_empty: bool,          // a kind without targets keeps its limiter on
-    rotates: bool,               // kinds that are ready take turns
     knows_new: bool,             // the loop wakes up for a pass that an update cut short
   }
 
@@ -40,8 +40,8 @@ module choices {
   // The implementation.
   pure val AGENT: Mechanisms = {
     books: true, no_credit: true, keeps_next: true, keeps_slow: true, recounts: true, spaces_restarts: true,
-    keeps_other: true, keeps_failed: true, recovers: true,
-    limits_empty: false, rotates: false, knows_new: false,
+    keeps_other: true, keeps_failed: true, recovers: true, rotates: true,
+    limits_empty: false, knows_new: false,
   }
 }
 
@@ -99,6 +99,7 @@ module rate_limiter {
     passes: Kind -> Pass,
     loop: Loop,
     lag: int,
+    turn: int,                   // the kind that goes first among those that are ready
     // The configuration, which other goroutines change.
     lists: Kind -> List[int],
     periods: Kind -> int,
@@ -109,7 +110,6 @@ module rate_limiter {
     // The environment.
     calm: bool,                  // nothing changes any more
     gap: int,                    // ticks since the last update of a list, up to GAP
-    turn: int,                   // only with "rotates"
     window: Window,
   }
 
@@ -792,9 +792,9 @@ module three_live {
 // A send can take as long as the interval of the mesh.
 module slow_sends {
   import choices.*
-  import rate_limiter(KINDS = [Mesh, Inter], TICK = Set(1), INTERVAL = Map(Mesh -> 4, Inter -> 4),
+  import rate_limiter(KINDS = [Mesh, Inter, Service], TICK = Set(1), INTERVAL = Map(Mesh -> 4, Inter -> 4, Service -> 2),
     PINGLISTS = Set(Map(Mesh -> [1, 2], Inter -> [3])),
-    FLOWS = Set([]), PERIODS = Set(Map(Mesh -> 0, Inter -> 0)), LADDER = [1, 2],
+    FLOWS = Set([4]), PERIODS = Set(Map(Mesh -> 0, Inter -> 0, Service -> 2)), LADDER = [1, 2],
     SLOW = 2, LATE = 1, MAX_SLEEP = 10, GAP = 0, CHANGES = Set(Lists), CALMS = true, CODE = AGENT,
     WATCH = Set(), FROM_ATTEMPT = false, TARGET = 0, HORIZON = 8, UNIT = 0).*
 }
@@ -819,12 +819,13 @@ module endless_updates {
     WATCH = Set(), FROM_ATTEMPT = false, TARGET = 0, HORIZON = 8, UNIT = 0).*
 }
 
-// Endless changes of the traced flows.
+// Endless changes of the traced flows. With two kinds only, the flows would always get
+// their turn before the next change.
 module flow_churn {
   import choices.*
-  import rate_limiter(KINDS = [Mesh, Service], TICK = Set(1), INTERVAL = Map(Mesh -> 4, Service -> 2),
-    PINGLISTS = Set(Map(Mesh -> [1, 2])),
-    FLOWS = Set([4, 5], [5, 4]), PERIODS = Set(Map(Mesh -> 0, Service -> 3)), LADDER = [1, 2],
+  import rate_limiter(KINDS = [Mesh, Inter, Service], TICK = Set(1), INTERVAL = Map(Mesh -> 4, Inter -> 4, Service -> 2),
+    PINGLISTS = Set(Map(Mesh -> [1], Inter -> [3])),
+    FLOWS = Set([4, 5], [5, 4]), PERIODS = Set(Map(Mesh -> 0, Inter -> 0, Service -> 3)), LADDER = [1, 2],
     SLOW = 1, LATE = 1, MAX_SLEEP = 10, GAP = 0, CHANGES = Set(Flows), CALMS = false, CODE = AGENT,
     WATCH = Set(), FROM_ATTEMPT = false, TARGET = 0, HORIZON = 8, UNIT = 0).*
 }
@@ -832,9 +833,19 @@ module flow_churn {
 // The same, but a pass can begin before the next change.
 module spaced_flows {
   import choices.*
+  import rate_limiter(KINDS = [Mesh, Inter, Service], TICK = Set(1), INTERVAL = Map(Mesh -> 4, Inter -> 4, Service -> 2),
+    PINGLISTS = Set(Map(Mesh -> [1], Inter -> [3])),
+    FLOWS = Set([4, 5], [5, 4]), PERIODS = Set(Map(Mesh -> 0, Inter -> 0, Service -> 3)), LADDER = [1, 2],
+    SLOW = 1, LATE = 1, MAX_SLEEP = 10, GAP = 8, CHANGES = Set(Flows), CALMS = false, CODE = AGENT,
+    WATCH = Set(), FROM_ATTEMPT = false, TARGET = 0, HORIZON = 8, UNIT = 0).*
+}
+
+// A pass can begin, but not always end, before the next change.
+module cut_flows {
+  import choices.*
   import rate_limiter(KINDS = [Mesh, Service], TICK = Set(1), INTERVAL = Map(Mesh -> 4, Service -> 2),
     PINGLISTS = Set(Map(Mesh -> [1, 2])),
-    FLOWS = Set([4, 5], [5, 4]), PERIODS = Set(Map(Mesh -> 0, Service -> 3)), LADDER = [1, 2],
+    FLOWS = Set([4, 5], [5, 4]), PERIODS = Set(Map(Mesh -> 0, Service -> 4)), LADDER = [1, 2],
     SLOW = 1, LATE = 1, MAX_SLEEP = 10, GAP = 5, CHANGES = Set(Flows), CALMS = false, CODE = AGENT,
     WATCH = Set(), FROM_ATTEMPT = false, TARGET = 0, HORIZON = 8, UNIT = 0).*
 }
@@ -850,16 +861,6 @@ module limits_empty {
     FLOWS = Set([]), PERIODS = Set(Map(Mesh -> 0)), LADDER = [1, 2],
     SLOW = 1, LATE = 1, MAX_SLEEP = 10, GAP = 0, CHANGES = Set(Lists), CALMS = false, CODE = { ...AGENT, limits_empty: true },
     WATCH = Set(Mesh), FROM_ATTEMPT = false, TARGET = 0, HORIZON = 8, UNIT = 0).*
-}
-
-// Kinds that are ready take turns.
-module rotating {
-  import choices.*
-  import rate_limiter(KINDS = [Mesh, Inter], TICK = Set(1), INTERVAL = Map(Mesh -> 4, Inter -> 4),
-    PINGLISTS = Set(Map(Mesh -> [1, 2], Inter -> [3])),
-    FLOWS = Set([]), PERIODS = Set(Map(Mesh -> 0, Inter -> 0)), LADDER = [1, 2],
-    SLOW = 2, LATE = 1, MAX_SLEEP = 10, GAP = 0, CHANGES = Set(Lists), CALMS = true, CODE = { ...AGENT, rotates: true },
-    WATCH = Set(), FROM_ATTEMPT = false, TARGET = 0, HORIZON = 8, UNIT = 0).*
 }
 
 // The loop wakes up for a pass that an update cut short.
@@ -953,6 +954,16 @@ module refunds {
     FLOWS = Set([]), PERIODS = Set(Map(Mesh -> 0)), LADDER = [1, 2],
     SLOW = 1, LATE = 1, MAX_SLEEP = 10, GAP = 0, CHANGES = EVERYTHING, CALMS = false, CODE = { ...AGENT, keeps_failed: false },
     WATCH = Set(Mesh), FROM_ATTEMPT = true, TARGET = 0, HORIZON = 8, UNIT = 0).*
+}
+
+// Among the kinds that are ready, the first one always goes first.
+module mesh_first {
+  import choices.*
+  import rate_limiter(KINDS = [Mesh, Inter], TICK = Set(1), INTERVAL = Map(Mesh -> 4, Inter -> 4),
+    PINGLISTS = Set(Map(Mesh -> [1, 2], Inter -> [3])),
+    FLOWS = Set([]), PERIODS = Set(Map(Mesh -> 0, Inter -> 0)), LADDER = [1, 2],
+    SLOW = 2, LATE = 1, MAX_SLEEP = 10, GAP = 0, CHANGES = Set(Lists), CALMS = true, CODE = { ...AGENT, rotates: false },
+    WATCH = Set(), FROM_ATTEMPT = false, TARGET = 0, HORIZON = 8, UNIT = 0).*
 }
 
 // The watchdog never goes back up.

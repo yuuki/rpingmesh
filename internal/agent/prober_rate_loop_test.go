@@ -258,24 +258,37 @@ func TestSendAfterLastTargetToday(t *testing.T) {
 	}
 }
 
-// TestSlowSendsStarveOtherKindsToday: when every send takes as long as the interval of
-// the ToR mesh, a mesh target is ready at every look, and the loop prefers the mesh.
-func TestSlowSendsStarveOtherKindsToday(t *testing.T) {
-	for _, c := range []struct {
-		cost    time.Duration
-		starved bool
-	}{{39 * time.Millisecond, false}, {40 * time.Millisecond, true}} {
+// TestSlowSendsStarveNoKind: when every send takes as long as the interval of the ToR
+// mesh, or longer, a mesh target is ready at every look. The other kinds still get their
+// turns.
+func TestSlowSendsStarveNoKind(t *testing.T) {
+	for _, cost := range []time.Duration{39 * time.Millisecond, 40 * time.Millisecond, 200 * time.Millisecond} {
 		synctest.Test(t, func(t *testing.T) {
 			p := loopProber()
 			p.UpdateTargets(pinglistOf(3, 1)) // the mesh: one send every 40 ms
 			p.UpdateServiceTargets(flowsOf(1), nil)
-			run := startLoop(t, p, func() time.Duration { return c.cost })
+			run := startLoop(t, p, func() time.Duration { return cost })
 			time.Sleep(time.Minute)
 			sent := run.stop()
-			mesh, inter, flows := len(sentTo(sent, 1, 100)), len(sentTo(sent, 101, 200)), len(sentTo(sent, 201, 300))
-			t.Logf("sends of %v: %d to the mesh, %d to the other ToR, %d to the flow", c.cost, mesh, inter, flows)
-			if starved := inter == 0 && flows == 0; mesh == 0 || starved != c.starved {
-				t.Errorf("sends of %v: others starved: %t, want %t", c.cost, starved, c.starved)
+			mesh, inter, flows := sentTo(sent, 1, 100), sentTo(sent, 101, 200), sentTo(sent, 201, 300)
+			t.Logf("sends of %v: %d to the mesh, %d to the other ToR, %d to the flow", cost, len(mesh), len(inter), len(flows))
+			for _, kind := range []struct {
+				name     string
+				at       []time.Time
+				interval time.Duration // without slow sends
+			}{{"mesh", mesh, loopInterval / 3}, {"other ToR", inter, loopInterPeriod}, {"flow", flows, loopServicePeriod}} {
+				at := kind.at
+				// The slot can come during a send, and then each other kind has one turn.
+				limit := kind.interval + 3*cost
+				for i := 1; i < len(at); i++ {
+					if gap := at[i].Sub(at[i-1]); gap > limit {
+						t.Errorf("sends of %v: %v between two probes to the %s, want at most %v", cost, gap, kind.name, limit)
+						break
+					}
+				}
+				if len(at) < 2 {
+					t.Errorf("sends of %v: %d probes to the %s", cost, len(at), kind.name)
+				}
 			}
 		})
 	}

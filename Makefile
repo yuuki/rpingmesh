@@ -83,8 +83,9 @@ BENCH_COUNT                ?= 6
 APALACHE_VERSION           ?= 0.62.4
 APALACHE_SHA256            ?= 8ac8488422c30d552735bae11b92a2d014d8e02e8608702acc08f9a2d8a9abb2
 QUINT_HOME                 ?= $(CURDIR)/.cache/quint
-# Checks that test-quint runs at the same time, and a text that selects some.
-QUINT_JOBS                 ?= 3
+# Checks that test-quint runs at the same time, and a text that selects some. TLC
+# may use 8 GB for each, so three large checks need more than a runner's 16 GB.
+QUINT_JOBS                 ?= 2
 QUINT_ONLY                 ?=
 # Executions that test-mbt samples and their steps. QUINT_SEED=<seed> repeats
 # a run; the test logs the seed.

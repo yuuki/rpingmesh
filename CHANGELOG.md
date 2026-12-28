@@ -128,6 +128,10 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- Slow sends no longer stop the inter-ToR and service-tracing probes. When
+  every send took as long as the slot interval of the ToR-mesh probes or
+  longer (5 ms for 100 targets by default), the prober sent only ToR-mesh
+  probes. Types that are due at the same time now take turns.
 - A copy of an ACK, which the network can deliver, no longer replaces T5 or T6
   of the first copy while the prober waits for the rest of the probe. The
   network RTT (T5) or the prober delay (T6) was then too large by the delay of

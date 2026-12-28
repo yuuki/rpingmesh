@@ -91,7 +91,7 @@ func rateSituations() []string {
 	out := []string{
 		"slept until a slot", "slept until a pass", "slept for the longest time", "slept without targets",
 		"slept past the start of a pass that an update had cut",
-		"several kinds ready at the same time", "flows in another order than their list",
+		"several kinds ready at the same time", "a kind went before an earlier one that was ready", "flows in another order than their list",
 		"multiplier changed between check and booking", "caps changed between check and booking", "pinglist changed between check and booking",
 		"permit before its slot", "permit of a limiter that was off",
 		"pinglist update cut a pass", "pinglist update kept the pass of the flows",
@@ -320,10 +320,13 @@ func (d *rateDriver) choose(x int64) error {
 			}
 		}
 	}
-	ready := 0
+	ready, first := 0, -1
 	for i := range d.passes {
 		if d.passes[i].active() && d.prober.sendDelay(d.passes[i].ptype, d.read) == 0 {
 			ready++
+			if first < 0 {
+				first = i
+			}
 		}
 	}
 	if ready > 1 {
@@ -336,6 +339,9 @@ func (d *rateDriver) choose(x int64) error {
 	target := pass.targets[pass.next]
 	pass.next++
 	i := slices.IndexFunc(d.passes[:], func(ps sendPass) bool { return ps.ptype == pass.ptype })
+	if i > first {
+		d.seen["a kind went before an earlier one that was ready"]++
+	}
 	d.loop("Allowed", rateKinds[i], rateTargetID(target), 0)
 	return nil
 }

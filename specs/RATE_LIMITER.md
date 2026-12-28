@@ -25,13 +25,13 @@ make test-mbt
   time and however the configuration changes.
 - When a kind loses all its targets, one probe can escape the limiter; see [finding
   1](#findings).
-- If the sends are fast enough and the updates of the lists are not too close, every
-  target is served. Slow sends can starve two of the three kinds for as long as they are
-  slow; see [finding 2](#findings).
+- If the updates of the lists are not too close, every target is served, also when the
+  sends are slow.
 - After an overload the full rate comes back.
 - The prober and the watchdog agreed with the model in every step of 1000 new random
   executions.
-- No finding is repaired here. The models checked repairs for three of them.
+- [Finding 2](#findings), slow sends that starve two of the three kinds, is repaired. The
+  others are not. The model checked repairs for two of them.
 
 ## What the code does
 
@@ -56,8 +56,8 @@ next permit on.
 
 ## Findings
 
-Each has a counterexample in `checks.json`. The first four also have a test that states
-today's behaviour. A repair makes the test fail: then change the model, too.
+Each has a counterexample in `checks.json`. Findings 1, 3 and 4 also have a test that
+states today's behaviour. A repair makes the test fail: then change the model, too.
 
 ### 1. One probe escapes the limiter when a kind loses its last target
 
@@ -76,25 +76,22 @@ back before the slot is booked, the limiter still charges the probe. This heals 
 itself at once. Repair that the model checked: keep the limiter of a kind without
 targets on (`limits_empty`). Test: `TestSendAfterLastTargetToday`.
 
-### 2. Slow sends starve the other kinds
+### 2. Slow sends starved the other kinds (repaired)
 
-`slow_sends` violates `NoStarvation`. The loop sends one probe at a time and waits for
-its completion. If every send takes as long as the slot interval of the ToR mesh, or
-longer, a mesh slot is free at every look. The loop then always takes the mesh, because
-it prefers the first kind among those that are ready. The inter-ToR targets and the
-flows get **no probe at all** as long as this lasts. The flows also starve when the mesh
-and the inter-ToR targets together fill the loop.
+The loop sends one probe at a time and waits for its completion. If every send takes as
+long as the slot interval of the ToR mesh, or longer, a mesh slot is free at every look.
+The loop used to prefer the first kind among those that are ready, so it always took the
+mesh. The inter-ToR targets and the flows got **no probe at all** as long as this lasted.
+The instance `mesh_first` has this behaviour and violates `NoStarvation`.
 
 The slot interval of the mesh is `probe_interval_ms / targets / multiplier`: 5 ms for
 100 targets with the default configuration. A send normally takes microseconds, so this
 needs a fault, such as send completions that are late, or a very short
-`probe_interval_ms`. It matters because in such a fault the results of two kinds are
-missing, instead of showing the fault. The sweep of stale probes still runs
-(`LooksAgain`).
+`probe_interval_ms`.
 
-In the test, whose mesh has a slot interval of 40 ms, sends of 39 ms leave room for all
-kinds, and sends of 40 ms for the mesh only. Repair that the model checked: kinds that
-are ready take turns (`rotating`). Test: `TestSlowSendsStarveOtherKindsToday`.
+Now the kinds that are ready take turns (`turn`, `sendTurn` in the code), and
+`slow_sends` has `NoStarvation`. Slow sends still slow all kinds down: when all are always
+ready, each gets a third of the sends. Test: `TestSlowSendsStarveNoKind`.
 
 ### 3. After an update a kind can pause for up to 10 s
 
@@ -159,7 +156,7 @@ Liveness needs fairness.
 
 | Property | Meaning | Assumes |
 |----------|---------|---------|
-| `NoStarvation` | Once the changes have ended, every listed target gets permits again and again. | `TimePasses`, `LoopRuns`, `ChangesEnd`, and sends that are fast enough (`SLOW`) |
+| `NoStarvation` | Once the changes have ended, every listed target gets permits again and again. | `TimePasses`, `LoopRuns`, `ChangesEnd` |
 | `PinglistsServed` | The same while changes go on for ever, for targets that are in every list. | `TimePasses`, `LoopRuns`, and time for a pass between two updates (`GAP`) |
 | `FlowsServed` | The same for the flows. | also `OrderIsRandom` |
 | `EventualRecovery` | After the overload, the multiplier returns to 1 for good, all limiters have their full rates, and every target is served. | also `WatchdogRuns` |
@@ -203,7 +200,6 @@ What the environment has to provide:
 | A list has every target once | `PINGLISTS`, `FLOWS` | `NoDuplicateInList` of `pinglist.qnt`. An RNIC that is in both lists gets the probes of both |
 | A kind keeps a target | needed by `RateBound`; `emptied_window` lacks it | Nobody: finding 1 |
 | A send returns (`LoopRuns`, weak fairness) | `returns` | The timeout of the send completion, 1 s |
-| A send is faster than the slots of the kinds before it | `SLOW`; needed by `NoStarvation` | The RNIC. Not guaranteed: finding 2 |
 | Updates leave time for a pass | `GAP`; needed by `PinglistsServed` | `ClusterMonitor` and the service monitor, by their minimum delays: finding 5 |
 | The order of the flows is random (`OrderIsRandom`, strong fairness) | `chooses` | `rand.Shuffle` in `passTargetsLocked` |
 | The flows have a rate cap | `uncapped_flows` violates `BurstBound` without it | The configuration, which refuses 0 |
@@ -224,6 +220,7 @@ instance without it must fail:
 | `restarts_all` | Keeping the pinglist passes when the flows change | `PinglistsServed` |
 | `refunds` | Charging failed sends, too | `AttemptBound` |
 | `stays_slow` | Stepping the ladder up again | `EventualRecovery` |
+| `mesh_first` | Taking turns among the kinds that are ready | `NoStarvation` |
 
 The `…Without…` properties leave out one fairness assumption each and must fail. The
 `Never…` checks show that the model reaches the interesting situations.
@@ -275,9 +272,10 @@ the passes. This is why `ClusterMonitor` has to keep these refreshes apart.
 | `lists`, `periods` | `targets`, `serviceTargets`; `perTypeRate.pps`, inverted |
 | `slow` | `rateMultiplier`, inverted |
 | `news` | `targetsGen`, `serviceGen` against `seenGens` |
+| `turn` | `sendTurn` |
 | `level`, `pending` | `levelIdx`; the time between two calls of `SetRateMultiplier` |
 
-`calm`, `gap` and `window` exist for the properties only, and `turn` for a repair.
+`calm`, `gap` and `window` exist for the properties only.
 
 **Locks and steps.** Each step holds the locks that the code holds. The loop reads the
 lists under `targetsMu` and the limiters under `rateMu`, one after the other, so a
@@ -293,7 +291,8 @@ the lock for each: whether one limiter allows a send does not depend on the othe
 | `TestRateLimiterTraces` (`internal/agent/rate_limiter_mbt_test.go`) | Replays the committed executions of the instance `replayed` against the `Prober` and the `Watchdog`, step by step, on a clock of its own. After each step it compares the limiters, the passes, the decision of the loop, the multiplier and the level of the watchdog. A second prober shows that the watchdog reaches all of them |
 | `TestRateLimiterModel` | The same with new executions (`make test-mbt`) |
 | `TestProbeLoopKeepsRates` (`prober_rate_loop_test.go`) | Runs the whole `probeLoop` on the fake clock of `testing/synctest`, while another goroutine changes the lists, the caps and the multiplier. It checks `AttemptBound` and `PerTargetBound` on the sends, and that every target gets its rate after the changes |
-| `…Today` (same file) | State findings 1 to 4 |
+| `TestSlowSendsStarveNoKind` (same file) | Runs the loop with sends that take as long as a slot of the ToR mesh, and longer: every kind gets its turns |
+| `…Today` (same file) | State findings 1, 3 and 4 |
 
 For the replay, `nextSend` was split into its two halves, so that an update can come
 between them. Its behaviour is the same. The test fails unless the executions reach each
@@ -309,19 +308,19 @@ starts early. The replay or the tests of the loop noticed every one.
 Measured on Linux x86-64 with 4 CPUs, Quint 0.35.0, the TLC of Apalache 0.62.4 and two
 checks at a time, with other work on the machine. Times differ between machines; the
 state counts of the passing checks do not. About 30 s of each time is the start of Quint
-and TLC. All 62 checks end as expected, which takes about 25 min in total.
+and TLC. All 63 checks end as expected, which takes about 25 min in total.
 
 TLC explored each instance of the passing checks completely:
 
 | Instance | What it is about | Checked | Distinct states | Depth | Time |
 |----------|------------------|---------|-----------------|-------|------|
-| `pinglists` | Two kinds, a list with a changing target count and order, throttling | 4 safety properties | 1,982,432 | 99 | 84 s |
-| `three_kinds` | Three kinds, changes of the lists and flows | 4 safety properties | 956,790 | 143 | 65 s |
+| `pinglists` | Two kinds, a list with a changing target count and order, throttling | 4 safety properties | 2,364,696 | 106 | 58 s |
+| `three_kinds` | Three kinds, changes of the lists and flows | 4 safety properties | 1,338,842 | 136 | 46 s |
 | `mesh_window` | Windows of one kind, all changes | 9 safety properties | 427,440 | 76 | 44 s |
 | `caps_window` | Rate caps that change | 9 safety properties | 564,512 | 79 | 52 s |
 | `ladder_window` | All four steps of the ladder | 9 safety properties | 449,579 | 89 | 45 s |
 | `service_window` | Flows with one aggregate rate | 9 safety properties | 376,342 | 66 | 47 s |
-| `pair_window` | Windows of two kinds | 9 safety properties | 8,127,090 | 117 | 318 s |
+| `pair_window` | Windows of two kinds | 9 safety properties | 8,283,030 | 129 | 174 s |
 | `rounded_window` | An interval that is rounded | 9 safety properties | 258,544 | 86 | 47 s |
 | `target_window` | Windows of one pinglist target | 11 safety properties | 2,468,434 | 94 | 125 s |
 | `flow_window` | Windows of one flow | 11 safety properties | 1,261,422 | 87 | 67 s |
@@ -329,15 +328,15 @@ TLC explored each instance of the passing checks completely:
 | `steady_window` | Nothing changes | 14 safety properties | 804 | 68 | 36 s |
 | `emptied_window` | A list that becomes empty: what holds in spite of finding 1 | 4 safety properties | 1,599,691 | 133 | 73 s |
 | `pinglists_live` | Changes that end | `NoStarvation` | 82,964 | 121 | 50 s |
-| `three_live` | The same with three kinds | `NoStarvation` | 143,804 | 164 | 62 s |
-| `slow_sends` | Slow sends | `LooksAgain` | 31,390 | 92 | 38 s |
+| `three_live` | The same with three kinds | `NoStarvation` | 488,078 | 202 | 112 s |
+| `slow_sends` | Sends that take as long as a slot of the mesh | `NoStarvation`, `LooksAgain` | 347,070 | 149 | 81 s |
 | `recovery_live` | An overload that ends | `EventualRecovery` | 28,384 | 55 | 36 s |
 | `spaced_updates` | Endless updates with time between them | `PinglistsServed` | 3,114 | 51 | 30 s |
-| `flow_churn` | Endless changes of the flows | `PinglistsServed` | 19,520 | 76 | 33 s |
-| `spaced_flows` | The same with time between them | `FlowsServed` | 35,150 | 82 | 38 s |
+| `flow_churn` | Endless changes of the flows | `PinglistsServed` | 273,304 | 202 | 42 s |
+| `spaced_flows` | The same with time between them | `FlowsServed` | 613,706 | 259 | 104 s |
+| `cut_flows` | Changes that let a pass begin, but not always end | `FlowsServed` | 39,228 | 75 | 34 s |
 | `limits_empty` | Finding 1 repaired | 9 safety properties | 191,453 | 89 | 39 s |
-| `rotating` | Finding 2 repaired | `NoStarvation` | 35,526 | 104 | 35 s |
-| `knows_new` | Finding 3 repaired | 5 safety properties | 1,798,380 | 88 | 83 s |
+| `knows_new` | Finding 3 repaired | 5 safety properties | 2,258,708 | 96 | 58 s |
 
 Three passing checks are with Apalache, about 30 s each:
 
@@ -351,7 +350,7 @@ bounds that are not true, the instances without one duty or one assumption (also
 `early_permits`, the proof without the check of the slot), and the situations that must
 be reachable.
 
-The replay compared 1000 new executions of 40 steps with the race detector on, and 390
+The replay compared 1000 new executions of 40 steps with the race detector on, and 400
 executions of 80 steps. There was no difference between the model and the code.
 
 ## Limits

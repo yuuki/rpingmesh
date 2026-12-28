@@ -154,7 +154,9 @@ slows probing even when the cap is above the ceiling.
 The Prober paces the two types independently: one goroutine interleaves them
 and always sends the probe whose type is due first, with sends spread evenly
 over each type's period. A binding cap on one type therefore does not slow
-the other. Sends stay on one goroutine because the RDMA send path waits for
+the other. Types that are due at the same time take turns. So when the sends
+themselves are slow, every type loses some of its rate, but none of them
+stops. Sends stay on one goroutine because the RDMA send path waits for
 its completion through a single per-queue slot.
 
 With the shipped configuration (500 ms interval, caps 10 and 1), ToR-mesh

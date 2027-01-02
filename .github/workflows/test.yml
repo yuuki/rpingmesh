@@ -5,8 +5,8 @@ on:
     branches: [ main ]
   push:
     branches: [ main ]
-  # Weekly: longer fuzzing, the formal model (quint, mbt) and a check against
-  # new runner images.
+  # Weekly: longer fuzzing, the Quint models (quint), sampled executions of all
+  # models (mbt) and a check against new runner images.
   schedule:
     - cron: '13 13 * * 0'
   workflow_dispatch:
@@ -200,6 +200,74 @@ jobs:
           if-no-files-found: ignore
           retention-days: 30
 
+  # The Lean models (lean/README.md): build every proof, explore the finite instances,
+  # test the trace checker, and replay what the prober and the event ring do in
+  # tests with the transition functions that the proofs are about.
+  lean:
+    name: lean
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@v7.1.0
+        with:
+          go-version-file: go.mod
+
+      - name: Set up Zig
+        uses: mlugg/setup-zig@v2.2.1
+        with:
+          version: 0.17.1
+
+      - name: Install system dependencies (protoc, libibverbs, librdmacm)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            protobuf-compiler libibverbs-dev librdmacm-dev zstd
+
+      - name: Install protoc Go plugins
+        run: |
+          make install-protoc-plugins
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+      - name: Install Lean
+        run: |
+          make install-lean
+          echo "$PWD/.cache/lean/bin" >> "$GITHUB_PATH"
+
+      - name: Build the proofs, explore the instances and test the trace checker
+        run: make test-lean
+
+      - name: Record executions of the code and replay them
+        run: make test-trace
+
+  # Check the proofs again in Lean's kernel, from an export, and audit their axioms: no
+  # `sorry`, and none but the three standard ones. The sandbox of lake check protects the
+  # machine from code of other packages; there are none, and the runner is thrown away.
+  lean-check:
+    name: lean-check
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Lean
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends zstd
+          make install-lean
+          echo "$PWD/.cache/lean/bin" >> "$GITHUB_PATH"
+
+      - name: Kernel and axiom check
+        run: make check-lean LAKE_CHECK_FLAGS=--inadvisably-no-sandbox
+
   # Model-check every model in specs/ (make test-quint), each in a job of its
   # own; make test-scripts fails if a model is missing here. Weekly and on demand
   # only: it takes minutes and would hold up pull requests, which replay the
@@ -214,7 +282,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        model: [probe_lifecycle, cq_polling, responder_ack, event_ring, registration, pinglist, rate_limiter]
+        model: [cq_polling, responder_ack, registration, pinglist, rate_limiter]
     steps:
       - name: Checkout code
         uses: actions/checkout@v7.0.1
@@ -235,7 +303,7 @@ jobs:
 
   # Replay random executions of the models against the prober, the watchdog, the
   # pinglists and the registry (make test-mbt), when quint runs. The log has the seed;
-  # QUINT_SEED=<seed> make test-mbt repeats the run.
+  # QUINT_SEED=<seed> or RPINGMESH_MBT_SEED=<seed> repeats the run.
   mbt:
     name: mbt
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
@@ -279,12 +347,17 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            protobuf-compiler libibverbs-dev librdmacm-dev
+            protobuf-compiler libibverbs-dev librdmacm-dev zstd
 
       - name: Install protoc Go plugins
         run: |
           make install-protoc-plugins
           echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+      - name: Install Lean
+        run: |
+          make install-lean
+          echo "$PWD/.cache/lean/bin" >> "$GITHUB_PATH"
 
       # Node.js, for Quint, comes with the runner image.
       - name: Replay sampled executions of the models

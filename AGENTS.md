@@ -9,6 +9,8 @@
 - Hardware and soft-RoCE tests skip without their hardware and tolerate failed probes; never make them required.
 - As root without tracefs mounted, `TestTracerOpenClose` fails instead of skipping: mount tracefs or test unprivileged.
 
+- Formal models (`docs/verification.md`): when the replay of a trace fails, decide whether code, model or requirement is wrong; never weaken a property or premise, and no `sorry` or axiom in `lean/`.
+
 ## Compatibility contracts
 - Probe wire format: `zig/src/wire.zig` ↔ `SerializeProbePacket` in `internal/rdmabridge/bridge.go` (identical golden bytes).
 - C ABI, no `bool`: `zig/include/rdma_bridge.h` ↔ `zig/src/main.zig` ↔ `internal/rdmabridge/bridge.go`.
@@ -22,6 +24,7 @@
 ## Before opening a pull request
 - `make check`; also `internal/agent/servicetrace/bpf/` → `make generate-bpf check-bpf`; `zig/` → `make build-zig test-zig build-agent`.
 - `.proto` files → `make generate-proto`; parsers or decoders → `make test-fuzz FUZZTIME=1m`; dependencies → `make vuln`.
+- `lean/`, `prober.go`, `ring.zig` → `make test-lean test-trace check-lean` (after `make install-lean`); the life-cycle model also `make update-mbt-traces`.
 - Controller/agent gRPC path or registry → `make test-integration`, and the registry's PostgreSQL tests with `RPINGMESH_TEST_POSTGRES_URI` set; RDMA data path → `make test-e2e` (soft-RoCE).
 
 ## Git conventions

@@ -23,7 +23,8 @@ conventions.
 | `packaging/` | systemd units and nfpm package definitions |
 | `dashboards/`, `deploy/observability/` | Grafana dashboards, alert rules, local metrics stack |
 | `scripts/topology/` | Read-only tools for multi-rail ToR maps and QoS (`traffic_class`) facts |
-| `specs/`, `scripts/quint/` | Formal models of the probe life cycle, of CQ polling, of the responder's ACK pairs, of the event ring, of the controller's registrations and pinglists, and of the prober's rate limiters in Quint, and the runner of their checks |
+| `lean/` | Formal models of the probe life cycle and of the event ring in Lean 4, with proofs and the checker of recorded traces ([overview](verification.md)) |
+| `specs/`, `scripts/quint/` | Formal models of CQ polling, of the responder's ACK pairs, of the controller's registrations and pinglists, and of the prober's rate limiters in Quint, and the runner of their checks |
 | `e2e/` | End-to-end tests (Docker, soft-RoCE) |
 | `docs/design/` | Design documents |
 
@@ -39,8 +40,11 @@ make test           # Go tests of every pure-Go package (no Cgo, no RDMA hardwar
 make test-race      # Go tests with the race detector (Linux: every package except e2e/)
 make test-zig       # Zig unit tests (needs libibverbs headers, not hardware)
 make test-scripts   # Python tests of scripts/topology/ and scripts/quint/ (standard library only)
+make test-lean      # check the proofs in lean/, explore the finite instances, test the trace checker (Lean; make install-lean)
+make test-trace     # record what the prober and the event ring do, and replay it with the Lean models
+make check-lean     # check the proofs again in Lean's kernel, and audit their axioms
 make test-quint     # model-check the formal models in specs/ (Node.js 20, Java 21)
-make test-mbt       # replay random executions of the models against the implementation (Node.js 20)
+make test-mbt       # replay random executions of the models against the implementation (Node.js 20, Lean)
 make test-fuzz      # every Go fuzz target for FUZZTIME (default 30s)
 make bench          # benchmarks into bench.txt (compare runs with benchstat)
 make lint           # golangci-lint and go mod tidy -diff
@@ -68,13 +72,14 @@ guarantee that the success path runs end to end.
 
 ## Changing the probe life cycle
 
-[specs/README.md](../specs/README.md) describes a formal model of how the
-prober collects the six timestamps and finalizes a probe. Ordinary Go tests
-replay a few committed executions of the model against the prober
+[lean/PROBE_LIFECYCLE.md](../lean/PROBE_LIFECYCLE.md) describes a formal model of how the
+prober collects the six timestamps and finalizes a probe, and the two tests that compare the prober
+with it. Ordinary Go tests replay a few committed executions of the model against the prober
 (`TestProbeLifecycleTraces`). After a change to `sendProbe`, `handleACKEvent`,
-`cleanupStalePending` or `probe.PendingMeasurement`, also run `make test-mbt`;
-after a change to the model, run `make test-quint update-mbt-traces test-mbt`.
-CI does not run `make test-quint` and `make test-mbt` on pull requests, only
+`cleanupStalePending` or `probe.PendingMeasurement`, also run `make test-trace` and `make test-mbt`;
+after a change to the model, run `make test-lean update-mbt-traces test-mbt check-lean`.
+A new step of the prober needs a call of `observeLocked`, or the replay does not see it.
+CI runs `make test-trace` and the proofs on every pull request, and `make test-quint` and `make test-mbt`
 every week on `main` and when the Tests workflow is started by hand.
 
 ## Changing CQ polling
@@ -88,12 +93,12 @@ accordingly and run `make test-quint QUINT_ONLY=cq_polling`.
 
 ## Changing the event ring
 
-[specs/EVENT_RING.md](../specs/EVENT_RING.md) describes a formal model of the
+[lean/EVENT_RING.md](../lean/EVENT_RING.md) describes a formal model of the
 event ring itself: the slots, the head and tail counters, their memory orders,
-drops and the eventfd. No test compares the code with it. After a change to
-`push`, `poll` or `notify` in `ring.zig`, to `RingWaiter`, or to where `cq.zig`
-calls `notify`, change the model accordingly and run
-`make test-quint QUINT_ONLY=event_ring`.
+drops and the eventfd. `zig/src/ring_trace.zig` runs two threads on a real ring and records each access to shared
+memory, and `make test-trace` replays that with the model. Keep the memory orders in the constants of `ring.zig`, which
+the trace carries. After a change to `push`, `poll` or `notify` in `ring.zig`, to `RingWaiter`, or to where `cq.zig`
+calls `notify`, change the model accordingly and run `make test-lean test-trace check-lean`.
 
 ## Changing the responder's ACK path
 

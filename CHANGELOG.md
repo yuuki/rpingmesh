@@ -4,6 +4,14 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+### Internal
+
+- Formal verification in Lean 4 (`lean/`, overview in [docs/verification.md](docs/verification.md)). The
+  models of the probe life cycle and of the event ring moved there from Quint; their properties are now proved for
+  any number of probes, slots and events. Tests record what the prober and the event ring do, and CI
+  replays the traces with the transition functions that the proofs are about. The event ring
+  has its first test with two threads. No change in behaviour.
+
 ## [0.12.0-rc.1] - 2026-12-28
 
 ### Added

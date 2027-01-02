@@ -21,6 +21,7 @@
 const std = @import("std");
 const c = @import("c");
 const last_error = @import("last_error.zig");
+const trace = @import("ring_trace.zig");
 
 // ---------------------------------------------------------------------------
 // CompletionEvent
@@ -59,6 +60,15 @@ const CacheLinePaddedAtomic = struct {
 // ---------------------------------------------------------------------------
 // EventRing
 // ---------------------------------------------------------------------------
+
+/// The memory orders in which each side stores its own counter and loads the
+/// other one. Each of them is needed; lean/Verification/EventRing has the
+/// execution that goes wrong without it. Tests on x86-64 do not notice a weaker
+/// one, so the recorded traces carry them (ring_trace.zig).
+pub const HEAD_STORE: std.builtin.AtomicOrder = .release;
+pub const HEAD_LOAD: std.builtin.AtomicOrder = .acquire;
+pub const TAIL_STORE: std.builtin.AtomicOrder = .release;
+pub const TAIL_LOAD: std.builtin.AtomicOrder = .acquire;
 
 /// Lock-free SPSC ring buffer for CompletionEvent delivery.
 ///
@@ -172,6 +182,7 @@ pub const EventRing = struct {
         if (self.notify_fd < 0) return;
         const one: u64 = 1;
         _ = c.write(self.notify_fd, &one, @sizeOf(u64));
+        trace.record(.notify, 0, 0);
     }
 
     /// Push a completion event into the ring (producer side).
@@ -183,22 +194,26 @@ pub const EventRing = struct {
     /// sees the written event data when it loads head with .acquire.
     pub fn push(self: *EventRing, event: *const CompletionEvent) bool {
         const current_head = self.head.value.load(.monotonic);
-        const current_tail = self.tail.value.load(.acquire);
+        const current_tail = self.tail.value.load(TAIL_LOAD);
+        trace.record(.load_tail, current_tail, 0);
 
         // Ring is full when head is one full lap ahead of tail
         if (current_head - current_tail >= self.capacity) {
             _ = self.drop_count.fetchAdd(1, .monotonic);
             self.recordOccupancy(self.capacity);
+            trace.record(.count_drop, 0, 0);
             return false;
         }
 
         // Write the event into the buffer slot
         const index: usize = @intCast(current_head & self.mask);
         self.buffer[index] = event.*;
+        trace.record(.write_slot, index, event.sequence_num);
 
         // Publish the new head with release ordering so the consumer
         // sees the event data before seeing the updated head.
-        self.head.value.store(current_head + 1, .release);
+        self.head.value.store(current_head + 1, HEAD_STORE);
+        trace.record(.store_head, current_head + 1, 0);
 
         self.recordOccupancy(current_head + 1 - current_tail);
         return true;
@@ -234,7 +249,8 @@ pub const EventRing = struct {
         if (max_count <= 0) return 0;
 
         const current_tail = self.tail.value.load(.monotonic);
-        const current_head = self.head.value.load(.acquire);
+        const current_head = self.head.value.load(HEAD_LOAD);
+        trace.record(.load_head, current_head, 0);
 
         // Number of available events
         const available = current_head - current_tail;
@@ -247,11 +263,13 @@ pub const EventRing = struct {
         while (i < count) : (i += 1) {
             const index: usize = @intCast((current_tail + i) & self.mask);
             out_events[@intCast(i)] = self.buffer[index];
+            trace.record(.copy_slot, index, out_events[@intCast(i)].sequence_num);
         }
 
         // Advance tail with release ordering so the producer knows
         // these slots are now free for reuse.
-        self.tail.value.store(current_tail + count, .release);
+        self.tail.value.store(current_tail + count, TAIL_STORE);
+        trace.record(.store_tail, current_tail + count, 0);
 
         return @intCast(count);
     }

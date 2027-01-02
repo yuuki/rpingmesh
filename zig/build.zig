@@ -92,6 +92,12 @@ pub fn build(b: *std.Build) void {
         .root_module = test_module,
     });
     const run_tests = b.addRunArtifact(lib_tests);
+    // `make test-trace` has the tests record what the event ring does. An option, not only an
+    // environment variable: the build cache would skip tests that passed before.
+    if (b.option([]const u8, "trace-dir", "Write the traces of src/ring_trace.zig to this directory")) |dir| {
+        run_tests.setEnvironmentVariable("RPINGMESH_TRACE_DIR", dir);
+        run_tests.has_side_effects = true;
+    }
     const test_step = b.step("test", "Run unit tests");
     test_step.dependOn(&run_tests.step);
 }

@@ -10,7 +10,7 @@
         check-nfpm package package-agent package-controller \
         package-build-agent package-build-agent-el9 package-build-controller \
         archive archive-agent archive-controller \
-        test-quint test-mbt update-mbt-traces \
+        install-lean build-lean test-lean check-lean test-trace test-quint test-mbt update-mbt-traces \
         obs-up obs-down obs-seed obs-verify obs-logs help
 
 # Directories
@@ -329,21 +329,60 @@ test-fuzz: build-zig generate
 test-integration: test-e2e-controller
 
 # ---------------------------------------------------------------------------
-# Formal models of the probe life cycle (specs/README.md), of CQ polling
-# (specs/CQ_POLLING.md; test-quint only), of the responder's ACK pairs
-# (specs/RESPONDER_ACK.md; test-quint only), of the event ring
-# (specs/EVENT_RING.md; test-quint only), of the prober's rate limiters and send
-# schedule (specs/RATE_LIMITER.md) and of the controller's
-# registrations and pinglists (specs/CONTROLLER.md). Needs Node.js 20 and,
-# for test-quint, Java 21. Not part of `make check`, which replays the committed
-# executions of the models as ordinary Go tests. CI runs both every week and on
-# demand (.github/workflows/test.yml), not on pull requests.
+# Formal verification (docs/verification.md). The Lean models have proofs for
+# instances of any size (lean/README.md): the probe life cycle and the event ring.
+# The Quint models are checked in small instances (specs/README.md): CQ polling,
+# the responder's ACK pairs, registrations, pinglists and the rate limiters. Not part of `make check`, which replays the
+# committed executions of the models as ordinary Go tests. CI runs the Lean targets
+# on every pull request, and the others every week and on demand
+# (.github/workflows/test.yml).
 # ---------------------------------------------------------------------------
+
+# lean/lean-toolchain pins Lean, and elan installs it. Without elan, install-lean
+# unpacks the same release (Linux x86-64) into .cache/lean; add .cache/lean/bin to PATH.
+LEAN_BIN     := lean/.lake/build/bin
+LEAN_VERSION := $(shell sed 's/.*://; s/^v//' lean/lean-toolchain)
+LEAN_SHA256  := dd354d8f12414de3ca9c53290c70c38f4272bd6d6c9b659da24fd3438873bea1
+LEAN_ARCHIVE := .cache/lean-$(LEAN_VERSION)-linux.tar.zst
+TRACE_DIR   ?= $(CURDIR)/.cache/traces
+
+install-lean:
+	mkdir -p .cache/lean
+	curl -fsSL --retry 3 -o "$(LEAN_ARCHIVE)" \
+		"https://github.com/leanprover/lean4/releases/download/v$(LEAN_VERSION)/lean-$(LEAN_VERSION)-linux.tar.zst"
+	echo "$(LEAN_SHA256)  $(LEAN_ARCHIVE)" | sha256sum -c -
+	tar --zstd -xf "$(LEAN_ARCHIVE)" -C .cache/lean --strip-components=1
+	rm -f "$(LEAN_ARCHIVE)"
+
+# Check every proof, and build the programs. Warnings, so also `sorry`, are errors.
+build-lean:
+	cd lean && lake build Verification explore replay sample
+
+# Explore the finite instances, which compares them with what is expected of each,
+# and replay the traces that the checker must accept or refuse.
+test-lean: build-lean
+	$(LEAN_BIN)/explore
+	$(LEAN_BIN)/replay lean/fixtures/*
+
+# Check the proofs again in Lean's kernel, from an export and without the
+# tactics that found them, and fail if one uses an axiom besides propext,
+# Classical.choice and Quot.sound. Needs bubblewrap; takes some minutes.
+check-lean:
+	cd lean && lake check $(LAKE_CHECK_FLAGS)
+
+# Record what the code does in tests and have the Lean models replay it.
+test-trace: build-lean build-zig generate
+	rm -rf "$(TRACE_DIR)/probe_lifecycle" "$(TRACE_DIR)/event_ring"
+	mkdir -p "$(TRACE_DIR)/probe_lifecycle" "$(TRACE_DIR)/event_ring"
+	cd $(ZIG_DIR) && zig build test -Dtrace-dir="$(TRACE_DIR)/event_ring"
+	RPINGMESH_TRACE_DIR="$(TRACE_DIR)/probe_lifecycle" go test -count=1 -run '^TestProbeLifecycle' ./internal/agent
+	$(LEAN_BIN)/replay "$(TRACE_DIR)/probe_lifecycle" "$(TRACE_DIR)/event_ring"
 
 QUINT_CHECK := python3 scripts/quint/check.py specs/checks.json --quint-home "$(QUINT_HOME)" \
 	--apalache-version $(APALACHE_VERSION) --apalache-sha256 $(APALACHE_SHA256)
 WITH_QUINT := PATH="$(CURDIR)/specs/node_modules/.bin:$$PATH" QUINT_HOME="$(QUINT_HOME)"
 MBT_SAMPLES := $(CURDIR)/.cache/mbt-samples
+WITH_SAMPLER := RPINGMESH_LEAN_SAMPLER="$(CURDIR)/$(LEAN_BIN)/sample"
 
 # Model checking with TLC and Apalache: every check of specs/checks.json must
 # end as it says there.
@@ -355,23 +394,28 @@ test-quint:
 # hardware. The registry needs a database, or its tests skip:
 # RPINGMESH_TEST_POSTGRES_URI, and RPINGMESH_TEST_RQLITE_URI, whose table rnics
 # they empty.
-test-mbt: build-zig generate
+test-mbt: build-zig generate build-lean
 	$(QUINT_CHECK) --install-only
 	@# The first run downloads Quint's simulator. The tests run Quint twice at the
 	@# same time, and two downloads at once fail (EEXIST).
-	$(WITH_QUINT) quint run --main contract --step sampleStep --max-samples 1 --max-steps 1 --verbosity 0 \
-		specs/probe_lifecycle.qnt
-	$(WITH_QUINT) RPINGMESH_MBT_TRACES=$(MBT_TRACES) RPINGMESH_MBT_STEPS=$(MBT_STEPS) \
+	$(WITH_QUINT) quint run --main replayed --step sampleStep --max-samples 1 --max-steps 1 --verbosity 0 \
+		specs/rate_limiter.qnt
+	$(WITH_QUINT) $(WITH_SAMPLER) RPINGMESH_MBT_TRACES=$(MBT_TRACES) RPINGMESH_MBT_STEPS=$(MBT_STEPS) \
 		go test -race -count=1 -v -timeout 60m -run '^Test(ProbeLifecycle|(Pinglist|RateLimiter)(Traces|Model)$$|Registration(Traces|Model))' \
 		./internal/agent ./internal/controller/registry
 
 # Choose the committed executions anew after a change of a model. Those of
 # registration.qnt need RPINGMESH_TEST_POSTGRES_URI, or they stay as they are.
 # An item is model:instance:executions:steps.
-MBT_UPDATES := probe_lifecycle:contract:500:30 probe_lifecycle:two_ack_pairs:500:30 \
-	registration:replayed:300:40 pinglist:replayed:100:60 rate_limiter:replayed:400:80
-update-mbt-traces: build-zig generate
+MBT_LEAN_UPDATES := probe_lifecycle:contract:500:30 probe_lifecycle:two_ack_pairs:3000:30
+MBT_UPDATES := registration:replayed:300:40 pinglist:replayed:100:60 rate_limiter:replayed:400:80
+update-mbt-traces: build-zig generate build-lean
 	$(QUINT_CHECK) --install-only
+	for item in $(MBT_LEAN_UPDATES); do \
+		set -- $$(echo "$$item" | tr : ' '); \
+		mkdir -p "$(MBT_SAMPLES)/$$1/$$2"; \
+		$(LEAN_BIN)/sample "$$1" "$$2" "$$3" "$$4" 1 "$(MBT_SAMPLES)/$$1/$$2" || exit 1; \
+	done
 	for item in $(MBT_UPDATES); do \
 		set -- $$(echo "$$item" | tr : ' '); \
 		mkdir -p "$(MBT_SAMPLES)/$$1/$$2"; \
@@ -594,8 +638,13 @@ help:
 	@echo "  test-integration     Container-based integration tests (alias of test-e2e-controller)"
 	@echo "  bench                Run Go benchmarks into bench.txt (compare with benchstat)"
 	@echo "  vuln                 govulncheck ./..."
+	@echo "  install-lean         Unpack the pinned Lean release into .cache/lean (Linux x86-64, without elan)"
+	@echo "  build-lean           Check the Lean proofs of lean/ and build its programs (needs Lean)"
+	@echo "  test-lean            Explore the finite instances of the Lean models, and test the trace checker"
+	@echo "  check-lean           Check the Lean proofs again in the kernel, and audit their axioms (bubblewrap)"
+	@echo "  test-trace           Record executions of the code in tests and replay them with the Lean models"
 	@echo "  test-quint           Model-check the models in specs/ with TLC and Apalache (Node.js, Java)"
-	@echo "  test-mbt             Replay sampled executions of the models against the implementation (Node.js)"
+	@echo "  test-mbt             Replay sampled executions of the models against the implementation (Node.js, Lean)"
 	@echo "  update-mbt-traces    Choose the committed executions anew after a change of a model"
 	@echo "  test-zig             Run Zig unit tests (zig build test)"
 	@echo "  test-scripts         Run the Python tests of scripts/topology/ and scripts/quint/"

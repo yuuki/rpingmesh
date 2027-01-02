@@ -70,6 +70,45 @@ type pendingProbe struct {
 	targetQPN uint32
 }
 
+// probeStep is one step of the probe life cycle, as Prober.observe sees it.
+type probeStep struct {
+	kind probeStepKind
+	seq  uint64
+	// pp is the entry of seq after the step; nil when it is not pending.
+	pp *pendingProbe
+	// at is when the probe was created (stepRegister), or the time that decides
+	// which probes are stale (stepSweep).
+	at     time.Time
+	t1, t2 uint64 // stepSendOK
+	// event is the processed completion, and received its T5 or T6 (stepEvent).
+	event    *rdmabridge.CompletionEvent
+	received uint64
+	expired  []*probe.ProbeResult // stepSweep
+	pending  int                  // entries left after stepSweep
+	result   *probe.ProbeResult   // stepEmit
+}
+
+type probeStepKind string
+
+const (
+	stepRegister   probeStepKind = "register"
+	stepSendOK     probeStepKind = "send_ok"
+	stepSendFailed probeStepKind = "send_failed"
+	stepEvent      probeStepKind = "event"
+	stepSweep      probeStepKind = "sweep"
+	stepEmit       probeStepKind = "emit"
+)
+
+// observeLocked reports a step of probe seq. Caller holds pendingMu.
+func (p *Prober) observeLocked(step probeStep) {
+	if p.observe == nil {
+		return
+	}
+	seen := step // a copy, so that only an observed step is allocated
+	seen.pp = p.pending[step.seq]
+	p.observe(&seen)
+}
+
 // ackFromTarget reports whether an ACK completion came from the responder
 // the pending probe was sent to.
 func (pp *pendingProbe) ackFromTarget(event *rdmabridge.CompletionEvent) bool {
@@ -135,6 +174,12 @@ type Prober struct {
 	// transmit sends one probe and waits for its send completion. nil means
 	// the RDMA queue; tests set it to run the probe life cycle without one.
 	transmit func(targetGID [16]byte, targetQPN uint32, seqNum uint64, flowLabel uint32, timeoutMS uint32) rdmabridge.SendResult
+
+	// observe is told every step of the probe life cycle, in the order in
+	// which the steps took effect: it is called with pendingMu held, except
+	// for stepEmit. nil outside tests, which write the steps to a trace that
+	// the Lean model of the life cycle replays (docs/verification.md).
+	observe func(*probeStep)
 
 	// Per-pinglist-type send-rate limiters, so ToR-mesh and inter-ToR
 	// targets can be capped at independent per-target rates. Each limiter's
@@ -853,6 +898,7 @@ func (p *Prober) sendProbe(target *controller_agent.PingTarget, rotationEpoch ui
 	}
 	p.pendingMu.Lock()
 	p.pending[seqNum] = pp
+	p.observeLocked(probeStep{kind: stepRegister, seq: seqNum, at: pp.createdAt})
 	p.pendingMu.Unlock()
 
 	// The per-send flow label reaches ibv_ah_attr.grh.flow_label through a
@@ -869,6 +915,7 @@ func (p *Prober) sendProbe(target *controller_agent.PingTarget, rotationEpoch ui
 		p.pendingMu.Lock()
 		_, unreported := p.pending[seqNum]
 		delete(p.pending, seqNum)
+		p.observeLocked(probeStep{kind: stepSendFailed, seq: seqNum})
 		p.pendingMu.Unlock()
 
 		p.logger.Error().Err(result.Error).
@@ -894,6 +941,7 @@ func (p *Prober) sendProbe(target *controller_agent.PingTarget, rotationEpoch ui
 		cur.meas.ApplySend(result.T1NS, result.T2NS)
 		finalized = p.finalizeIfCompleteLocked(seqNum, cur)
 	}
+	p.observeLocked(probeStep{kind: stepSendOK, seq: seqNum, t1: result.T1NS, t2: result.T2NS})
 	p.pendingMu.Unlock()
 	if finalized != nil {
 		p.deliverResult(seqNum, target, finalized)
@@ -998,9 +1046,11 @@ func (p *Prober) ackProcessLoop(ctx context.Context) {
 // completions matter to the prober.
 func (p *Prober) handleACKEvent(event *rdmabridge.CompletionEvent) {
 	if event.IsSend || !event.IsAck {
+		p.observeIgnored(event)
 		return
 	}
 	if event.Status != 0 {
+		p.observeIgnored(event)
 		p.logger.Warn().
 			Int32("status", event.Status).
 			Uint64("seq", event.SequenceNum).
@@ -1012,7 +1062,7 @@ func (p *Prober) handleACKEvent(event *rdmabridge.CompletionEvent) {
 	case rdmabridge.AckTypeFirst:
 		// T5 is this completion's timestamp (prober NIC recv of the first
 		// ACK); T3 is the responder recv timestamp carried in the payload.
-		p.applyAck(event, "first", func(m *probe.PendingMeasurement) {
+		p.applyAck(event, "first", event.TimestampNS, func(m *probe.PendingMeasurement) {
 			m.ApplyFirstAck(event.T3, event.TimestampNS)
 		}, func(e *zerolog.Event) *zerolog.Event {
 			return e.Uint64("t3_ns", event.T3).Uint64("t5_ns", event.TimestampNS)
@@ -1022,12 +1072,13 @@ func (p *Prober) handleACKEvent(event *rdmabridge.CompletionEvent) {
 		// T1, as soon as the second ACK is processed; the ring event carries
 		// no host-side timestamp for it.
 		t6 := nowMonotonicNS()
-		p.applyAck(event, "second", func(m *probe.PendingMeasurement) {
+		p.applyAck(event, "second", t6, func(m *probe.PendingMeasurement) {
 			m.ApplySecondAck(event.T3, event.T4, t6)
 		}, func(e *zerolog.Event) *zerolog.Event {
 			return e.Uint64("t4_ns", event.T4).Uint64("t6_ns", t6)
 		})
 	default:
+		p.observeIgnored(event)
 		p.logger.Warn().
 			Uint8("ack_type", event.AckType).
 			Uint64("seq", event.SequenceNum).
@@ -1035,18 +1086,31 @@ func (p *Prober) handleACKEvent(event *rdmabridge.CompletionEvent) {
 	}
 }
 
+// observeIgnored reports an event that is dropped before the pending probes are
+// looked at.
+func (p *Prober) observeIgnored(event *rdmabridge.CompletionEvent) {
+	if p.observe == nil {
+		return
+	}
+	p.pendingMu.Lock()
+	defer p.pendingMu.Unlock()
+	p.observeLocked(probeStep{kind: stepEvent, seq: event.SequenceNum, event: event, received: event.TimestampNS})
+}
+
 // applyAck records one ACK on the pending probe matching event's sequence
 // number via apply and, when the measurement is then complete, delivers the
 // result. ACKs may arrive in either order, and those of a duplicated probe are
 // matched into pairs by T3 (probe.PendingMeasurement). An ACK whose source
 // GID/QPN is not the probed responder is dropped without touching the pending
-// entry, so the genuine ACKs can still complete it. fields adds the ACK's
-// timestamps to the debug log.
-func (p *Prober) applyAck(event *rdmabridge.CompletionEvent, which string, apply func(*probe.PendingMeasurement), fields func(*zerolog.Event) *zerolog.Event) {
+// entry, so the genuine ACKs can still complete it. received is the ACK's T5 or
+// T6, and fields adds its timestamps to the debug log.
+func (p *Prober) applyAck(event *rdmabridge.CompletionEvent, which string, received uint64, apply func(*probe.PendingMeasurement), fields func(*zerolog.Event) *zerolog.Event) {
 	seqNum := event.SequenceNum
+	step := probeStep{kind: stepEvent, seq: seqNum, event: event, received: received}
 	p.pendingMu.Lock()
 	pp, ok := p.pending[seqNum]
 	if !ok {
+		p.observeLocked(step)
 		p.pendingMu.Unlock()
 		p.logger.Debug().
 			Uint64("seq", seqNum).
@@ -1055,6 +1119,7 @@ func (p *Prober) applyAck(event *rdmabridge.CompletionEvent, which string, apply
 		return
 	}
 	if !pp.ackFromTarget(event) {
+		p.observeLocked(step)
 		p.pendingMu.Unlock()
 		p.ackDrops.record(p.logger, true)
 		// Per-ACK detail at Debug only: GIDs stay out of the default log
@@ -1070,6 +1135,7 @@ func (p *Prober) applyAck(event *rdmabridge.CompletionEvent, which string, apply
 	}
 	apply(pp.meas)
 	result := p.finalizeIfCompleteLocked(seqNum, pp)
+	p.observeLocked(step)
 	p.pendingMu.Unlock()
 
 	fields(p.logger.Debug().Uint64("seq", seqNum)).Msgf("%s ACK received", which)
@@ -1148,6 +1214,10 @@ func (p *Prober) emitResult(result *probe.ProbeResult) {
 	}
 	result.SourceRdmaDevice = p.sourceRdmaDevice
 	result.SourceNetdev = p.sourceNetdev
+	if p.observe != nil {
+		// Before the consumer owns the result, so also when it is dropped.
+		p.observe(&probeStep{kind: stepEmit, seq: result.SequenceNum, result: result})
+	}
 	select {
 	case p.resultChan <- result:
 	default:
@@ -1205,6 +1275,9 @@ func (p *Prober) cleanupStalePending() {
 			staleTargets = append(staleTargets, pp.target)
 			delete(p.pending, seqNum)
 		}
+	}
+	if p.observe != nil {
+		p.observe(&probeStep{kind: stepSweep, at: now, expired: stale, pending: len(p.pending)})
 	}
 	p.pendingMu.Unlock()
 

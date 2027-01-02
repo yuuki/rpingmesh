@@ -2,7 +2,7 @@
 // a first ACK, whose send completion supplies T4, and a second ACK that carries
 // T4, while no thread waits for a completion.
 //
-// The model is independent of probe_lifecycle.qnt and cq_polling.qnt; they meet
+// The model is independent of the model of the probe life cycle (lean/) and cq_polling.qnt; they meet
 // only in the assumptions and guarantees that RESPONDER_ACK.md in this directory
 // lists, with the properties and the mapping to the code. checks.json lists
 // every check with its expected outcome.

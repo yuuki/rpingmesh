@@ -107,6 +107,7 @@ func runConcurrently(t *testing.T, probes int, prepare func(*concurrentProbe, in
 	synctest.Test(t, func(t *testing.T) {
 		target := lifecycleTarget(1)
 		p := fakeProber(8)
+		defer recordTrace(t, p, "run")()
 		entered := make(chan *sendCall)
 		p.transmit = func(gid [16]byte, qpn uint32, seq uint64, _, _ uint32) rdmabridge.SendResult {
 			call := &sendCall{gid: gid, qpn: qpn, seq: seq, result: make(chan rdmabridge.SendResult)}

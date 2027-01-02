@@ -1,5 +1,7 @@
 package probe
 
+import "encoding/json"
+
 // PendingMeasurement tracks the in-flight 6-timestamp state of a single probe.
 //
 // The three inputs — the send-side timestamps (T1/T2), the first ACK, and the
@@ -141,4 +143,29 @@ func (m *PendingMeasurement) reported() *ackPair {
 		}
 	}
 	return &m.pairs[0]
+}
+
+// MarshalJSON writes everything that the measurement holds, for the traces that
+// tests record (docs/verification.md). A result shows only one of the pairs.
+func (m *PendingMeasurement) MarshalJSON() ([]byte, error) {
+	type pair struct {
+		T3     uint64 `json:"t3"`
+		T4     uint64 `json:"t4"`
+		T5     uint64 `json:"t5"`
+		T6     uint64 `json:"t6"`
+		First  bool   `json:"first"`
+		Second bool   `json:"second"`
+	}
+	entry := struct {
+		T1    uint64 `json:"t1"`
+		T2    uint64 `json:"t2"`
+		Sent  bool   `json:"sent"`
+		Pairs []pair `json:"pairs"`
+	}{T1: m.t1, T2: m.t2, Sent: m.sendApplied, Pairs: []pair{}}
+	for _, p := range m.pairs {
+		if p.used() {
+			entry.Pairs = append(entry.Pairs, pair{p.t3, p.t4, p.t5, p.t6, p.firstArrived, p.secondArrived})
+		}
+	}
+	return json.Marshal(entry)
 }

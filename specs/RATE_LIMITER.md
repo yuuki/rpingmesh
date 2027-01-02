@@ -235,16 +235,16 @@ hand.
 | A list has every target once | `pinglist.qnt`: `NoDuplicateInList` |
 | At most 4096 targets of a kind, so that no interval is rounded to 0 (`NeverOff`) | `pinglist.qnt`: `BoundedAssignment` |
 | The lists stop changing, or leave time for a pass | `pinglist.qnt` has no such guarantee: its monitor fetches at any time. The delays of `ClusterMonitor` provide it |
-| A send returns | `probe_lifecycle.qnt` assumes the same (`SendsReturn`); the bridge's timeout provides it |
+| A send returns | The [model of the probe life cycle](../lean/PROBE_LIFECYCLE.md) assumes the same (`SendsReturn`); the bridge's timeout provides it |
 
 | This model guarantees | Assumed by |
 |-----------------------|------------|
-| `LooksAgain`: the loop begins another iteration after each send, and after 10 s at the latest when it sleeps | `probe_lifecycle.qnt`: `SweepRecurs`, the sweep of stale probes runs however many sends there are |
-| One send at a time (`loop` has one target) | `probe_lifecycle.qnt`, instance `prober`: one loop sends and sweeps |
+| `LooksAgain`: the loop begins another iteration after each send, and after 10 s at the latest when it sleeps | The [model of the probe life cycle](../lean/PROBE_LIFECYCLE.md): `SweepRecurs`, the sweep of stale probes runs however many sends there are |
+| One send at a time (`loop` has one target) | The [model of the probe life cycle](../lean/PROBE_LIFECYCLE.md), instance `prober`: one loop sends and sweeps |
 | `PinglistsServed`, `NoStarvation` | Nothing. Together with `EventualConvergence` of `pinglist.qnt`: the right targets are probed in the end |
 
 The argument is not circular: the rates do not depend on ACKs or results, and
-`probe_lifecycle.qnt` makes no assumption about when a probe starts. There is one loop
+The [model of the probe life cycle](../lean/PROBE_LIFECYCLE.md) makes no assumption about when a probe starts. There is one loop
 back: three timeouts of a target ask for an early refresh of the pinglist, which cuts
 the passes. This is why `ClusterMonitor` has to keep these refreshes apart.
 

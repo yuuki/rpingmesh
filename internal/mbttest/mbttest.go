@@ -1,6 +1,6 @@
 // Package mbttest holds what the model-based tests share: the committed
-// executions of a Quint model, their update, and the sampling of new ones. Only
-// tests import it. See specs/README.md.
+// executions of a model, their update, and the sampling of new ones. A model is
+// written in Quint (specs/README.md) or in Lean (lean/README.md). Only tests import it.
 package mbttest
 
 import (
@@ -9,12 +9,14 @@ import (
 	"fmt"
 	"maps"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	quintconnect "github.com/senna-lang/quint-connect-go"
 	"github.com/senna-lang/quint-connect-go/mbt"
@@ -30,7 +32,7 @@ const (
 
 // Suite is a model whose executions are replayed against the implementation.
 type Suite struct {
-	Model string // the .qnt file
+	Model string // the .qnt or .lean file
 	Dir   string // the committed executions, below testdata
 	// Observe are the parts of the model's state that are compared.
 	Observe []string
@@ -71,8 +73,10 @@ func (s Suite) files(instance Instance, files []string) mbt.Options {
 	return mbt.Options{FixtureOnly: true, Fixtures: files, Replay: s.config(instance)}
 }
 
-// module is the name of the module that has the model's state.
-func (s Suite) module() string { return strings.TrimSuffix(filepath.Base(s.Model), ".qnt") }
+// module is the name of the model, and in Quint of the module that has its state.
+func (s Suite) module() string { return filepath.Base(s.Dir) }
+
+func (s Suite) inLean() bool { return filepath.Ext(s.Model) == ".lean" }
 
 func (s Suite) config(instance Instance) quintconnect.Config {
 	return quintconnect.Config{StatePath: []string{instance.Name + "::" + s.module() + "::s"}, Observe: s.Observe}
@@ -90,9 +94,10 @@ func (s Suite) TestTraces(t *testing.T) {
 }
 
 // TestModel samples fresh executions of the model and replays them. It needs
-// Quint: `make test-mbt` installs it and sets RPINGMESH_MBT_TRACES, the number of
-// executions of each instance, and RPINGMESH_MBT_STEPS. QUINT_SEED repeats one run
-// of Quint, of at most maxSampled executions.
+// Quint or Lean: `make test-mbt` installs Quint, builds the sampler of the Lean models
+// (RPINGMESH_LEAN_SAMPLER) and sets RPINGMESH_MBT_TRACES, the number of executions of
+// each instance, and RPINGMESH_MBT_STEPS. QUINT_SEED repeats one run of Quint, of
+// at most maxSampled executions, and RPINGMESH_MBT_SEED one of the Lean sampler.
 func (s Suite) TestModel(t *testing.T) {
 	traces, err := strconv.Atoi(os.Getenv("RPINGMESH_MBT_TRACES"))
 	if err != nil || traces <= 0 {
@@ -104,23 +109,55 @@ func (s Suite) TestModel(t *testing.T) {
 	}
 	s.ForEach(t, func(t *testing.T, instance Instance) {
 		t.Parallel()
-		seen := map[string]int{}
-		for left := traces; left > 0; left -= maxSampled {
-			n := min(left, maxSampled)
-			for situation, count := range s.Replay(t, instance, mbt.Options{
-				Model: s.Model, Main: instance.Name, Step: "sampleStep", QuintVersion: quintVersion,
-				MaxSamples: n, Traces: n, MaxSteps: steps, Replay: s.config(instance),
-			}) {
-				seen[situation] += count
-			}
-			if os.Getenv("QUINT_SEED") != "" {
-				break // the next run would repeat this one
-			}
+		var seen map[string]int
+		if s.inLean() {
+			seen = s.Replay(t, instance, s.files(instance, s.sampleLean(t, instance, traces, steps)))
+		} else {
+			seen = s.replayQuint(t, instance, traces, steps)
 		}
 		requireSituations(t, slices.DeleteFunc(slices.Clone(instance.Situations), func(situation string) bool {
 			return slices.Contains(instance.Rare, situation)
 		}), seen)
 	})
+}
+
+func (s Suite) replayQuint(t *testing.T, instance Instance, traces, steps int) map[string]int {
+	t.Helper()
+	seen := map[string]int{}
+	for left := traces; left > 0; left -= maxSampled {
+		n := min(left, maxSampled)
+		for situation, count := range s.Replay(t, instance, mbt.Options{
+			Model: s.Model, Main: instance.Name, Step: "sampleStep", QuintVersion: quintVersion,
+			MaxSamples: n, Traces: n, MaxSteps: steps, Replay: s.config(instance),
+		}) {
+			seen[situation] += count
+		}
+		if os.Getenv("QUINT_SEED") != "" {
+			break // the next run would repeat this one
+		}
+	}
+	return seen
+}
+
+// sampleLean runs the sampler of the Lean models (lean/exe/Sample.lean) and returns the
+// files of the executions.
+func (s Suite) sampleLean(t *testing.T, instance Instance, traces, steps int) []string {
+	t.Helper()
+	seed := os.Getenv("RPINGMESH_MBT_SEED")
+	if seed == "" {
+		seed = strconv.FormatInt(time.Now().UnixNano()%1_000_000_000, 10)
+	}
+	t.Logf("RPINGMESH_MBT_SEED=%s repeats these executions", seed)
+	sampler := os.Getenv("RPINGMESH_LEAN_SAMPLER")
+	if sampler == "" {
+		t.Fatal("RPINGMESH_LEAN_SAMPLER is not set: run make test-mbt")
+	}
+	dir := t.TempDir()
+	cmd := exec.CommandContext(t.Context(), sampler, s.module(), instance.Name, strconv.Itoa(traces), strconv.Itoa(steps), seed, dir) //nolint:gosec // G204: a program chosen by the developer
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("sampling the Lean model: %v\n%s", err, out)
+	}
+	return itfFiles(t, dir)
 }
 
 // Update writes, for each instance, a small choice of the executions in
@@ -224,7 +261,11 @@ func (s Suite) digest(t *testing.T) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	code := regexp.MustCompile(`//[^\n]*`).ReplaceAllString(string(raw), "")
+	comments := `//[^\n]*`
+	if s.inLean() {
+		comments = `(?s:/-.*?-/)|--[^\n]*`
+	}
+	code := regexp.MustCompile(comments).ReplaceAllString(string(raw), "")
 	return fmt.Sprintf("%x\n", sha256.Sum256([]byte(strings.Join(strings.Fields(code), " "))))
 }
 

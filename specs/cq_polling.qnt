@@ -2,7 +2,7 @@
 // through the Zig poller thread and the event ring to the Go consumer, while
 // either side sleeps whenever it has nothing to do, and how both are stopped.
 //
-// The model is independent of probe_lifecycle.qnt: a completion here is only an
+// The model is independent of the model of the probe life cycle (lean/): a completion here is only an
 // identity, not a probe or an ACK. CQ_POLLING.md in this directory explains the
 // properties, the assumptions and the mapping to the code; checks.json lists
 // every check with its expected outcome.

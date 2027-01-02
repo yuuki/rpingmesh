@@ -9,7 +9,7 @@ and the RNIC therefore share the send slots, and any of the calls can fail.
 `responder_ack.qnt` states what must hold for every interleaving of the RNIC,
 the poller, the responder and a stop, in [Quint](https://quint-lang.org/), and
 TLC checks it in every reachable state of small instances. The model is
-independent of `probe_lifecycle.qnt` and `cq_polling.qnt`; see
+independent of the [model of the probe life cycle](../lean/PROBE_LIFECYCLE.md) and `cq_polling.qnt`; see
 [How the three models fit together](#how-the-three-models-fit-together). No RDMA
 hardware is needed.
 
@@ -138,12 +138,12 @@ checks these links by machine: they were compared by hand.
 | `NonBlockingResponder`: handling an event ends | `cq_polling.qnt`: `ConsumerRuns` |
 | The poller posts second ACKs in a bounded number of steps and waits for nobody (`ReclamationByPoller`) | `cq_polling.qnt`: `PollerRuns` |
 | `SendQueueHasRoom`: at most 32 send completions, beside 256 receives, in a CQ of 512 | `cq_polling.qnt`: the CQ does not overrun |
-| `AtMostOnceAck`: one ACK pair for each received copy of a probe | `probe_lifecycle.qnt`: at most as many ACK pairs as copies of the probe |
-| `TimestampConsistency`: both ACKs of a pair carry the same T3, and no timestamp is 0 | `probe_lifecycle.qnt`: the assumptions about T3 and zero |
+| `AtMostOnceAck`: one ACK pair for each received copy of a probe | The [model of the probe life cycle](../lean/PROBE_LIFECYCLE.md): at most as many ACK pairs as copies of the probe |
+| `TimestampConsistency`: both ACKs of a pair carry the same T3, and no timestamp is 0 | The [model of the probe life cycle](../lean/PROBE_LIFECYCLE.md): the assumptions about T3 and zero |
 
 The argument is not circular. The responder needs the poller to be *woken*, but
 `NonBlockingResponder` assumes nothing about the poller or about completions, and
-the poller's side assumes nothing about the responder. `probe_lifecycle.qnt` gives
+the poller's side assumes nothing about the responder. The [model of the probe life cycle](../lean/PROBE_LIFECYCLE.md) gives
 nothing back: this model has no assumption about the prober.
 
 ## Mapping to the code

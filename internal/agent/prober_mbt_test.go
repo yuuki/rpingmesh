@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -18,9 +19,10 @@ import (
 	"github.com/yuuki/rpingmesh/proto/controller_agent"
 )
 
-// Model-based test of the probe life cycle: executions of the Quint model
-// specs/probe_lifecycle.qnt are replayed against the Prober, and its state is
-// compared with the model's after every step. See specs/README.md.
+// Model-based test of the probe life cycle: executions of the Lean model
+// of it are replayed against the Prober, and its state is compared with the
+// model's after every step. See lean/README.md. prober_trace_test.go goes the other
+// way: the model replays what the Prober did.
 //
 // The test runs the prober's own sendProbe, handleACKEvent and
 // cleanupStalePending. Only the RDMA send is replaced (Prober.transmit), and
@@ -34,7 +36,7 @@ const mbtTimeout = 30 * time.Second
 // lifecycleSuite: both instances are the design contract, so also what the probe
 // loop of today rules out, such as a sweep during a send, is replayed.
 var lifecycleSuite = mbttest.Suite{
-	Model: "../../specs/probe_lifecycle.qnt",
+	Model: "../../lean/Verification/ProbeLifecycle/Model.lean",
 	Dir:   "testdata/probe_lifecycle",
 	// The other parts (inputs applied, ages, history) show in these when they go
 	// wrong.
@@ -81,6 +83,7 @@ func replayModel(t *testing.T, instance mbttest.Instance, opts mbt.Options, resu
 	seen := map[string]int{}
 	synctest.Test(t, func(t *testing.T) {
 		var last *lifecycleDriver
+		runs := 0
 		// Release the send calls that are still blocked at the end of a trace.
 		defer func() {
 			if last != nil {
@@ -92,6 +95,8 @@ func replayModel(t *testing.T, instance mbttest.Instance, opts mbt.Options, resu
 				last.close()
 			}
 			last = newLifecycleDriver(mbtProbes[instance.Name], resultBuf, seen)
+			runs++
+			last.endTrace = recordTrace(t, last.prober, strconv.Itoa(runs))
 			return last
 		}, opts)
 	})
@@ -150,7 +155,9 @@ func mbtPairSituations() []string {
 
 // lifecycleDriver makes a Prober take the steps of one execution.
 type lifecycleDriver struct {
-	prober  *Prober
+	prober   *Prober
+	endTrace func()
+
 	n       int64               // probes 1 to n
 	entered chan *sendCall      // calls of transmit
 	sends   map[int64]*sendCall // by probe
@@ -227,6 +234,7 @@ func (d *lifecycleDriver) close() {
 		<-call.returned
 	}
 	d.sends = nil
+	d.endTrace()
 }
 
 // Step implements quintconnect.Driver.

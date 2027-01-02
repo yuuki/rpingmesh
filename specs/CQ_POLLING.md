@@ -8,7 +8,7 @@ a wake-up got lost, a probe would wait for a timeout, or for ever.
 `cq_polling.qnt` states what must hold for every interleaving of the RNIC, the
 poller, the consumer and a stop, in [Quint](https://quint-lang.org/), and TLC
 checks it in every reachable state of small instances. It is independent of
-`probe_lifecycle.qnt`: a completion is only an identity here. No RDMA hardware
+the [model of the probe life cycle](../lean/PROBE_LIFECYCLE.md): a completion is only an identity here. No RDMA hardware
 is needed.
 
 ```sh
@@ -205,7 +205,7 @@ missing assumption, and 9 for situations that must be reachable.
 - **Steps are atomic and sequentially consistent.** The model does not cover
   memory ordering: the release and acquire operations of `running` are trusted to
   make each step look like one. Those of the ring have a model of their own,
-  [EVENT_RING.md](EVENT_RING.md), which also says where a ring under weak memory
+  [lean/EVENT_RING.md](../lean/EVENT_RING.md), which also says where a ring under weak memory
   differs from the list used here. Both trust that the ring has one producer and
   one consumer.
 - **The code is not checked against the model.** There is no replay of

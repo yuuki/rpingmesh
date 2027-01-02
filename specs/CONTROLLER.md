@@ -235,11 +235,11 @@ checks these links by machine: they were compared by hand.
 
 | The controller's models guarantee | Assumed by |
 |-----------------------------------|------------|
-| `ValidTarget`: a GID and a QPN that belong together | `probe_lifecycle.qnt`: an ACK is recognized by the target's GID and QPN |
-| `NoSelfProbe`, `TopologyConsistency` | `probe_lifecycle.qnt` has no assumption about the target: a wrong one ends as a timeout |
+| `ValidTarget`: a GID and a QPN that belong together | The [model of the probe life cycle](../lean/PROBE_LIFECYCLE.md): an ACK is recognized by the target's GID and QPN |
+| `NoSelfProbe`, `TopologyConsistency` | The [model of the probe life cycle](../lean/PROBE_LIFECYCLE.md) has no assumption about the target: a wrong one ends as a timeout |
 
 Neither model assumes anything of `cq_polling.qnt`, `responder_ack.qnt` or
-`probe_lifecycle.qnt`. A list with an old queue pair does not break the probe life
+the [model of the probe life cycle](../lean/PROBE_LIFECYCLE.md). A list with an old queue pair does not break the probe life
 cycle. It only makes the probe time out, and many timeouts make the agent fetch its
 lists early.
 

@@ -31,7 +31,10 @@ __pycache__/
 /controller
 /agent
 
-# Quint toolchain and model checker output (make test-quint)
+# Lean build output (make build-lean)
+/lean/.lake/
+
+# Lean and Quint toolchains, recorded traces and model checker output
 /.cache/
 /specs/node_modules/
 /specs/_apalache-out/

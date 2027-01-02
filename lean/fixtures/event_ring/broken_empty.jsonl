@@ -1,0 +1,1 @@
+{"trace":"event_ring","version":1,"capacity":2,"consumer_batch":2,"poll_batch":3,"on_eventfd":true,"head_store":"release","head_load":"acquire","tail_store":"release","tail_load":"acquire","drops":1,"reject":"empty"}

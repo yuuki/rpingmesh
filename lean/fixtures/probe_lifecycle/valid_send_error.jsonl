@@ -1,0 +1,6 @@
+{"trace":"probe_lifecycle","version":1}
+{"step":"register","seq":30064771073,"entry":{"t1":0,"t2":0,"sent":false,"pairs":[]},"at":1000000000000,"gid":"fd000000000000000000000000000001","qpn":100}
+{"step":"event","seq":30064771073,"entry":{"t1":0,"t2":0,"sent":false,"pairs":[{"t3":1003,"t4":1004,"t5":0,"t6":1006,"first":false,"second":true}]},"gid":"fd000000000000000000000000000001","qpn":100,"is_ack":true,"ack_type":2,"t3":1003,"t4":1004,"received":1006}
+{"step":"send_failed","seq":30064771073,"entry":null}
+{"step":"emit","seq":30064771073,"entry":null,"outcome":"senderror","timestamps":[0,0,0,0,0,0]}
+{"step":"event","seq":30064771073,"entry":null,"gid":"fd000000000000000000000000000001","qpn":100,"is_ack":true,"ack_type":1,"t3":1003,"t4":0,"received":1005}

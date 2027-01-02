@@ -1,0 +1,4 @@
+{"trace":"probe_lifecycle","version":1,"reject":"does not allow"}
+{"step":"register","seq":30064771073,"entry":{"t1":0,"t2":0,"sent":false,"pairs":[]},"at":1000000000000,"gid":"fd000000000000000000000000000001","qpn":100}
+{"step":"send_ok","seq":30064771073,"entry":{"t1":1001,"t2":1002,"sent":true,"pairs":[]},"t1":1001,"t2":1002}
+{"step":"send_ok","seq":30064771073,"entry":{"t1":1001,"t2":1002,"sent":true,"pairs":[]},"t1":1001,"t2":1002}

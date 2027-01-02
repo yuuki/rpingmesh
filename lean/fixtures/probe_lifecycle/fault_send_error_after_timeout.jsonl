@@ -1,0 +1,12 @@
+{"trace":"probe_lifecycle","version":1,"reject":"result"}
+{"step":"register","seq":30064771073,"entry":{"t1":0,"t2":0,"sent":false,"pairs":[]},"at":1000000000000,"gid":"fd000000000000000000000000000001","qpn":100}
+{"step":"register","seq":30064771074,"entry":{"t1":0,"t2":0,"sent":false,"pairs":[]},"at":1000000000001,"gid":"fd000000000000000000000000000002","qpn":200}
+{"step":"send_ok","seq":30064771074,"entry":{"t1":2001,"t2":2002,"sent":true,"pairs":[]},"t1":2001,"t2":2002}
+{"step":"event","seq":30064771074,"entry":{"t1":2001,"t2":2002,"sent":true,"pairs":[{"t3":2003,"t4":0,"t5":2005,"t6":0,"first":true,"second":false}]},"gid":"fd000000000000000000000000000002","qpn":200,"is_ack":true,"ack_type":1,"t3":2003,"t4":0,"received":2005}
+{"step":"sweep","entry":null,"at":1030000000000,"expired":[],"pending":2}
+{"step":"sweep","entry":null,"at":1030000000001,"expired":[30064771073],"pending":1}
+{"step":"emit","seq":30064771073,"entry":null,"outcome":"timeout","timestamps":[0,0,0,0,0,0]}
+{"step":"sweep","entry":null,"at":1030000000002,"expired":[30064771074],"pending":0}
+{"step":"emit","seq":30064771074,"entry":null,"outcome":"timeout","timestamps":[2001,2002,2003,0,2005,0]}
+{"step":"send_failed","seq":30064771073,"entry":null}
+{"step":"emit","seq":30064771073,"entry":null,"outcome":"senderror","timestamps":[0,0,0,0,0,0]}

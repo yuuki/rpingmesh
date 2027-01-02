@@ -1,0 +1,17 @@
+{"trace":"probe_lifecycle","version":1,"reject":"pending entry"}
+{"step":"register","seq":30064771073,"entry":{"t1":0,"t2":0,"sent":false,"pairs":[]},"at":1000000000000,"gid":"fd000000000000000000000000000001","qpn":100}
+{"step":"event","seq":30064771073,"entry":{"t1":0,"t2":0,"sent":false,"pairs":[{"t3":1003,"t4":1004,"t5":0,"t6":1006,"first":false,"second":true}]},"gid":"fd000000000000000000000000000001","qpn":100,"is_ack":true,"ack_type":2,"t3":1003,"t4":1004,"received":1006}
+{"step":"event","seq":30064771073,"entry":{"t1":0,"t2":0,"sent":false,"pairs":[{"t3":1003,"t4":1004,"t5":0,"t6":1056,"first":false,"second":true}]},"gid":"fd000000000000000000000000000001","qpn":100,"is_ack":true,"ack_type":2,"t3":1003,"t4":1004,"received":1056}
+{"step":"event","seq":30064771073,"entry":{"t1":0,"t2":0,"sent":false,"pairs":[{"t3":1003,"t4":1004,"t5":0,"t6":1006,"first":false,"second":true}]},"gid":"fd000000000000000000000000000002","qpn":100,"is_ack":true,"ack_type":1,"t3":1003,"t4":0,"received":9}
+{"step":"event","seq":30064771073,"entry":{"t1":0,"t2":0,"sent":false,"pairs":[{"t3":1003,"t4":1004,"t5":0,"t6":1006,"first":false,"second":true}]},"gid":"fd000000000000000000000000000001","qpn":101,"is_ack":true,"ack_type":1,"t3":1003,"t4":0,"received":9}
+{"step":"event","seq":30064771073,"entry":{"t1":0,"t2":0,"sent":false,"pairs":[{"t3":1003,"t4":1004,"t5":0,"t6":1006,"first":false,"second":true}]},"gid":"fd000000000000000000000000000001","qpn":100,"is_ack":true,"ack_type":1,"t3":1003,"t4":0,"received":9,"status":5}
+{"step":"event","seq":30064771073,"entry":{"t1":0,"t2":0,"sent":false,"pairs":[{"t3":1003,"t4":1004,"t5":0,"t6":1006,"first":false,"second":true}]},"gid":"fd000000000000000000000000000001","qpn":100,"is_ack":true,"ack_type":7,"t3":1003,"t4":0,"received":9}
+{"step":"event","seq":30064771073,"entry":{"t1":0,"t2":0,"sent":false,"pairs":[{"t3":1003,"t4":1004,"t5":0,"t6":1006,"first":false,"second":true}]},"gid":"fd000000000000000000000000000001","qpn":100,"is_ack":true,"ack_type":1,"t3":1003,"t4":0,"received":9,"is_send":true}
+{"step":"event","seq":30064771073,"entry":{"t1":0,"t2":0,"sent":false,"pairs":[{"t3":1003,"t4":1004,"t5":0,"t6":1006,"first":false,"second":true}]},"gid":"fd000000000000000000000000000001","qpn":100,"is_ack":false,"ack_type":1,"t3":1003,"t4":0,"received":9}
+{"step":"event","seq":34359738369,"entry":null,"gid":"fd000000000000000000000000000001","qpn":100,"is_ack":true,"ack_type":1,"t3":1003,"t4":0,"received":9}
+{"step":"event","seq":99,"entry":null,"gid":"fd000000000000000000000000000001","qpn":100,"is_ack":true,"ack_type":1,"t3":1003,"t4":0,"received":9}
+{"step":"send_ok","seq":30064771073,"entry":{"t1":1001,"t2":1002,"sent":true,"pairs":[{"t3":1003,"t4":1004,"t5":0,"t6":1006,"first":false,"second":true}]},"t1":1001,"t2":1002}
+{"step":"sweep","entry":null,"at":1030000000000,"expired":[],"pending":1}
+{"step":"event","seq":30064771073,"entry":null,"gid":"fd000000000000000000000000000001","qpn":100,"is_ack":true,"ack_type":1,"t3":1003,"t4":0,"received":1005}
+{"step":"emit","seq":30064771073,"entry":null,"outcome":"success","timestamps":[1001,1002,1003,1004,1005,1006]}
+{"step":"event","seq":30064771073,"entry":null,"gid":"fd000000000000000000000000000001","qpn":100,"is_ack":true,"ack_type":1,"t3":1003,"t4":0,"received":1055}

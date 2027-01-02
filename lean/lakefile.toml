@@ -1,0 +1,23 @@
+name = "verification"
+version = "0.1.0"
+defaultTargets = ["Verification"]
+leanOptions = { autoImplicit = false }
+moreLeanArgs = ["-DwarningAsError=true"]
+
+[[lean_lib]]
+name = "Verification"
+
+[[lean_exe]]
+name = "explore"
+srcDir = "exe"
+root = "Explore"
+
+[[lean_exe]]
+name = "replay"
+srcDir = "exe"
+root = "Replay"
+
+[[lean_exe]]
+name = "sample"
+srcDir = "exe"
+root = "Sample"

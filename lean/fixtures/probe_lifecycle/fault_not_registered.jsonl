@@ -1,0 +1,2 @@
+{"trace":"probe_lifecycle","version":1,"reject":"pending entry"}
+{"step":"register","seq":30064771073,"entry":null,"at":1000000000000,"gid":"fd000000000000000000000000000001","qpn":100}

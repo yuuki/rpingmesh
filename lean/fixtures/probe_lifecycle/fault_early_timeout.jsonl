@@ -1,0 +1,4 @@
+{"trace":"probe_lifecycle","version":1,"reject":"expired probes"}
+{"step":"register","seq":30064771073,"entry":{"t1":0,"t2":0,"sent":false,"pairs":[]},"at":1000000000000,"gid":"fd000000000000000000000000000001","qpn":100}
+{"step":"sweep","entry":null,"at":1030000000000,"expired":[30064771073],"pending":0}
+{"step":"emit","seq":30064771073,"entry":null,"outcome":"timeout","timestamps":[0,0,0,0,0,0]}

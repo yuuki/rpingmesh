@@ -1,0 +1,2 @@
+{"trace":"probe_lifecycle","version":1,"reject":"no probe has the sequence number"}
+{"step":"send_ok","seq":30064771073,"entry":null,"t1":1001,"t2":1002}
